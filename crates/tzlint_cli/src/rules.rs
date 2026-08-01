@@ -25,14 +25,23 @@ use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
 pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<dyn Rule>> {
     RULE_IDS
         .iter()
-        .filter_map(|id| match rules.get(&RuleId::from(*id)) {
-            Some(RuleSetting::Off) => None,
-            Some(RuleSetting::On { severity, options }) => build_rule(id, options, *severity),
-            None => {
-                if is_default_off(id) {
-                    None
+        .filter_map(|id| {
+            let setting = rules.iter().find_map(|(k, v)| {
+                if tzlint_rules::resolve_rule_id(k.as_str()) == *id {
+                    Some(v)
                 } else {
-                    build_rule(id, &Value::Null, None)
+                    None
+                }
+            });
+            match setting {
+                Some(RuleSetting::Off) => None,
+                Some(RuleSetting::On { severity, options }) => build_rule(id, options, *severity),
+                None => {
+                    if is_default_off(id) {
+                        None
+                    } else {
+                        build_rule(id, &Value::Null, None)
+                    }
                 }
             }
         })
@@ -162,19 +171,26 @@ pub fn rule_infos(config: &Config) -> Vec<RuleInfo> {
         .collect()
 }
 
-/// The [`RuleInfo`] for one rule id, or `None` if it is not a built-in rule.
+/// The [`RuleInfo`] for one rule id or alias (e.g. "MD001"), or `None` if it is not a built-in rule.
 #[must_use]
 pub fn rule_info(config: &Config, id: &str) -> Option<RuleInfo> {
+    let canonical = tzlint_rules::resolve_rule_id(id);
     RULE_IDS
         .iter()
-        .find(|known| **known == id)
+        .find(|known| **known == canonical)
         .map(|known| rule_info_for(config, known))
 }
 
 /// Compute the effective state of `id` under `config`. `id` must be a built-in rule id (a
 /// `&'static str` from [`RULE_IDS`]) so the resulting [`RuleInfo`] can borrow it.
 fn rule_info_for(config: &Config, id: &'static str) -> RuleInfo {
-    let setting = config.rules.get(&RuleId::from(id));
+    let setting = config.rules.iter().find_map(|(k, v)| {
+        if tzlint_rules::resolve_rule_id(k.as_str()) == id {
+            Some(v)
+        } else {
+            None
+        }
+    });
     let enabled = match setting {
         Some(RuleSetting::Off) => false,
         Some(RuleSetting::On { .. }) => true,
@@ -209,7 +225,7 @@ pub fn unknown_rule_ids(config: &Config) -> Vec<String> {
         .rules
         .keys()
         .map(|id| id.as_str())
-        .filter(|id| !known.contains(id))
+        .filter(|id| !known.contains(tzlint_rules::resolve_rule_id(id)))
         .map(str::to_string)
         .collect()
 }
@@ -361,6 +377,13 @@ mod tests {
         let info = rule_info(&config, target).unwrap();
         assert_eq!(info.options.as_ref(), Some(&options));
         assert!(!info.severity_overridden);
+    }
+
+    #[test]
+    fn rule_info_accepts_md_alias() {
+        let info = rule_info(&Config::default(), "MD001");
+        assert!(info.is_some());
+        assert_eq!(info.unwrap().id, "heading-increment");
     }
 
     #[test]
