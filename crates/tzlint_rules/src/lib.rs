@@ -22,29 +22,36 @@ use serde_json::Value;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use rules::{
-    arabic_kanji_numbers, ja_no_abusage, ja_no_mixed_period, ja_no_redundant_expression,
-    ja_no_successive_word, ja_no_weak_phrase, ja_prh, ja_unnatural_alphabet, max_comma,
-    max_kanji_continuous_len, max_ten, no_double_negative_ja, no_doubled_conjunction,
-    no_doubled_conjunctive_particle_ga, no_doubled_joshi, no_dropping_the_ra,
-    no_exclamation_question_mark, no_hankaku_kana, no_invalid_control_character,
-    no_mix_dearu_desumasu, no_mixed_zenkaku_hankaku_alphabet, no_nfd, no_todo, no_unmatched_pair,
-    no_zero_width_spaces, sentence_length,
+    arabic_kanji_numbers, fenced_code_language, first_line_h1, heading_increment, ja_no_abusage,
+    ja_no_mixed_period, ja_no_redundant_expression, ja_no_successive_word, ja_no_weak_phrase,
+    ja_prh, ja_unnatural_alphabet, max_comma, max_kanji_continuous_len, max_ten, no_alt_text,
+    no_double_negative_ja, no_doubled_conjunction, no_doubled_conjunctive_particle_ga,
+    no_doubled_joshi, no_dropping_the_ra, no_exclamation_question_mark, no_hankaku_kana,
+    no_hard_tabs, no_invalid_control_character, no_missing_space_at_heading, no_mix_dearu_desumasu,
+    no_mixed_zenkaku_hankaku_alphabet, no_multiple_blanks, no_multiple_space_at_heading, no_nfd,
+    no_todo, no_trailing_spaces, no_unmatched_pair, no_zero_width_spaces, sentence_length,
+    single_h1, single_trailing_newline, table_column_count,
 };
 pub use rules::{
-    arabic_kanji_numbers::ArabicKanjiNumbers, ja_no_abusage::JaNoAbusage,
+    arabic_kanji_numbers::ArabicKanjiNumbers, fenced_code_language::FencedCodeLanguage,
+    first_line_h1::FirstLineH1, heading_increment::HeadingIncrement, ja_no_abusage::JaNoAbusage,
     ja_no_mixed_period::JaNoMixedPeriod, ja_no_redundant_expression::JaNoRedundantExpression,
     ja_no_successive_word::JaNoSuccessiveWord, ja_no_weak_phrase::JaNoWeakPhrase, ja_prh::JaPrh,
     ja_unnatural_alphabet::JaUnnaturalAlphabet, max_comma::MaxComma,
-    max_kanji_continuous_len::MaxKanjiContinuousLen, max_ten::MaxTen,
+    max_kanji_continuous_len::MaxKanjiContinuousLen, max_ten::MaxTen, no_alt_text::NoAltText,
     no_double_negative_ja::NoDoubleNegativeJa, no_doubled_conjunction::NoDoubledConjunction,
     no_doubled_conjunctive_particle_ga::NoDoubledConjunctiveParticleGa,
     no_doubled_joshi::NoDoubledJoshi, no_dropping_the_ra::NoDroppingTheRa,
     no_exclamation_question_mark::NoExclamationQuestionMark, no_hankaku_kana::NoHankakuKana,
-    no_invalid_control_character::NoInvalidControlCharacter,
+    no_hard_tabs::NoHardTabs, no_invalid_control_character::NoInvalidControlCharacter,
+    no_missing_space_at_heading::NoMissingSpaceAtHeading,
     no_mix_dearu_desumasu::NoMixDearuDesumasu,
-    no_mixed_zenkaku_hankaku_alphabet::NoMixedZenkakuHankakuAlphabet, no_nfd::NoNfd,
-    no_todo::NoTodo, no_unmatched_pair::NoUnmatchedPair, no_zero_width_spaces::NoZeroWidthSpaces,
-    sentence_length::SentenceLength,
+    no_mixed_zenkaku_hankaku_alphabet::NoMixedZenkakuHankakuAlphabet,
+    no_multiple_blanks::NoMultipleBlanks, no_multiple_space_at_heading::NoMultipleSpaceAtHeading,
+    no_nfd::NoNfd, no_todo::NoTodo, no_trailing_spaces::NoTrailingSpaces,
+    no_unmatched_pair::NoUnmatchedPair, no_zero_width_spaces::NoZeroWidthSpaces,
+    sentence_length::SentenceLength, single_h1::SingleH1,
+    single_trailing_newline::SingleTrailingNewline, table_column_count::TableColumnCount,
 };
 
 /// The ids of every built-in rule, in [`builtin_rules`] order. Single source of truth — preset
@@ -76,7 +83,65 @@ pub const RULE_IDS: &[&str] = &[
     ja_no_successive_word::ID,
     ja_no_weak_phrase::ID,
     ja_no_abusage::ID,
+    heading_increment::ID,
+    no_trailing_spaces::ID,
+    no_hard_tabs::ID,
+    no_multiple_blanks::ID,
+    no_missing_space_at_heading::ID,
+    no_multiple_space_at_heading::ID,
+    single_h1::ID,
+    fenced_code_language::ID,
+    first_line_h1::ID,
+    no_alt_text::ID,
+    single_trailing_newline::ID,
+    table_column_count::ID,
 ];
+
+/// Rules that are disabled by default and require explicit enabling in config.
+pub const DEFAULT_OFF_RULE_IDS: &[&str] = &[
+    heading_increment::ID,
+    no_trailing_spaces::ID,
+    no_hard_tabs::ID,
+    no_multiple_blanks::ID,
+    no_missing_space_at_heading::ID,
+    no_multiple_space_at_heading::ID,
+    single_h1::ID,
+    fenced_code_language::ID,
+    first_line_h1::ID,
+    no_alt_text::ID,
+    single_trailing_newline::ID,
+    table_column_count::ID,
+];
+
+/// Whether a rule is disabled by default unless explicitly configured in user config.
+pub fn is_default_off(id: &str) -> bool {
+    let canonical = resolve_rule_id(id);
+    DEFAULT_OFF_RULE_IDS.contains(&canonical)
+}
+
+/// Resolve a rule id or alias (e.g. `"MD001"` or `"md001"`) to its primary [`kebab-case`] rule id.
+pub fn resolve_rule_id(id: &str) -> &str {
+    let lower = id.to_ascii_lowercase();
+    match lower.as_str() {
+        "md001" | "heading-increment" | "header-increment" => heading_increment::ID,
+        "md009" | "no-trailing-spaces" => no_trailing_spaces::ID,
+        "md010" | "no-hard-tabs" => no_hard_tabs::ID,
+        "md012" | "no-multiple-blanks" => no_multiple_blanks::ID,
+        "md018" | "no-missing-space-at-heading" | "no-missing-space-at-header" => {
+            no_missing_space_at_heading::ID
+        }
+        "md019" | "no-multiple-space-at-heading" | "no-multiple-space-at-header" => {
+            no_multiple_space_at_heading::ID
+        }
+        "md025" | "single-h1" | "single-title" => single_h1::ID,
+        "md040" | "fenced-code-language" => fenced_code_language::ID,
+        "md041" | "first-line-h1" | "first-line-heading" => first_line_h1::ID,
+        "md045" | "no-alt-text" => no_alt_text::ID,
+        "md047" | "single-trailing-newline" => single_trailing_newline::ID,
+        "md056" | "table-column-count" => table_column_count::ID,
+        _ => id,
+    }
+}
 
 /// Construct a single built-in rule by `id`, applying config `options` (through the rule's
 /// `from_options`, where it has one — rules without options ignore it) and an optional
@@ -85,7 +150,8 @@ pub const RULE_IDS: &[&str] = &[
 /// This is the one place a config rule entry becomes a rule instance; every id in [`RULE_IDS`]
 /// must be handled here (a test enforces it).
 pub fn build_rule(id: &str, options: &Value, severity: Option<Severity>) -> Option<Box<dyn Rule>> {
-    let rule: Box<dyn Rule> = match id {
+    let canonical_id = resolve_rule_id(id);
+    let rule: Box<dyn Rule> = match canonical_id {
         sentence_length::ID => Box::new(SentenceLength::from_options(options)),
         max_ten::ID => Box::new(MaxTen::from_options(options)),
         max_kanji_continuous_len::ID => Box::new(MaxKanjiContinuousLen::from_options(options)),
@@ -114,6 +180,18 @@ pub fn build_rule(id: &str, options: &Value, severity: Option<Severity>) -> Opti
         ja_no_successive_word::ID => Box::new(JaNoSuccessiveWord::from_options(options)),
         ja_no_weak_phrase::ID => Box::new(JaNoWeakPhrase::new()),
         ja_no_abusage::ID => Box::new(JaNoAbusage::new()),
+        heading_increment::ID => Box::new(HeadingIncrement::new()),
+        no_trailing_spaces::ID => Box::new(NoTrailingSpaces::new()),
+        no_hard_tabs::ID => Box::new(NoHardTabs::new()),
+        no_multiple_blanks::ID => Box::new(NoMultipleBlanks::new()),
+        no_missing_space_at_heading::ID => Box::new(NoMissingSpaceAtHeading::new()),
+        no_multiple_space_at_heading::ID => Box::new(NoMultipleSpaceAtHeading::new()),
+        single_h1::ID => Box::new(SingleH1::new()),
+        fenced_code_language::ID => Box::new(FencedCodeLanguage::new()),
+        first_line_h1::ID => Box::new(FirstLineH1::new()),
+        no_alt_text::ID => Box::new(NoAltText::new()),
+        single_trailing_newline::ID => Box::new(SingleTrailingNewline::new()),
+        table_column_count::ID => Box::new(TableColumnCount::new()),
         _ => return None,
     };
     Some(match severity {
@@ -218,6 +296,18 @@ mod tests {
             "ja-no-successive-word",              // JA via its morphology pin
             "ja-no-weak-phrase",                  // JA-only (surface weak-phrase dictionary)
             "ja-no-abusage",                      // JA-only (surface misuse dictionary)
+            "heading-increment",
+            "no-trailing-spaces",
+            "no-hard-tabs",
+            "no-multiple-blanks",
+            "no-missing-space-at-heading",
+            "no-multiple-space-at-heading",
+            "single-h1",
+            "fenced-code-language",
+            "first-line-h1",
+            "no-alt-text",
+            "single-trailing-newline",
+            "table-column-count",
         ];
 
         for id in RULE_IDS {
@@ -338,6 +428,60 @@ mod tests {
             "ja-no-weak-phrase"
         );
         assert_eq!(JaNoAbusage::default().meta().id.as_str(), "ja-no-abusage");
+        assert_eq!(
+            HeadingIncrement::default().meta().id.as_str(),
+            "heading-increment"
+        );
+        assert_eq!(
+            NoTrailingSpaces::default().meta().id.as_str(),
+            "no-trailing-spaces"
+        );
+        assert_eq!(NoHardTabs::default().meta().id.as_str(), "no-hard-tabs");
+        assert_eq!(
+            NoMultipleBlanks::default().meta().id.as_str(),
+            "no-multiple-blanks"
+        );
+        assert_eq!(
+            NoMissingSpaceAtHeading::default().meta().id.as_str(),
+            "no-missing-space-at-heading"
+        );
+        assert_eq!(
+            NoMultipleSpaceAtHeading::default().meta().id.as_str(),
+            "no-multiple-space-at-heading"
+        );
+        assert_eq!(SingleH1::default().meta().id.as_str(), "single-h1");
+        assert_eq!(
+            FencedCodeLanguage::default().meta().id.as_str(),
+            "fenced-code-language"
+        );
+        assert_eq!(FirstLineH1::default().meta().id.as_str(), "first-line-h1");
+        assert_eq!(NoAltText::default().meta().id.as_str(), "no-alt-text");
+        assert_eq!(
+            SingleTrailingNewline::default().meta().id.as_str(),
+            "single-trailing-newline"
+        );
+        assert_eq!(
+            TableColumnCount::default().meta().id.as_str(),
+            "table-column-count"
+        );
+    }
+
+    #[test]
+    fn resolve_rule_id_maps_aliases() {
+        assert_eq!(resolve_rule_id("MD001"), "heading-increment");
+        assert_eq!(resolve_rule_id("md001"), "heading-increment");
+        assert_eq!(resolve_rule_id("MD009"), "no-trailing-spaces");
+        assert_eq!(resolve_rule_id("MD010"), "no-hard-tabs");
+        assert_eq!(resolve_rule_id("MD012"), "no-multiple-blanks");
+        assert_eq!(resolve_rule_id("MD018"), "no-missing-space-at-heading");
+        assert_eq!(resolve_rule_id("MD019"), "no-multiple-space-at-heading");
+        assert_eq!(resolve_rule_id("MD025"), "single-h1");
+        assert_eq!(resolve_rule_id("MD040"), "fenced-code-language");
+        assert_eq!(resolve_rule_id("MD041"), "first-line-h1");
+        assert_eq!(resolve_rule_id("MD045"), "no-alt-text");
+        assert_eq!(resolve_rule_id("MD047"), "single-trailing-newline");
+        assert_eq!(resolve_rule_id("MD056"), "table-column-count");
+        assert_eq!(resolve_rule_id("unknown-rule"), "unknown-rule");
     }
 
     #[test]

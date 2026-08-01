@@ -1,6 +1,9 @@
 //! The built-in rules, one module each.
 
 pub mod arabic_kanji_numbers;
+pub mod fenced_code_language;
+pub mod first_line_h1;
+pub mod heading_increment;
 pub mod ja_no_abusage;
 pub mod ja_no_mixed_period;
 pub mod ja_no_redundant_expression;
@@ -11,6 +14,7 @@ pub mod ja_unnatural_alphabet;
 pub mod max_comma;
 pub mod max_kanji_continuous_len;
 pub mod max_ten;
+pub mod no_alt_text;
 pub mod no_double_negative_ja;
 pub mod no_doubled_conjunction;
 pub mod no_doubled_conjunctive_particle_ga;
@@ -18,11 +22,19 @@ pub mod no_doubled_joshi;
 pub mod no_dropping_the_ra;
 pub mod no_exclamation_question_mark;
 pub mod no_hankaku_kana;
+pub mod no_hard_tabs;
 pub mod no_invalid_control_character;
+pub mod no_missing_space_at_heading;
 pub mod no_mix_dearu_desumasu;
 pub mod no_mixed_zenkaku_hankaku_alphabet;
+pub mod no_multiple_blanks;
+pub mod no_multiple_space_at_heading;
 pub mod no_nfd;
 pub mod no_todo;
+pub mod no_trailing_spaces;
 pub mod no_unmatched_pair;
 pub mod no_zero_width_spaces;
 pub mod sentence_length;
+pub mod single_h1;
+pub mod single_trailing_newline;
+pub mod table_column_count;

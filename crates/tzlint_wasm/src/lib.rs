@@ -20,7 +20,7 @@ use tzlint_core::{
     lint_document,
 };
 use tzlint_pdk::{Diagnostic, Rule, RuleId, Severity};
-use tzlint_rules::{RULE_IDS, build_rule};
+use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
 
 /// The linter core: a resolved [`Config`] plus the built-in rule/processor registries (and, in the
 /// `morphology` build, an injected morphology registry). Pure Rust — no `wasm-bindgen` — so it is
@@ -134,7 +134,13 @@ fn resolve_rules(config: &Config) -> Vec<Box<dyn Rule>> {
         .filter_map(|id| match config.rules.get(&RuleId::from(*id)) {
             Some(RuleSetting::Off) => None,
             Some(RuleSetting::On { severity, options }) => build_rule(id, options, *severity),
-            None => build_rule(id, &Value::Null, None),
+            None => {
+                if is_default_off(id) {
+                    None
+                } else {
+                    build_rule(id, &Value::Null, None)
+                }
+            }
         })
         .collect()
 }

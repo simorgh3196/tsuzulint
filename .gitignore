@@ -20,3 +20,4 @@
 /bench/results/
 /bench/.tzlint/
 /bench/.tzlintcache
+/.tzlintcache

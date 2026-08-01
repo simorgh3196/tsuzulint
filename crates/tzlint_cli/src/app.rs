@@ -1453,15 +1453,16 @@ mod tests {
 
     #[test]
     fn rules_list_text_defaults_to_all_enabled() {
-        use tzlint_rules::RULE_IDS;
+        use tzlint_rules::{DEFAULT_OFF_RULE_IDS, RULE_IDS};
         let host = MockHost::new();
         let (status, out, _err) = run_capture(&rules_list_cli(RuleListFormat::Text), &host);
         assert_eq!(status, ExitStatus::Clean);
+        let expected_enabled = RULE_IDS.len() - DEFAULT_OFF_RULE_IDS.len();
         assert!(
             out.contains(&format!(
                 "{} built-in rule(s), {} enabled",
                 RULE_IDS.len(),
-                RULE_IDS.len()
+                expected_enabled
             )),
             "{out}"
         );
