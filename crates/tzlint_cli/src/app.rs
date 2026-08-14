@@ -915,9 +915,10 @@ mod tests {
 
     #[test]
     fn lint_clean_file_exits_clean() {
-        let host = MockHost::with("a.md", "ただのテキストです。\n");
+        // A well-formed markdown document (H1 first line, blank line around the heading, single
+        // trailing newline) satisfies the default-on markdownlint rules → no diagnostics → Clean.
+        let host = MockHost::with("a.md", "# 見出し\n\n本文。\n");
         let (status, out, _err) = run_capture(&lint_cli("a.md", OutputFormat::Text), &host);
-        // No rules wired → no diagnostics → Clean.
         assert_eq!(status, ExitStatus::Clean);
         assert!(out.contains("1 file(s) checked, 0 issue(s) found"), "{out}");
     }
@@ -945,7 +946,8 @@ mod tests {
     fn lint_sarif_output_is_a_valid_log_with_results() {
         // `--format sarif` emits a SARIF 2.1.0 log; the half-width kana triggers `no-hankaku-kana`,
         // which surfaces as one result referencing that rule.
-        let host = ja_host("a.md", "ﾊﾛｰ\n");
+        // The doc is otherwise markdown-clean, so `no-hankaku-kana` is the only result.
+        let host = ja_host("a.md", "# 見出し\n\nﾊﾛｰ\n");
         let (status, out, _err) = run_capture(&lint_cli("a.md", OutputFormat::Sarif), &host);
         assert_eq!(status, ExitStatus::Findings);
         let value: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -962,7 +964,7 @@ mod tests {
     #[test]
     fn lint_sarif_clean_file_has_no_results() {
         // A clean file still produces a well-formed (empty-results) SARIF log and exits `Clean`.
-        let host = MockHost::with("a.md", "ただのテキストです。\n");
+        let host = MockHost::with("a.md", "# 見出し\n\n本文。\n");
         let (status, out, _err) = run_capture(&lint_cli("a.md", OutputFormat::Sarif), &host);
         assert_eq!(status, ExitStatus::Clean);
         let value: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -990,7 +992,7 @@ mod tests {
     fn explicit_config_is_loaded_and_noted_when_verbose() {
         let host = MockHost::new();
         host.put("custom.json", "{ \"language\": \"ja\" }");
-        host.put("a.md", "x\n");
+        host.put("a.md", "# x\n");
         let mut c = lint_cli("a.md", OutputFormat::Text);
         c.config = Some(PathBuf::from("custom.json"));
         c.verbose = true;
@@ -1042,7 +1044,7 @@ mod tests {
         // Turning the rule off in config makes the same input clean — exercises the full
         // config -> resolve_rules -> engine path.
         let host = MockHost::new();
-        host.put("a.md", "ﾊﾛｰ\n");
+        host.put("a.md", "# 見出し\n\nﾊﾛｰ\n");
         host.put("off.json", "{ \"rules\": { \"no-hankaku-kana\": false } }");
         let mut c = lint_cli("a.md", OutputFormat::Text);
         c.config = Some(PathBuf::from("off.json"));
@@ -1073,7 +1075,7 @@ mod tests {
         // A config that extends a known preset loads cleanly; an unknown preset id is a fatal
         // config error surfaced by the CLI.
         let host = MockHost::new();
-        host.put("a.md", "ふつうの文。\n");
+        host.put("a.md", "# 見出し\n\nふつうの文。\n");
         host.put("good.json", "{ \"extends\": \"ja-technical-writing\" }");
         host.put("bad.json", "{ \"extends\": \"no-such-preset\" }");
 
@@ -1192,7 +1194,7 @@ mod tests {
         // registered file; verbose mode reports it.
         let host = MockHost::new();
         host.put(TEST_CONFIG_PATH, "{ \"language\": \"ja\" }");
-        host.put("a.md", "x\n");
+        host.put("a.md", "# x\n");
         let mut c = lint_cli("a.md", OutputFormat::Text);
         c.verbose = true;
         let (status, _out, err) = run_capture(&c, &host);
@@ -1296,8 +1298,8 @@ mod tests {
         // `*.md` anchors at the (injected) cwd and matches only top-level Markdown; the `.txt` is
         // excluded, and two clean files are checked.
         let host = MockHost::new();
-        host.put("/work/a.md", "本文。\n");
-        host.put("/work/b.md", "別の文。\n");
+        host.put("/work/a.md", "# 見出し A\n\n本文。\n");
+        host.put("/work/b.md", "# 見出し B\n\n別の文。\n");
         host.put("/work/note.txt", "ignored\n");
         let (status, out, _err) = run_capture(&lint_cli("*.md", OutputFormat::Text), &host);
         assert_eq!(status, ExitStatus::Clean);
@@ -1308,8 +1310,8 @@ mod tests {
     fn lint_directory_arg_lints_markdown_recursively() {
         // A directory argument recurses for `.md`/`.markdown`; other extensions are skipped.
         let host = MockHost::new();
-        host.put("docs/a.md", "本文。\n");
-        host.put("docs/sub/b.markdown", "別。\n");
+        host.put("docs/a.md", "# 見出し A\n\n本文。\n");
+        host.put("docs/sub/b.markdown", "# 見出し B\n\n別。\n");
         host.put("docs/c.txt", "ignored\n");
         let (status, out, _err) = run_capture(&lint_cli("docs", OutputFormat::Text), &host);
         assert_eq!(status, ExitStatus::Clean);
@@ -1551,13 +1553,21 @@ mod tests {
         // space the default `no-todo` pattern requires).
         let host = MockHost::new();
         host.put("data.csv", "id,body\n1,TODO fix\n");
+        // The row text is arbitrary data, so the default-on markdownlint rules that fire on it
+        // (`first-line-h1`, `single-trailing-newline`) are disabled to keep the findings purely
+        // about the column rule under test.
+        const BASE_OFF: &str = "\"no-hankaku-kana\": false, \"first-line-h1\": false, \"single-trailing-newline\": false";
         host.put(
             "on.json",
-            r#"{ "rules": { "no-hankaku-kana": false }, "formats": { "csv": { "header": true, "columns": { "body": { "parse-mode": "plain", "rules": { "no-todo": true } } } } } }"#,
+            &format!(
+                r#"{{ "rules": {{ {BASE_OFF} }}, "formats": {{ "csv": {{ "header": true, "columns": {{ "body": {{ "parse-mode": "plain", "rules": {{ "no-todo": true }} }} }} }} }} }}"#
+            ),
         );
         host.put(
             "off.json",
-            r#"{ "rules": { "no-hankaku-kana": false }, "formats": { "csv": { "header": true, "columns": { "body": { "parse-mode": "plain", "rules": { "no-todo": false } } } } } }"#,
+            &format!(
+                r#"{{ "rules": {{ {BASE_OFF} }}, "formats": {{ "csv": {{ "header": true, "columns": {{ "body": {{ "parse-mode": "plain", "rules": {{ "no-todo": false }} }} }} }} }} }}"#
+            ),
         );
 
         let mut on = lint_cli("data.csv", OutputFormat::Text);
@@ -1587,17 +1597,18 @@ mod tests {
     fn directory_walk_includes_csv_only_when_configured() {
         // Without csv config, a directory walk skips .csv; with it, the .csv is linted.
         let host = MockHost::new();
-        host.put("docs/a.md", "本文。\n");
+        host.put("docs/a.md", "# 見出し A\n\n本文。\n");
         host.put("docs/data.csv", "id,body\n1,x\n");
         // No config → csv skipped, only the .md is checked.
         let (s1, out1, _e1) = run_capture(&lint_cli("docs", OutputFormat::Text), &host);
         assert_eq!(s1, ExitStatus::Clean);
         assert!(out1.contains("1 file(s) checked"), "{out1}");
 
-        // With csv config → both files are checked.
+        // With csv config → both files are checked. The row text is arbitrary data, so the
+        // default-on markdownlint rules that fire on it are disabled.
         host.put(
             "c.json",
-            r#"{ "formats": { "csv": { "header": true, "columns": { "body": {} } } } }"#,
+            r#"{ "rules": { "first-line-h1": false, "single-trailing-newline": false }, "formats": { "csv": { "header": true, "columns": { "body": {} } } } }"#,
         );
         let mut c = lint_cli("docs", OutputFormat::Text);
         c.config = Some(PathBuf::from("c.json"));
@@ -1624,7 +1635,7 @@ mod tests {
         host.put("data.csv", "id,body,note\n1,TODO fix,TODO ignore\n");
         host.put(
             "c.json",
-            r#"{ "rules": { "no-hankaku-kana": false }, "formats": { "csv": { "header": true, "columns": { "body": { "parse-mode": "plain", "rules": { "no-todo": true } } } } } }"#,
+            r#"{ "rules": { "no-hankaku-kana": false, "first-line-h1": false, "single-trailing-newline": false }, "formats": { "csv": { "header": true, "columns": { "body": { "parse-mode": "plain", "rules": { "no-todo": true } } } } } }"#,
         );
         let mut c = lint_cli("data.csv", OutputFormat::Json);
         c.config = Some(PathBuf::from("c.json"));
@@ -1650,7 +1661,7 @@ mod tests {
         host.put("data.csv", "body,x\nTODO fix,9\n");
         host.put(
             "c.json",
-            r#"{ "rules": { "no-hankaku-kana": false }, "formats": { "csv": { "header": true, "columns": { "body": { "parse-mode": "plain", "rules": { "no-todo": true } }, "1": { "parse-mode": "plain", "rules": { "no-todo": true } } } } } }"#,
+            r#"{ "rules": { "no-hankaku-kana": false, "first-line-h1": false, "single-trailing-newline": false }, "formats": { "csv": { "header": true, "columns": { "body": { "parse-mode": "plain", "rules": { "no-todo": true } }, "1": { "parse-mode": "plain", "rules": { "no-todo": true } } } } } }"#,
         );
         let mut c = lint_cli("data.csv", OutputFormat::Json);
         c.config = Some(PathBuf::from("c.json"));
@@ -1676,7 +1687,7 @@ mod tests {
         host.put("data.csv", source);
         host.put(
             "c.json",
-            r#"{ "rules": { "no-hankaku-kana": false }, "formats": { "csv": { "header": true, "columns": { "2": { "parse-mode": "plain", "rules": { "no-todo": true } } } } } }"#,
+            r#"{ "rules": { "no-hankaku-kana": false, "first-line-h1": false, "single-trailing-newline": false }, "formats": { "csv": { "header": true, "columns": { "2": { "parse-mode": "plain", "rules": { "no-todo": true } } } } } }"#,
         );
         let mut c = lint_cli("data.csv", OutputFormat::Json);
         c.config = Some(PathBuf::from("c.json"));
@@ -1703,7 +1714,7 @@ mod tests {
         host.put("data.tsv", "id\tbody\n1\tTODO fix\n");
         host.put(
             "c.json",
-            r#"{ "rules": { "no-hankaku-kana": false }, "formats": { "tsv": { "header": true, "columns": { "body": { "parse-mode": "plain", "rules": { "no-todo": true } } } } } }"#,
+            r#"{ "rules": { "no-hankaku-kana": false, "first-line-h1": false, "single-trailing-newline": false }, "formats": { "tsv": { "header": true, "columns": { "body": { "parse-mode": "plain", "rules": { "no-todo": true } } } } } }"#,
         );
         let mut c = lint_cli("data.tsv", OutputFormat::Json);
         c.config = Some(PathBuf::from("c.json"));
@@ -1763,7 +1774,7 @@ mod tests {
         // disabled — so the gate never provisions, the run succeeds, and the dictionary is never
         // touched (proving the gate avoids work, and keeps the pre-morphology cache key).
         let host = MockHost::new();
-        host.put("a.md", "ふつうの文。\n");
+        host.put("a.md", "# 見出し\n\nふつうの文。\n");
         host.put(
             "c.json",
             &format!(
@@ -1804,7 +1815,7 @@ mod tests {
         // run's actual inputs, NOT `config.formats`, so it must neither provision nor fatally fail on
         // the unprovisionable dictionary. (Under the old `config.formats`-based gate this aborted.)
         let host = MockHost::new();
-        host.put("a.md", "ふつうの文。\n");
+        host.put("a.md", "# 見出し\n\nふつうの文。\n");
         host.put(
             "c.json",
             &format!(

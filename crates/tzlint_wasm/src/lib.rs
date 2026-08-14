@@ -321,9 +321,11 @@ mod tests {
 
     #[test]
     fn a_rule_disabled_in_config_does_not_fire() {
+        // The doc is otherwise clean under the default-on markdownlint rules, so the disabled
+        // rule is the only one that could fire.
         let linter =
             Linter::from_config_json(r#"{ "rules": { "no-hankaku-kana": false } }"#).unwrap();
-        let json = linter.lint_to_json("ﾊﾛｰ\n").unwrap();
+        let json = linter.lint_to_json("# 見出し\n\nﾊﾛｰ\n").unwrap();
         assert_eq!(json, "[]", "disabled rule must not fire: {json}");
     }
 
@@ -334,8 +336,9 @@ mod tests {
 
     #[test]
     fn clean_text_yields_an_empty_array() {
+        // A well-formed markdown document satisfies the default-on markdownlint rules.
         let linter = Linter::from_config_json("").unwrap();
-        assert_eq!(linter.lint_to_json("ただのテキストです。\n").unwrap(), "[]");
+        assert_eq!(linter.lint_to_json("# 見出し\n\n本文。\n").unwrap(), "[]");
     }
 
     #[test]
