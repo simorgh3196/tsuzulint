@@ -1,15 +1,15 @@
-# Markdownlint (MD001–MD056) Parity Implementation Plan
+# Markdownlint (MD001–MD060) Parity Implementation Plan
 
 TsuzuLint に広く使われている `markdownlint` (`markdownlint-cli-2`) 互換の Markdown 構造・フォーマットルールを追加・サポートするための全体計画書です。
 
 ## 0. 実装状況（2026-08 現在）
 
-- **MD001〜MD056 全ルール実装済み**（各ルールは `crates/tzlint_rules/src/rules/` 配下にビルトインルールとして実装）。
+- **MD001〜MD060 全ルール実装済み**（各ルールは `crates/tzlint_rules/src/rules/` 配下にビルトインルールとして実装。実在ルールは MD057 が欠番のため MD058 `blanks-around-tables` / MD059 `descriptive-link-text` / MD060 `table-column-style` で完結）。
 - **移行互換（markdownlint とのデフォルト整合）**:
   - 全 markdownlint ルールは **言語中立**（日本語ドキュメントに限定しない。markdown 構造ルールはあらゆる文書で動作）。
   - **デフォルト ON**: 非 deprecated ルール（markdownlint の `default: true` に一致）。
   - **デフォルト OFF（deprecated）**: `first-heading-h1` (MD002), `ul-start-left` (MD006)。設定で明示的に有効化可能（`MD002`/`MD006` エイリアスも解決）。
-  - `first-line-h1` (MD041), `no-alt-text` (MD045), `table-column-count` (MD056) も markdownlint 同様デフォルト ON。
+  - `first-line-h1` (MD041), `no-alt-text` (MD045), `table-column-count` (MD056) に加え、後発の `blanks-around-tables` (MD058), `descriptive-link-text` (MD059), `table-column-style` (MD060) も markdownlint 同様デフォルト ON。
 - **テスト**: 各ルールに markdownlint の公式ドキュメント（`doc/Rules.md`）および実装セマンティクスに基づくパリティテストを同梱（同じ入力で同じ行を検出）。
 
 ## 1. ルール ID とエイリアス方針
@@ -20,7 +20,7 @@ TsuzuLint に広く使われている `markdownlint` (`markdownlint-cli-2`) 互�
 
 ---
 
-## 2. カテゴリ別全ルール一覧 (MD001〜MD056)
+## 2. カテゴリ別全ルール一覧 (MD001〜MD060)
 
 ### ① 見出し (Headings)
 
@@ -93,6 +93,7 @@ TsuzuLint に広く使われている `markdownlint` (`markdownlint-cli-2`) 互�
 | **MD052** | `reference-links-images` | 参照型リンク・画像の定義存在確認 | AST (Link/Def) | 中 |
 | **MD053** | `link-image-reference-definitions` | 未使用の参照型定義の禁止 | AST (Link/Def) | 中 |
 | **MD054** | `link-image-style` | リンク・画像の記述スタイル統一 | AST (Link) | 低 |
+| **MD059** | `descriptive-link-text` | リンクテキストは説明的であるべき（`here`/`link`/`more` 等を禁止） | AST (Link) | 中 |
 
 ### ⑥ HTML・テーブル (HTML & Tables)
 
@@ -102,6 +103,8 @@ TsuzuLint に広く使われている `markdownlint` (`markdownlint-cli-2`) 互�
 | **MD035** | `hr-style` | 水平線記号の統一 (`---`, `***` 等) | AST / ソース行 | 低 |
 | **MD055** | `table-pipe-style` | テーブルの枠線パイプ `\|` スタイル | AST (Table) | 低 |
 | **MD056** | `table-column-count` | テーブルの各行のカラム数一致 | AST (Table) | 🔥 高 |
+| **MD058** | `blanks-around-tables` | テーブルの前後には空行が必要 | AST + ソース行 | 🔥 高 |
+| **MD060** | `table-column-style` | テーブル列スタイル統一 (aligned / compact / tight) | ソース行 | 中 |
 
 ---
 
