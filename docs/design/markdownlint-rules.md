@@ -2,6 +2,16 @@
 
 TsuzuLint に広く使われている `markdownlint` (`markdownlint-cli-2`) 互換の Markdown 構造・フォーマットルールを追加・サポートするための全体計画書です。
 
+## 0. 実装状況（2026-08 現在）
+
+- **MD001〜MD056 全ルール実装済み**（各ルールは `crates/tzlint_rules/src/rules/` 配下にビルトインルールとして実装）。
+- **移行互換（markdownlint とのデフォルト整合）**:
+  - 全 markdownlint ルールは **言語中立**（日本語ドキュメントに限定しない。markdown 構造ルールはあらゆる文書で動作）。
+  - **デフォルト ON**: 非 deprecated ルール（markdownlint の `default: true` に一致）。
+  - **デフォルト OFF（deprecated）**: `first-heading-h1` (MD002), `ul-start-left` (MD006)。設定で明示的に有効化可能（`MD002`/`MD006` エイリアスも解決）。
+  - `first-line-h1` (MD041), `no-alt-text` (MD045), `table-column-count` (MD056) も markdownlint 同様デフォルト ON。
+- **テスト**: 各ルールに markdownlint の公式ドキュメント（`doc/Rules.md`）および実装セマンティクスに基づくパリティテストを同梱（同じ入力で同じ行を検出）。
+
 ## 1. ルール ID とエイリアス方針
 
 - **プライマリルール ID**: `kebab-case` 名（例: `heading-increment`, `no-trailing-spaces`）
