@@ -22,29 +22,30 @@ mod test_support;
 use serde_json::Value;
 
 use rules::{
-    arabic_kanji_numbers, blanks_around_fences, blanks_around_lists, code_block_style,
-    code_fence_style, commands_show_output, emphasis_style, fenced_code_language, first_heading_h1,
-    first_line_h1, heading_increment, heading_start_left, heading_style, headings_space, hr_style,
-    ja_no_abusage, ja_no_mixed_period, ja_no_redundant_expression, ja_no_successive_word,
-    ja_no_weak_phrase, ja_prh, ja_unnatural_alphabet, line_length, link_fragments,
-    link_image_reference_definitions, link_image_style, list_indent, list_marker_space, max_comma,
-    max_kanji_continuous_len, max_ten, no_alt_text, no_bare_urls, no_blanks_blockquote,
-    no_double_negative_ja, no_doubled_conjunction, no_doubled_conjunctive_particle_ga,
-    no_doubled_joshi, no_dropping_the_ra, no_duplicate_heading, no_emphasis_as_heading,
-    no_empty_links, no_exclamation_question_mark, no_hankaku_kana, no_hard_tabs, no_inline_html,
-    no_invalid_control_character, no_missing_space_at_heading, no_missing_space_closed_heading,
-    no_mix_dearu_desumasu, no_mixed_zenkaku_hankaku_alphabet, no_multiple_blanks,
-    no_multiple_space_at_heading, no_multiple_space_blockquote, no_multiple_space_closed_heading,
-    no_nfd, no_reversed_links, no_space_in_code, no_space_in_emphasis, no_space_in_links, no_todo,
-    no_trailing_punctuation, no_trailing_spaces, no_unmatched_pair, no_zero_width_spaces,
-    ol_prefix, proper_names, reference_links_images, required_headings, sentence_length, single_h1,
-    single_trailing_newline, strong_style, table_column_count, table_pipe_style, ul_indent,
-    ul_start_left, ul_style,
+    arabic_kanji_numbers, blanks_around_fences, blanks_around_lists, blanks_around_tables,
+    code_block_style, code_fence_style, commands_show_output, descriptive_link_text,
+    emphasis_style, fenced_code_language, first_heading_h1, first_line_h1, heading_increment,
+    heading_start_left, heading_style, headings_space, hr_style, ja_no_abusage, ja_no_mixed_period,
+    ja_no_redundant_expression, ja_no_successive_word, ja_no_weak_phrase, ja_prh,
+    ja_unnatural_alphabet, line_length, link_fragments, link_image_reference_definitions,
+    link_image_style, list_indent, list_marker_space, max_comma, max_kanji_continuous_len, max_ten,
+    no_alt_text, no_bare_urls, no_blanks_blockquote, no_double_negative_ja, no_doubled_conjunction,
+    no_doubled_conjunctive_particle_ga, no_doubled_joshi, no_dropping_the_ra, no_duplicate_heading,
+    no_emphasis_as_heading, no_empty_links, no_exclamation_question_mark, no_hankaku_kana,
+    no_hard_tabs, no_inline_html, no_invalid_control_character, no_missing_space_at_heading,
+    no_missing_space_closed_heading, no_mix_dearu_desumasu, no_mixed_zenkaku_hankaku_alphabet,
+    no_multiple_blanks, no_multiple_space_at_heading, no_multiple_space_blockquote,
+    no_multiple_space_closed_heading, no_nfd, no_reversed_links, no_space_in_code,
+    no_space_in_emphasis, no_space_in_links, no_todo, no_trailing_punctuation, no_trailing_spaces,
+    no_unmatched_pair, no_zero_width_spaces, ol_prefix, proper_names, reference_links_images,
+    required_headings, sentence_length, single_h1, single_trailing_newline, strong_style,
+    table_column_count, table_column_style, table_pipe_style, ul_indent, ul_start_left, ul_style,
 };
 pub use rules::{
     arabic_kanji_numbers::ArabicKanjiNumbers, blanks_around_fences::BlanksAroundFences,
-    blanks_around_lists::BlanksAroundLists, code_block_style::CodeBlockStyle,
-    code_fence_style::CodeFenceStyle, commands_show_output::CommandsShowOutput,
+    blanks_around_lists::BlanksAroundLists, blanks_around_tables::BlanksAroundTables,
+    code_block_style::CodeBlockStyle, code_fence_style::CodeFenceStyle,
+    commands_show_output::CommandsShowOutput, descriptive_link_text::DescriptiveLinkText,
     emphasis_style::EmphasisStyle, fenced_code_language::FencedCodeLanguage,
     first_heading_h1::FirstHeadingH1, first_line_h1::FirstLineH1,
     heading_increment::HeadingIncrement, heading_start_left::HeadingStartLeft,
@@ -78,8 +79,9 @@ pub use rules::{
     ol_prefix::OlPrefix, proper_names::ProperNames, reference_links_images::ReferenceLinksImages,
     required_headings::RequiredHeadings, sentence_length::SentenceLength, single_h1::SingleH1,
     single_trailing_newline::SingleTrailingNewline, strong_style::StrongStyle,
-    table_column_count::TableColumnCount, table_pipe_style::TablePipeStyle, ul_indent::UlIndent,
-    ul_start_left::UlStartLeft, ul_style::UlStyle,
+    table_column_count::TableColumnCount, table_column_style::TableColumnStyle,
+    table_pipe_style::TablePipeStyle, ul_indent::UlIndent, ul_start_left::UlStartLeft,
+    ul_style::UlStyle,
 };
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
@@ -163,6 +165,9 @@ pub const RULE_IDS: &[&str] = &[
     no_inline_html::ID,
     hr_style::ID,
     table_pipe_style::ID,
+    blanks_around_tables::ID,
+    descriptive_link_text::ID,
+    table_column_style::ID,
     ul_start_left::ID,
 ];
 
@@ -247,6 +252,9 @@ pub fn resolve_rule_id(id: &str) -> &str {
         "md048" | "code-fence-style" => code_fence_style::ID,
         "md047" | "single-trailing-newline" => single_trailing_newline::ID,
         "md056" | "table-column-count" => table_column_count::ID,
+        "md058" | "blanks-around-tables" => blanks_around_tables::ID,
+        "md059" | "descriptive-link-text" => descriptive_link_text::ID,
+        "md060" | "table-column-style" => table_column_style::ID,
         _ => id,
     }
 }
@@ -341,6 +349,9 @@ pub fn build_rule(id: &str, options: &Value, severity: Option<Severity>) -> Opti
         no_inline_html::ID => Box::new(NoInlineHtml::from_options(options)),
         hr_style::ID => Box::new(HrStyle::from_options(options)),
         table_pipe_style::ID => Box::new(TablePipeStyle::from_options(options)),
+        blanks_around_tables::ID => Box::new(BlanksAroundTables::new()),
+        descriptive_link_text::ID => Box::new(DescriptiveLinkText::from_options(options)),
+        table_column_style::ID => Box::new(TableColumnStyle::from_options(options)),
         ul_start_left::ID => Box::new(UlStartLeft::new()),
         _ => return None,
     };
@@ -674,6 +685,9 @@ mod tests {
         assert_eq!(resolve_rule_id("MD054"), "link-image-style");
         assert_eq!(resolve_rule_id("MD055"), "table-pipe-style");
         assert_eq!(resolve_rule_id("MD056"), "table-column-count");
+        assert_eq!(resolve_rule_id("MD058"), "blanks-around-tables");
+        assert_eq!(resolve_rule_id("MD059"), "descriptive-link-text");
+        assert_eq!(resolve_rule_id("MD060"), "table-column-style");
         assert_eq!(resolve_rule_id("MD006"), "ul-start-left");
         assert_eq!(resolve_rule_id("MD011"), "no-reversed-links");
         assert_eq!(resolve_rule_id("MD033"), "no-inline-html");

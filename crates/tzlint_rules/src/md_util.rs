@@ -504,6 +504,72 @@ pub fn normalize_label(label: &str) -> String {
         .join(" ")
 }
 
+/// The display width of `s` — an approximation of npm's `string-width` (used by markdownlint's
+/// table rules): East Asian wide/fullwidth characters and emoji count as 2 columns, combining
+/// and control characters as 0, ANSI escape sequences are ignored, everything else is 1.
+pub fn display_width(s: &str) -> usize {
+    let mut width = 0usize;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // Skip ANSI escape sequences: CSI `ESC [ params letter` (the common `\x1b[31m`).
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        width += display_char_width(c);
+    }
+    width
+}
+
+/// The display width of a single char (0, 1 or 2).
+fn display_char_width(c: char) -> usize {
+    let code = c as u32;
+    if c.is_control() {
+        return 0;
+    }
+    // Combining marks (Mn/Mc/Me) are zero-width.
+    if (0x0300..=0x036f).contains(&code)
+        || (0x1ab0..=0x1aff).contains(&code)
+        || (0x1dc0..=0x1dff).contains(&code)
+        || (0x20d0..=0x20ff).contains(&code)
+        || (0xfe20..=0xfe2f).contains(&code)
+    {
+        return 0;
+    }
+    if is_wide_char(code) {
+        return 2;
+    }
+    1
+}
+
+/// East Asian Width `W`/`F` (and common emoji) ranges — the chars `string-width` counts as 2.
+fn is_wide_char(code: u32) -> bool {
+    (0x1100..=0x115f).contains(&code) // Hangul Jamo
+        || (0x231a..=0x231b).contains(&code)
+        || (0x2e80..=0x303e).contains(&code) // CJK radicals … CJK symbols/punctuation
+        || (0x3041..=0x33ff).contains(&code) // Hiragana … CJK compatibility
+        || (0x3400..=0x4dbf).contains(&code) // CJK Extension A
+        || (0x4e00..=0x9fff).contains(&code) // CJK Unified Ideographs
+        || (0xa000..=0xa4cf).contains(&code) // Yi
+        || (0xa960..=0xa97f).contains(&code) // Hangul Jamo Extended-A
+        || (0xac00..=0xd7a3).contains(&code) // Hangul syllables
+        || (0xf900..=0xfaff).contains(&code) // CJK compatibility ideographs
+        || (0xfe10..=0xfe19).contains(&code)
+        || (0xfe30..=0xfe6b).contains(&code) // CJK compatibility forms
+        || (0xff00..=0xff60).contains(&code) // fullwidth forms
+        || (0xffe0..=0xffe6).contains(&code)
+        || (0x1f300..=0x1faff).contains(&code) // emoji blocks
+        || (0x20000..=0x2fffd).contains(&code) // CJK Extension B and later
+        || (0x30000..=0x3fffd).contains(&code)
+}
+
 /// Whether a link destination is a GitHub line-fragment (`#L10`, `#L10C5-L20C7`) — such
 /// fragments are always considered valid by MD051.
 pub fn is_line_fragment(fragment: &str) -> bool {
@@ -681,6 +747,19 @@ mod tests {
             parse_inline_link("[text]()"),
             Some(("text".to_string(), "".to_string()))
         );
+    }
+
+    #[test]
+    fn display_width_counts_wide_chars() {
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("a  b"), 4);
+        assert_eq!(display_width("あ"), 2);
+        assert_eq!(display_width("日本語"), 6);
+        assert_eq!(display_width("aあ"), 3);
+        assert_eq!(display_width("Ａ"), 2); // fullwidth Latin
+        assert_eq!(display_width("😀"), 2); // emoji
+        assert_eq!(display_width("e\u{301}"), 1); // combining accent is zero-width
+        assert_eq!(display_width("\x1b[31mred\x1b[0m"), 3); // ANSI escapes ignored
     }
 
     #[test]
