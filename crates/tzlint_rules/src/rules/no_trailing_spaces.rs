@@ -1,6 +1,5 @@
 //! `no-trailing-spaces` (MD009) — flag trailing spaces at the end of lines.
 
-use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
@@ -16,7 +15,7 @@ impl NoTrailingSpaces {
     /// Construct the rule.
     pub fn new() -> Self {
         NoTrailingSpaces {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
         }
     }
 }

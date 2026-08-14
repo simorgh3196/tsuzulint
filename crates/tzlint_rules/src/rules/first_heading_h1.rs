@@ -1,7 +1,6 @@
 //! `first-heading-h1` (MD002) — flag files whose first heading is not a top-level (H1) heading.
 
 use tzlint_ast::NodeKind;
-use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use crate::md_util::{heading_level, nodes_of_kind};
@@ -18,7 +17,7 @@ impl FirstHeadingH1 {
     /// Construct the rule.
     pub fn new() -> Self {
         FirstHeadingH1 {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
         }
     }
 }

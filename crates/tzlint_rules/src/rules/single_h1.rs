@@ -1,7 +1,6 @@
 //! `single-h1` (MD025) — flag multiple top-level headings (H1) in a document.
 
 use tzlint_ast::NodeKind;
-use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 /// The rule id.
@@ -16,7 +15,7 @@ impl SingleH1 {
     /// Construct the rule.
     pub fn new() -> Self {
         SingleH1 {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
         }
     }
 

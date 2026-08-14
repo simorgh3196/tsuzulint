@@ -1,6 +1,5 @@
 //! `no-missing-space-at-heading` (MD018) — flag ATX style headings without space after hashes.
 
-use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
@@ -16,7 +15,7 @@ impl NoMissingSpaceAtHeading {
     /// Construct the rule.
     pub fn new() -> Self {
         NoMissingSpaceAtHeading {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
         }
     }
 }

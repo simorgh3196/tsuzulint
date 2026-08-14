@@ -1,7 +1,6 @@
 //! `fenced-code-language` (MD040) — flag fenced code blocks without a specified language.
 
 use tzlint_ast::NodeKind;
-use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 /// The rule id.
@@ -16,7 +15,7 @@ impl FencedCodeLanguage {
     /// Construct the rule.
     pub fn new() -> Self {
         FencedCodeLanguage {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::CODE]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::CODE]),
         }
     }
 }

@@ -1,7 +1,6 @@
 //! `no-multiple-space-at-heading` (MD019) — flag ATX style headings with multiple spaces after hashes.
 
 use tzlint_ast::NodeKind;
-use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 /// The rule id.
@@ -16,8 +15,7 @@ impl NoMultipleSpaceAtHeading {
     /// Construct the rule.
     pub fn new() -> Self {
         NoMultipleSpaceAtHeading {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::HEADING])
-                .for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::HEADING]),
         }
     }
 }

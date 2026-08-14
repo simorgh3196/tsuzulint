@@ -1,6 +1,5 @@
 //! `single-trailing-newline` (MD047) — flag files that do not end with a single newline character.
 
-use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
@@ -16,7 +15,7 @@ impl SingleTrailingNewline {
     /// Construct the rule.
     pub fn new() -> Self {
         SingleTrailingNewline {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
         }
     }
 }

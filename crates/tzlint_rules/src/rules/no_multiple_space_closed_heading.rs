@@ -1,7 +1,6 @@
 //! `no-multiple-space-closed-heading` (MD021) — flag closed ATX headings with multiple spaces
 //! inside the hashes (`# Heading 1  ##`).
 
-use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
@@ -17,7 +16,7 @@ impl NoMultipleSpaceClosedHeading {
     /// Construct the rule.
     pub fn new() -> Self {
         NoMultipleSpaceClosedHeading {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
         }
     }
 }

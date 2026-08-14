@@ -2,7 +2,6 @@
 
 use serde_json::Value;
 use tzlint_ast::NodeKind;
-use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use crate::md_util::{heading_inner_text, heading_level, nodes_of_kind};
@@ -30,7 +29,7 @@ impl NoDuplicateHeading {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         NoDuplicateHeading {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
             siblings_only,
         }
     }

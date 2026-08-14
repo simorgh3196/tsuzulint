@@ -3,7 +3,6 @@
 //! unspecified heading).
 
 use serde_json::Value;
-use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
@@ -42,7 +41,7 @@ impl RequiredHeadings {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         RequiredHeadings {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
             required,
             match_case,
         }

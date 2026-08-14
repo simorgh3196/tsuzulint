@@ -1,7 +1,6 @@
 //! `table-column-count` (MD056) — flag tables with inconsistent column counts across rows.
 
 use tzlint_ast::NodeKind;
-use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 /// The rule id.
@@ -16,8 +15,7 @@ impl TableColumnCount {
     /// Construct the rule.
     pub fn new() -> Self {
         TableColumnCount {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TABLE])
-                .for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TABLE]),
         }
     }
 }

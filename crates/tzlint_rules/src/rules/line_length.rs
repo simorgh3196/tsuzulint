@@ -138,9 +138,7 @@ impl Rule for LineLength {
             let link_only = link_only_lines[line_idx];
             if self.strict {
                 // No exceptions other than definitions.
-            } else if self.stern && is_not_wrappable(line) {
-                continue;
-            } else if link_only {
+            } else if (self.stern && is_not_wrappable(line)) || link_only {
                 continue;
             }
             // Unless strict/stern, a trailing run of non-whitespace that starts within the limit

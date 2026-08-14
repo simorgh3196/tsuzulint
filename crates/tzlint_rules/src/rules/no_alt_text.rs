@@ -1,7 +1,6 @@
 //! `no-alt-text` (MD045) — flag images without alternate text.
 
 use tzlint_ast::NodeKind;
-use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 /// The rule id.
@@ -20,8 +19,7 @@ impl NoAltText {
                 ID,
                 Severity::Warning,
                 vec![NodeKind::IMAGE, NodeKind::IMAGE_REFERENCE],
-            )
-            .for_language(Lang::JA),
+            ),
         }
     }
 }

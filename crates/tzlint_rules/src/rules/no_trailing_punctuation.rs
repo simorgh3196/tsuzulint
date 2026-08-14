@@ -3,7 +3,6 @@
 use regex_lite::Regex;
 use serde_json::Value;
 use tzlint_ast::NodeKind;
-use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use crate::md_util::{heading_inner_text, nodes_of_kind};
@@ -35,7 +34,7 @@ impl NoTrailingPunctuation {
             .unwrap_or(DEFAULT_PUNCTUATION)
             .to_string();
         NoTrailingPunctuation {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
             punctuation,
         }
     }

@@ -1,7 +1,6 @@
 //! `no-missing-space-closed-heading` (MD020) — flag closed ATX headings missing a space inside
 //! the hashes (`#Heading 1#`).
 
-use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
@@ -18,7 +17,7 @@ impl NoMissingSpaceClosedHeading {
     /// Construct the rule.
     pub fn new() -> Self {
         NoMissingSpaceClosedHeading {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
         }
     }
 }

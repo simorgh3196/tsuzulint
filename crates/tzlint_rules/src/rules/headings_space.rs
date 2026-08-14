@@ -2,7 +2,6 @@
 
 use serde_json::Value;
 use tzlint_ast::NodeKind;
-use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use crate::md_util::{LineMap, nodes_of_kind};
@@ -36,7 +35,7 @@ impl HeadingsSpace {
             .and_then(Value::as_i64)
             .unwrap_or(1) as i32;
         HeadingsSpace {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
             lines_above,
             lines_below,
         }

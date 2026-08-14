@@ -1,6 +1,5 @@
 //! `no-multiple-blanks` (MD012) — flag multiple consecutive blank lines.
 
-use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
@@ -16,7 +15,7 @@ impl NoMultipleBlanks {
     /// Construct the rule.
     pub fn new() -> Self {
         NoMultipleBlanks {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
         }
     }
 }

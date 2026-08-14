@@ -87,14 +87,12 @@ impl Rule for NoMultipleSpaceBlockquote {
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
-                if j > i && j < bytes.len() {
-                    if self.list_items || !is_list_marker(content, j) {
-                        let start = byte_offset + i as u32;
-                        cx.report(
-                            Span::new(start, start + (j - i) as u32),
-                            "Multiple spaces after blockquote symbol.",
-                        );
-                    }
+                if j > i && j < bytes.len() && (self.list_items || !is_list_marker(content, j)) {
+                    let start = byte_offset + i as u32;
+                    cx.report(
+                        Span::new(start, start + (j - i) as u32),
+                        "Multiple spaces after blockquote symbol.",
+                    );
                 }
                 i = j;
             }

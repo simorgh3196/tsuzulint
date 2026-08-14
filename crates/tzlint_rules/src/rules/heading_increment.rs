@@ -1,7 +1,6 @@
 //! `heading-increment` (MD001) — flag heading levels that increment by more than one level at a time.
 
 use tzlint_ast::NodeKind;
-use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 /// The rule id.
@@ -16,7 +15,7 @@ impl HeadingIncrement {
     /// Construct the rule.
     pub fn new() -> Self {
         HeadingIncrement {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
         }
     }
 

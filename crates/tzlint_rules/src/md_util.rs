@@ -254,6 +254,90 @@ pub enum ReferenceKind {
     Shortcut,
 }
 
+/// A reference-link hit found by [`find_references`]: the resolved label (the reference label
+/// for full references, the text label for collapsed/shortcut ones), its byte span and kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceHit {
+    /// Byte offset of the opening `[` (or `![`).
+    pub start: usize,
+    /// Byte offset just past the final `]`.
+    pub end: usize,
+    /// The resolved reference label.
+    pub label: String,
+    /// Whether the label was looked up for this reference.
+    pub kind: ReferenceKind,
+    /// Whether the syntax was an image (`![…]`).
+    pub image: bool,
+}
+
+/// Scan `text` for reference-link syntax: `[text][ref]`, `[text][]`, `[text]` and the image
+/// forms. A `[text]` is treated as a shortcut only when not followed by `(` (an inline link) or
+/// `[` (a full reference) — mirroring the parser, which only keeps undefined references as text.
+pub fn find_references(text: &str) -> Vec<ReferenceHit> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find('[') {
+        let start = pos + rel;
+        let after = &text[start..];
+        let image = after.starts_with("![");
+        let body_start = start + if image { 2 } else { 1 };
+        let body = &text[body_start..];
+        let Some(close) = body.find(']') else {
+            break;
+        };
+        let label = &body[..close];
+        let after_close = body_start + close + 1;
+        let tail = &text[after_close..];
+        if let Some(inner) = tail.strip_prefix('[') {
+            let Some(c2) = inner.find(']') else {
+                break;
+            };
+            let ref_label = &inner[..c2];
+            if ref_label.is_empty() {
+                out.push(ReferenceHit {
+                    start,
+                    end: after_close + c2 + 1,
+                    label: label.to_string(),
+                    kind: ReferenceKind::Collapsed,
+                    image,
+                });
+            } else {
+                out.push(ReferenceHit {
+                    start,
+                    end: after_close + c2 + 1,
+                    label: ref_label.to_string(),
+                    kind: ReferenceKind::Full,
+                    image,
+                });
+            }
+            pos = after_close + c2 + 1;
+            continue;
+        }
+        if !tail.starts_with('(') {
+            out.push(ReferenceHit {
+                start,
+                end: after_close,
+                label: label.to_string(),
+                kind: ReferenceKind::Shortcut,
+                image,
+            });
+        }
+        pos = after_close;
+    }
+    out
+}
+
+/// A link/image reference definition: its label, destination and the 0-based source line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionInfo {
+    /// The label (as written).
+    pub label: String,
+    /// The destination (angle brackets stripped, title dropped).
+    pub destination: String,
+    /// 0-based line index of the definition in the document.
+    pub line: usize,
+}
+
 /// Parse the raw text of a reference link/image (`[text][ref]`, `[text][]`, `[text]` or the
 /// `![…]` image forms) into the resolved label and its syntax kind.
 pub fn parse_reference(text: &str) -> Option<(String, ReferenceKind)> {
@@ -338,6 +422,21 @@ pub fn parse_inline_link(text: &str) -> Option<(String, String)> {
     None
 }
 
+/// Collect every link/image reference definition in document order. Returns `(label, destination,
+/// line_index)` tuples; labels are case-folded (CommonMark labels are case-insensitive).
+pub fn collect_definitions<'ast>(root: NodeRef<'ast>, map: &LineMap<'_>) -> Vec<DefinitionInfo> {
+    nodes_of_kind(root, NodeKind::DEFINITION)
+        .map(|node| {
+            let text = node.text();
+            DefinitionInfo {
+                label: normalize_label(definition_label(text).unwrap_or_default().as_str()),
+                destination: definition_destination(text).unwrap_or_default(),
+                line: map.line_of(node.span().start),
+            }
+        })
+        .collect()
+}
+
 /// The first HTML tag name in an HTML node's text, or `None`. `close` is true for `</tag>` forms;
 /// comments and declarations (`<!--…-->`, `<!DOCTYPE…>`) return `None`.
 pub fn html_tag_info(text: &str) -> Option<(String, bool)> {
@@ -357,6 +456,85 @@ pub fn html_tag_info(text: &str) -> Option<(String, bool)> {
     let close = name.starts_with('/');
     let name = name.trim_start_matches('/').to_ascii_lowercase();
     Some((name, close))
+}
+
+/// Every HTML tag in `text`: `(name, is_closing, start, end)` — the name lowercased, whether the
+/// tag is a closing `</tag>` form, and the absolute byte span of the whole `<…>` tag (name + attrs).
+/// Comments, declarations (`<!DOCTYPE…>`, `<!--…-->`) and processing instructions are skipped.
+pub fn html_tags(text: &str) -> Vec<(String, bool, usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find('<') {
+        let start = pos + rel;
+        let after = &text[start + 1..];
+        if after.starts_with('!') || after.starts_with('?') {
+            match after.find('>') {
+                Some(i) => pos = start + 1 + i + 1,
+                None => break,
+            }
+            continue;
+        }
+        let name_end = after
+            .find(|c| [' ', '\t', '\n', '/', '>'].contains(&c))
+            .unwrap_or(after.len());
+        let raw_name = &after[..name_end];
+        if raw_name.is_empty() {
+            pos = start + 1;
+            continue;
+        }
+        let close = raw_name.starts_with('/');
+        let name = raw_name.trim_start_matches('/').to_ascii_lowercase();
+        let tag_end = match after.find('>') {
+            Some(i) => start + 1 + i,
+            None => text.len(),
+        };
+        out.push((name, close, start, tag_end + 1));
+        pos = tag_end + 1;
+    }
+    out
+}
+
+/// Normalize a reference-label or definition-label the way markdownlint does (CommonMark labels
+/// are case-insensitive and whitespace-collapsed): lowercase, trim, collapse runs of whitespace.
+pub fn normalize_label(label: &str) -> String {
+    label
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a link destination is a GitHub line-fragment (`#L10`, `#L10C5-L20C7`) — such
+/// fragments are always considered valid by MD051.
+pub fn is_line_fragment(fragment: &str) -> bool {
+    let Some(rest) = fragment.strip_prefix('#') else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let single = |s: &str| -> bool {
+        let Some(s) = s.strip_prefix('L') else {
+            return false;
+        };
+        let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return false;
+        }
+        let s = &s[digits..];
+        let Some(s) = s.strip_prefix('C') else {
+            return s.is_empty();
+        };
+        let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        digits > 0 && s[digits..].is_empty()
+    };
+    match second {
+        None => single(first),
+        Some(second) => single(first) && single(second),
+    }
 }
 
 /// Percent-encode a string like JavaScript's `encodeURIComponent` (used for GitHub-style heading
