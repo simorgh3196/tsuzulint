@@ -3,7 +3,8 @@
 **日本語** | [English](README.en.md)
 
 > **ステータス: プレリリース（0.1.0 開発中）。** 日本語リントの中核は完成済みです — 23ルールの
-> `textlint-rule-preset-ja-technical-writing` と完全パリティ（組み込みルールは合計26）、形態素解析
+> `textlint-rule-preset-ja-technical-writing` と完全パリティ（同プリセットにはオリジナルの
+> `no-mixed-zenkaku-hankaku-alphabet` を加えた24ルール、組み込みルールは合計81）、形態素解析
 > ベースの文体ルール、`prh` 相当の表記ゆれ/用語ルールを搭載。残る 0.1.0 の作業は VSCode 拡張とリリース
 > パッケージングです。マイルストーンは [`docs/roadmap.md`](docs/roadmap.md) を参照してください。
 
@@ -91,7 +92,9 @@ cargo test           # または: just test
 just check           # rustfmt + clippy + tests（CI と同等）
 ```
 
-MSRV: Rust **1.94** — ローリングポリシー: **最新安定版 − 2**（wasmtime の「直近3つの安定版」に追従）。
+ビルド時間・ディスク・worktreeキャッシュの方針は [`docs/build-cache.md`](docs/build-cache.md) を参照してください。
+
+MSRV: Rust **1.98** — ローリングポリシー: **最新安定版 − 2**（wasmtime の「直近3つの安定版」に追従）。
 Rust のリリースごとに更新します。開発は最新安定版で行います。
 ライセンス: **Apache-2.0**。
 

@@ -3,7 +3,8 @@
 [日本語](README.md) | **English**
 
 > **Status: pre-release (0.1.0 in progress).** The Japanese linting core is complete — full parity
-> with the 23-rule `textlint-rule-preset-ja-technical-writing` (26 built-in rules in total),
+> with the 23-rule `textlint-rule-preset-ja-technical-writing` (24 rules in this preset including
+> one tsuzulint-original addition; 81 built-in rules in total),
 > morphology-driven style rules, and a `prh`-equivalent terminology rule. The VSCode extension and
 > release packaging are the remaining 0.1.0 work. See [`docs/roadmap.md`](docs/roadmap.md) for milestones.
 
@@ -95,7 +96,7 @@ cargo test           # or: just test
 just check           # rustfmt + clippy + tests (CI-equivalent)
 ```
 
-MSRV: Rust **1.94** — rolling policy: **latest stable − 2** (tracking wasmtime's "last 3
+MSRV: Rust **1.98** — rolling policy: **latest stable − 2** (tracking wasmtime's "last 3
 stable releases"); bumped each Rust release. Development uses the latest stable.
 License: **Apache-2.0**.
 

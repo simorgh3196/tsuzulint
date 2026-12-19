@@ -8,7 +8,7 @@ all of them give you the same command.
 
 ## From source (works today)
 
-With a [Rust toolchain](https://rustup.rs/) (MSRV **1.94**):
+With a [Rust toolchain](https://rustup.rs/) (MSRV **1.98**):
 
 ```sh
 # Install the latest from git (the binary lands in ~/.cargo/bin):

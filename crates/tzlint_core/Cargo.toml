@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+homepage.workspace = true
 description = "TsuzuLint core: parser + lint engine + config + cache + centralized io. Native and wasm32."
 
 [lints]
@@ -30,5 +35,5 @@ url = { workspace = true }
 # `rustls`/`aws-lc-rs` + `tokio`): the test validates a self-contained schema in memory and never
 # fetches remote `$ref`s, so no HTTP client is needed. Keeps the lone vetted HTTP client `ureq`
 # (CLI host) as the only network stack in the tree.
-jsonschema = { version = "=0.55.1", default-features = false }
+jsonschema = { version = "=0.66.1", default-features = false }
 serde_json = { workspace = true }

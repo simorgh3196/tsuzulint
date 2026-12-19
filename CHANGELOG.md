@@ -90,6 +90,13 @@ accumulate as the release is built.
 - **WebAssembly bindings (`tzlint_wasm`).** A `TsuzuLint` binding exposing `lint`, plus
   `registerDictionary` for host-supplied morphology dictionaries, shipped as lean
   (no tokenizer) and full (`morphology` feature) artifacts.
+- **Markdownlint rules.** The markdownlint MD001-MD060 family (with MD057 excepted, as in
+  markdownlint) ships as built-in Markdown-structural rules, addressable by MD number or
+  kebab-case id; see [`docs/design/markdownlint-rules.md`](docs/design/markdownlint-rules.md).
+- **Rust library facade (`tzlint`).** A `tzlint::Linter` embedding surface built from a JSON
+  config (`from_config_json`) or the default config, with `lint_text` / `lint_to_json` /
+  `fix_text`, sharing the CLI's rule resolution (`resolve_rules`) and document-language scoping;
+  the optional `morphology` feature bundles the Japanese morphology backend.
 - **Frozen ABIs.** `AstCoreV1` and `MorphologyV1` are frozen and extended only via
   additive tables.
 

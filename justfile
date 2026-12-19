@@ -7,6 +7,11 @@ default:
 build:
     cargo build --workspace
 
+# Drop this worktree's target/ (regenerable; the compiler cache in ~/.cargo survives).
+# Per-worktree targets are deliberate — see docs/build-cache.md.
+clean:
+    cargo clean
+
 # Tests run via nextest; doctests run separately (nextest does not execute doctests).
 test:
     cargo nextest run --workspace

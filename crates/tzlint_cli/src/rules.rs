@@ -9,37 +9,21 @@
 //! `from_options` and wraps it for a severity override). A rule absent from `config.rules` runs
 //! with default options and its default severity. Unknown rule ids in config are surfaced via
 //! [`unknown_rule_ids`] so a typo'd setting is not silently ignored.
+//!
+//! The resolver itself ([`resolve_rules`]/[`resolve_rules_from_map`]) lives in the `tzlint`
+//! facade, re-exported here: the CLI-specific layering (language scoping, column overlays) is
+//! built on top of it in this module, and library/wasm embedders share the same resolution.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde_json::Value;
 use tzlint_ast::morphology::Lang;
 use tzlint_core::processor::{ColumnTarget, DelimitedConfig};
 use tzlint_core::{Config, ProcessorConfig, RegionRules, RuleSetting};
 use tzlint_pdk::{Rule, RuleId, Severity};
-use tzlint_rules::{RULE_IDS, build_rule};
+use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
 
-/// Build the boxed rule set for an explicit rule-settings map (every built-in on by default,
-/// minus those turned off, each with its configured options/severity).
-#[must_use]
-pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<dyn Rule>> {
-    RULE_IDS
-        .iter()
-        .filter_map(|id| match rules.get(&RuleId::from(*id)) {
-            Some(RuleSetting::Off) => None,
-            Some(RuleSetting::On { severity, options }) => build_rule(id, options, *severity),
-            None => build_rule(id, &Value::Null, None),
-        })
-        .collect()
-}
-
-/// Build the boxed rule set to run for `config`: every built-in rule (in [`RULE_IDS`] order)
-/// except those a `config.rules` entry turns off, each constructed with its configured options
-/// and severity.
-#[must_use]
-pub fn resolve_rules(config: &Config) -> Vec<Box<dyn Rule>> {
-    resolve_rules_from_map(&config.rules)
-}
+pub use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map};
 
 /// Whether **any** rule runs anywhere under `config`: the base set, or any column overlay
 /// (`formats.*.columns.*.rules`). A column overlay can re-enable a rule the base turned off, so a
@@ -52,11 +36,9 @@ pub fn any_effective_rules(config: &Config) -> bool {
     }
     config.formats.values().any(|fmt| {
         fmt.columns.iter().any(|col| {
-            // base ⊕ column overlay (column wins) — same layering as `region_rules_for`.
-            let mut merged = config.rules.clone();
-            for (id, setting) in &col.rules {
-                merged.insert(id.clone(), setting.clone());
-            }
+            // base ⊕ column overlay (column wins, aliases canonicalized per layer) — same
+            // layering as `region_rules_for`.
+            let merged = merge_rule_settings(&config.rules, &col.rules);
             !resolve_rules_from_map(&merged).is_empty()
         })
     })
@@ -110,11 +92,8 @@ pub fn region_rules_for(config: &Config, ext: Option<&str>) -> RegionRules {
     let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang));
     if let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) {
         for col in &fmt.columns {
-            // base ⊕ column overlay (column wins).
-            let mut merged = config.rules.clone();
-            for (id, setting) in &col.rules {
-                merged.insert(id.clone(), setting.clone());
-            }
+            // base ⊕ column overlay (column wins, aliases canonicalized per layer).
+            let merged = merge_rule_settings(&config.rules, &col.rules);
             let rules = scope_to_language(resolve_rules_from_map(&merged), lang);
             match &col.selector {
                 tzlint_core::processor::ColumnSelector::Index(one_based) => {
@@ -156,20 +135,36 @@ pub fn rule_infos(config: &Config) -> Vec<RuleInfo> {
         .collect()
 }
 
-/// The [`RuleInfo`] for one rule id, or `None` if it is not a built-in rule.
+/// The [`RuleInfo`] for one rule id or alias (e.g. "MD001"), or `None` if it is not a built-in rule.
 #[must_use]
 pub fn rule_info(config: &Config, id: &str) -> Option<RuleInfo> {
+    let canonical = tzlint_rules::resolve_rule_id(id);
     RULE_IDS
         .iter()
-        .find(|known| **known == id)
+        .find(|known| **known == canonical)
         .map(|known| rule_info_for(config, known))
 }
 
 /// Compute the effective state of `id` under `config`. `id` must be a built-in rule id (a
 /// `&'static str` from [`RULE_IDS`]) so the resulting [`RuleInfo`] can borrow it.
 fn rule_info_for(config: &Config, id: &'static str) -> RuleInfo {
-    let setting = config.rules.get(&RuleId::from(id));
-    let enabled = !matches!(setting, Some(RuleSetting::Off));
+    // Same precedence as the resolver (`canonicalize_rule_settings` in the facade): a
+    // canonical-id entry beats an alias entry for the same rule within the same layer.
+    let canonical_key = RuleId::from(id);
+    let setting = config.rules.get(&canonical_key).or_else(|| {
+        config.rules.iter().find_map(|(k, v)| {
+            if k.as_str() != id && tzlint_rules::resolve_rule_id(k.as_str()) == id {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    });
+    let enabled = match setting {
+        Some(RuleSetting::Off) => false,
+        Some(RuleSetting::On { .. }) => true,
+        None => !is_default_off(id),
+    };
     let (override_severity, options) = match setting {
         Some(RuleSetting::On { severity, options }) => {
             let options = (!options.is_null()).then(|| options.clone());
@@ -199,7 +194,7 @@ pub fn unknown_rule_ids(config: &Config) -> Vec<String> {
         .rules
         .keys()
         .map(|id| id.as_str())
-        .filter(|id| !known.contains(id))
+        .filter(|id| !known.contains(tzlint_rules::resolve_rule_id(id)))
         .map(str::to_string)
         .collect()
 }
@@ -233,10 +228,10 @@ mod tests {
     }
 
     #[test]
-    fn default_config_runs_every_built_in_rule() {
+    fn default_config_runs_default_enabled_rules() {
         let rules = resolve_rules(&Config::default());
-        assert_eq!(rules.len(), RULE_IDS.len());
-        assert_eq!(ids(&rules), RULE_IDS);
+        let expected_count = RULE_IDS.len() - tzlint_rules::DEFAULT_OFF_RULE_IDS.len();
+        assert_eq!(rules.len(), expected_count);
     }
 
     #[test]
@@ -244,7 +239,8 @@ mod tests {
         let target = RULE_IDS[0];
         let config = config_with(&[(target, RuleSetting::Off)]);
         let remaining = ids(&resolve_rules(&config));
-        assert_eq!(remaining.len(), RULE_IDS.len() - 1);
+        let expected_count = RULE_IDS.len() - tzlint_rules::DEFAULT_OFF_RULE_IDS.len() - 1;
+        assert_eq!(remaining.len(), expected_count);
         assert!(
             !remaining.contains(&target.to_string()),
             "{target} should be disabled"
@@ -303,12 +299,11 @@ mod tests {
         let infos = rule_infos(&Config::default());
         assert_eq!(infos.len(), RULE_IDS.len());
         assert_eq!(infos.iter().map(|i| i.id).collect::<Vec<_>>(), RULE_IDS);
-        assert!(
-            infos
-                .iter()
-                .all(|i| i.enabled && !i.severity_overridden && i.options.is_none()),
-            "default config: every rule enabled, default severity, no options"
-        );
+        for info in &infos {
+            assert_eq!(info.enabled, !is_default_off(info.id));
+            assert!(!info.severity_overridden);
+            assert!(info.options.is_none());
+        }
     }
 
     #[test]
@@ -317,11 +312,8 @@ mod tests {
         let infos = rule_infos(&config_with(&[(target, RuleSetting::Off)]));
         let info = infos.iter().find(|i| i.id == target).unwrap();
         assert!(!info.enabled);
-        // The others stay enabled.
-        assert_eq!(
-            infos.iter().filter(|i| i.enabled).count(),
-            RULE_IDS.len() - 1
-        );
+        let expected_enabled = RULE_IDS.len() - tzlint_rules::DEFAULT_OFF_RULE_IDS.len() - 1;
+        assert_eq!(infos.iter().filter(|i| i.enabled).count(), expected_enabled);
     }
 
     #[test]
@@ -357,6 +349,32 @@ mod tests {
     }
 
     #[test]
+    fn rule_info_canonical_spelling_wins_over_alias_in_same_layer() {
+        use tzlint_pdk::Severity;
+        let config = config_with(&[
+            ("MD009", RuleSetting::Off),
+            (
+                "no-trailing-spaces",
+                RuleSetting::On {
+                    severity: Some(Severity::Error),
+                    options: Value::Null,
+                },
+            ),
+        ]);
+        let info = rule_info(&config, "no-trailing-spaces").unwrap();
+        assert!(info.enabled);
+        assert!(info.severity_overridden);
+        assert_eq!(info.severity, Severity::Error);
+    }
+
+    #[test]
+    fn rule_info_accepts_md_alias() {
+        let info = rule_info(&Config::default(), "MD001");
+        assert!(info.is_some());
+        assert_eq!(info.unwrap().id, "heading-increment");
+    }
+
+    #[test]
     fn rule_info_unknown_is_none() {
         assert!(rule_info(&Config::default(), "definitely-not-a-rule").is_none());
     }
@@ -379,6 +397,7 @@ mod processing_builders {
     use std::collections::BTreeMap;
     use tzlint_core::processor::{ColumnSelector, ParseMode};
     use tzlint_core::{ColumnConfig, Config, FormatConfig};
+    use tzlint_pdk::RuleId;
 
     fn csv_config() -> Config {
         let mut formats = BTreeMap::new();
@@ -459,6 +478,60 @@ mod processing_builders {
     }
 
     #[test]
+    fn facade_linter_matches_cli_resolver_path() {
+        // Dispatch parity: the `tzlint` facade `Linter` and the CLI resolver path
+        // (`region_rules_for` + `lint_document`) must report identical diagnostics for the
+        // same config and text, including language scoping. This lives in the CLI crate
+        // because the CLI is a binary crate whose resolver path is not importable from the
+        // facade's own tests.
+        use tzlint_core::{ConfigFormat, ProcessorConfig, Registry, lint_document};
+        use tzlint_pdk::Diagnostic;
+
+        fn normalised(diagnostics: &[Diagnostic]) -> Vec<(String, Severity, u32, u32, String)> {
+            diagnostics
+                .iter()
+                .map(|d| {
+                    (
+                        d.rule_id.as_str().to_string(),
+                        d.severity,
+                        d.span.start,
+                        d.span.end,
+                        d.message.clone(),
+                    )
+                })
+                .collect()
+        }
+
+        let text = "# 見出し\n\nﾊﾛｰ\n";
+        for (config_json, expect_hankaku) in [(r#"{ "language": "ja" }"#, true), (r#"{}"#, false)] {
+            let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
+            let registry = Registry::with_builtins();
+            let cli_diags = lint_document(
+                Some("md"),
+                text,
+                &registry,
+                &ProcessorConfig::default(),
+                &region_rules_for(&config, Some("md")),
+                None,
+            )
+            .unwrap();
+            let facade_diags = tzlint::Linter::from_config_json(config_json)
+                .unwrap()
+                .lint_text(text)
+                .unwrap();
+            assert_eq!(
+                normalised(&facade_diags),
+                normalised(&cli_diags),
+                "facade and CLI paths diverged for config {config_json}"
+            );
+            let fired = facade_diags
+                .iter()
+                .any(|d| d.rule_id.as_str() == "no-hankaku-kana");
+            assert_eq!(fired, expect_hankaku, "config {config_json}");
+        }
+    }
+
+    #[test]
     fn region_rules_for_layers_column_overlay_over_base() {
         use tzlint_core::RegionTag;
         // Base disables no-todo; the body column re-enables it. The whole region uses the base
@@ -504,6 +577,96 @@ mod processing_builders {
         // A markdown file (no csv overlay) yields only the base set, never the column overlay.
         let md = region_rules_for(&config, Some("md"));
         assert!(!has(&md.for_tag(&RegionTag::whole()), "no-todo"));
+    }
+
+    fn overlay_config(base_id: &str, overlay_id: &str) -> Config {
+        let mut formats = BTreeMap::new();
+        let mut overlay = BTreeMap::new();
+        overlay.insert(
+            RuleId::from(overlay_id),
+            RuleSetting::On {
+                severity: None,
+                options: Value::Null,
+            },
+        );
+        formats.insert(
+            "csv".into(),
+            FormatConfig {
+                has_header: true,
+                delimiter: None,
+                columns: vec![ColumnConfig {
+                    selector: ColumnSelector::Name("body".into()),
+                    parse_mode: ParseMode::PlainText,
+                    rules: overlay,
+                }],
+            },
+        );
+        let mut base_rules = BTreeMap::new();
+        base_rules.insert(RuleId::from(base_id), RuleSetting::Off);
+        Config {
+            rules: base_rules,
+            formats,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn column_overlay_wins_across_alias_spellings() {
+        use tzlint_core::RegionTag;
+        let has = |rules: &[&dyn Rule], id: &str| rules.iter().any(|r| r.meta().id.as_str() == id);
+        // Base disables via alias, column re-enables via canonical id.
+        let config = overlay_config("MD009", "no-trailing-spaces");
+        let rr = region_rules_for(&config, Some("csv"));
+        assert!(!has(&rr.for_tag(&RegionTag::whole()), "no-trailing-spaces"));
+        assert!(has(
+            &rr.for_tag(&RegionTag::column(1, Some("body".into()))),
+            "no-trailing-spaces"
+        ));
+        // Base disables via canonical id, column re-enables via alias.
+        let config = overlay_config("no-trailing-spaces", "MD009");
+        let rr = region_rules_for(&config, Some("csv"));
+        assert!(!has(&rr.for_tag(&RegionTag::whole()), "no-trailing-spaces"));
+        assert!(has(
+            &rr.for_tag(&RegionTag::column(1, Some("body".into()))),
+            "no-trailing-spaces"
+        ));
+    }
+
+    #[test]
+    fn any_effective_rules_sees_alias_re_enabled_column_rule() {
+        // Base disables everything, spelling this rule by its MD alias; the column overlay
+        // re-enables it by canonical id. Pre-fix, the merged map keeps both keys and the
+        // resolver's first match (the alias, sorted first) wins, hiding the re-enable.
+        let mut base = all_base_off();
+        base.remove(&RuleId::from("no-trailing-spaces"));
+        base.insert(RuleId::from("MD009"), RuleSetting::Off);
+        let mut overlay = BTreeMap::new();
+        overlay.insert(
+            RuleId::from("no-trailing-spaces"),
+            RuleSetting::On {
+                severity: None,
+                options: Value::Null,
+            },
+        );
+        let mut formats = BTreeMap::new();
+        formats.insert(
+            "csv".into(),
+            FormatConfig {
+                has_header: true,
+                delimiter: None,
+                columns: vec![ColumnConfig {
+                    selector: ColumnSelector::Name("body".into()),
+                    parse_mode: ParseMode::PlainText,
+                    rules: overlay,
+                }],
+            },
+        );
+        let config = Config {
+            rules: base,
+            formats,
+            ..Default::default()
+        };
+        assert!(any_effective_rules(&config));
     }
 
     /// A config that disables every built-in rule in the base set.

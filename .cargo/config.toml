@@ -1,0 +1,10 @@
+# Local build settings shared by every worktree of this repo (no per-machine paths here).
+#
+# incremental = false: incremental artifacts are not reusable across worktrees and they
+# defeat content-addressed compiler caches (kache/sccache). Measured on the maintainer's
+# Mac (cold `-p tzlint_cli`, cache wrapper off): incremental off + line-tables-only debug
+# info built in 11.8s / 517MiB vs the default 13.6s / 702MiB, and a touched-file rebuild
+# stayed ~1s because the workspace is small. See docs/build-cache.md.
+# Rollback: delete this file (or this key) and rebuild.
+[build]
+incremental = false

@@ -1,11 +1,14 @@
 # Embedding and distribution
 
-> Status: template (M0). "Compiles to wasm" ≠ embeddable for free.
+> Status: the Rust embedding surface ships as the `tzlint` facade crate (`tzlint::Linter`);
+> the wasm, npm, and LSP notes below describe the remaining surfaces. "Compiles to wasm" ≠
+> embeddable for free.
 
 Three deliberate, semver'd surfaces:
 
 1. **Rust library** (`tzlint_core` + a thin `tzlint` facade): a small stable embedding API
-   (`Engine::lint(text, config) -> Diagnostics`), distinct from the plugin ABI.
+   built on `tzlint::Linter::from_config_json(config_json)` and `lint_text(text) ->
+   Result<Vec<Diagnostic>, Error>`, distinct from the plugin ABI.
 2. **npm package via `wasm-bindgen`:** one artifact for **browser and Node**, ergonomic JS
    API. The "write once" surface for JS/TS embedders.
 3. **Optional Node native addon (`napi-rs`):** only if the wasm path is too slow.

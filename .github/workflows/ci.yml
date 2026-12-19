@@ -153,17 +153,17 @@ jobs:
             || (echo "blake3 must be configured with features = [\"pure\"]"; exit 1)
 
   msrv:
-    name: MSRV 1.94
+    name: MSRV 1.98
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # Pin the *action* to a branch ref (not the `@1.94.0` version tag) so Dependabot
+      # Pin the *action* to a branch ref (not the `@1.98.0` version tag) so Dependabot
       # doesn't bump it to the newest tag (e.g. a not-yet-released Rust). The MSRV is
       # selected explicitly via `toolchain` — keep it in sync with `rust-version` in the
       # root Cargo.toml `[workspace.package]`.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.98.0"
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace
 
@@ -192,13 +192,15 @@ jobs:
       # (`cargo llvm-cov --doctests`) and is intentionally omitted here.
       # Accumulate runs into one report: the default workspace tests, then the native backend's
       # mapping tests behind `embed-ipadic` (otherwise `LinderaProvider::analyze` reads as uncovered,
-      # since the default run only exercises its error paths), then the wasm bindings' `morphology`
+      # since the default run only exercises its error paths), then the facade's `morphology`
       # feature (so `register_dictionary` / pin decoding are measured, not just the lean path).
+      # The facade, not `tzlint_wasm`: the Linter core and its native tests moved there, and the
+      # wasm crate's remaining tests are wasm-bindgen tests that do not run on this host.
       - name: Generate coverage (lcov)
         run: |
           cargo llvm-cov nextest --workspace --no-tests=warn --no-report
           cargo llvm-cov nextest -p tzlint_morphology_native --features embed-ipadic --no-report
-          cargo llvm-cov nextest -p tzlint_wasm --features morphology --no-report
+          cargo llvm-cov nextest -p tzlint --features morphology --no-report
           cargo llvm-cov report --lcov --output-path lcov.info
       - name: Upload to Codecov
         uses: codecov/codecov-action@v7

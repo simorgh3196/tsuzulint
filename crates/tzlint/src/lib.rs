@@ -1,0 +1,598 @@
+//! `tzlint` — the embeddable Rust facade for TsuzuLint.
+//!
+//! [`Linter`] is the small stable embedding surface: build it from a JSON config (or take the
+//! default), then lint Markdown text in memory. It resolves the built-in rule set from the config
+//! through [`resolve_rules`] — the single source used by the CLI and the WebAssembly bindings —
+//! and scopes it to the config's document language, so the library, CLI, and wasm entry points
+//! report identical diagnostics for identical input. Enable the `morphology` feature to bundle
+//! the Japanese morphology backend and register a dictionary with
+//! [`Linter::register_dictionary`].
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde_json::Value;
+use tzlint_core::{
+    ConfigError, ConfigFormat, MorphologyRegistry, ParseError, ProcessorConfig, RegionRules,
+    Registry, RuleSetting, lint_document,
+};
+#[cfg(feature = "morphology")]
+use tzlint_pdk::MorphologyError;
+use tzlint_pdk::{Rule, RuleId, Severity};
+use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
+
+pub use tzlint_core::Config;
+pub use tzlint_pdk::Diagnostic;
+
+/// Why building or running a [`Linter`] failed.
+#[derive(Debug)]
+pub enum Error {
+    /// The config JSON did not parse or failed validation.
+    Config(ConfigError),
+    /// The document could not be processed.
+    Lint(ParseError),
+    /// Serializing diagnostics to JSON failed.
+    Json(serde_json::Error),
+    /// [`Linter::register_dictionary`] was given a language with no backend.
+    #[cfg(feature = "morphology")]
+    UnsupportedLanguage(String),
+    /// [`Linter::register_dictionary`] was given a malformed dictionary pin.
+    #[cfg(feature = "morphology")]
+    InvalidPin(String),
+    /// The dictionary blob failed pin verification or decompression.
+    #[cfg(feature = "morphology")]
+    Dictionary(tzlint_core::DictError),
+    /// The morphology backend rejected the decompressed dictionary.
+    #[cfg(feature = "morphology")]
+    Morphology(MorphologyError),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Config(e) => write!(f, "{e}"),
+            Error::Lint(e) => write!(f, "{e}"),
+            Error::Json(e) => write!(f, "failed to serialize diagnostics: {e}"),
+            #[cfg(feature = "morphology")]
+            Error::UnsupportedLanguage(lang) => {
+                write!(f, "unsupported morphology language '{lang}' (only 'ja')")
+            }
+            #[cfg(feature = "morphology")]
+            Error::InvalidPin(message) => write!(f, "{message}"),
+            #[cfg(feature = "morphology")]
+            Error::Dictionary(e) => write!(f, "{e}"),
+            #[cfg(feature = "morphology")]
+            Error::Morphology(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Config(e) => Some(e),
+            Error::Lint(e) => Some(e),
+            Error::Json(e) => Some(e),
+            #[cfg(feature = "morphology")]
+            Error::Dictionary(e) => Some(e),
+            #[cfg(feature = "morphology")]
+            Error::Morphology(_) | Error::UnsupportedLanguage(_) | Error::InvalidPin(_) => None,
+        }
+    }
+}
+
+impl From<ConfigError> for Error {
+    fn from(error: ConfigError) -> Self {
+        Error::Config(error)
+    }
+}
+
+impl From<ParseError> for Error {
+    fn from(error: ParseError) -> Self {
+        Error::Lint(error)
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Error::Json(error)
+    }
+}
+
+#[cfg(feature = "morphology")]
+impl From<tzlint_core::DictError> for Error {
+    fn from(error: tzlint_core::DictError) -> Self {
+        Error::Dictionary(error)
+    }
+}
+
+#[cfg(feature = "morphology")]
+impl From<MorphologyError> for Error {
+    fn from(error: MorphologyError) -> Self {
+        Error::Morphology(error)
+    }
+}
+
+/// Canonicalize a rule-settings map's keys to canonical rule ids (aliases such as `MD001`
+/// become `heading-increment`); unknown ids pass through unchanged. When one layer spells
+/// the same rule both ways, the canonical spelling wins within that layer.
+fn canonicalize_rule_settings(
+    rules: &BTreeMap<RuleId, RuleSetting>,
+) -> BTreeMap<RuleId, RuleSetting> {
+    let mut out = BTreeMap::new();
+    for canonical_only in [false, true] {
+        for (key, setting) in rules {
+            let canonical = tzlint_rules::resolve_rule_id(key.as_str());
+            if (canonical == key.as_str()) == canonical_only {
+                out.insert(RuleId::from(canonical), setting.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Layer `overlay` over `base` (overlay wins), canonicalizing each layer's keys first so
+/// the same rule spelled by alias in one layer and canonical id in the other still
+/// resolves by layer precedence rather than map iteration order. This is the one merge the
+/// CLI column overlays and the facade resolver share.
+#[must_use]
+pub fn merge_rule_settings(
+    base: &BTreeMap<RuleId, RuleSetting>,
+    overlay: &BTreeMap<RuleId, RuleSetting>,
+) -> BTreeMap<RuleId, RuleSetting> {
+    let mut merged = canonicalize_rule_settings(base);
+    for (key, setting) in canonicalize_rule_settings(overlay) {
+        merged.insert(key, setting);
+    }
+    merged
+}
+
+/// Build the boxed rule set for an explicit rule-settings map: every built-in rule on by
+/// default, minus those turned off, each with its configured options/severity. Rule ids and
+/// their markdownlint aliases (`MD001`, …) resolve to the canonical id.
+#[must_use]
+pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<dyn Rule>> {
+    let canonical = canonicalize_rule_settings(rules);
+    RULE_IDS
+        .iter()
+        .filter_map(|id| {
+            let key = RuleId::from(*id);
+            let setting = canonical.get(&key);
+            match setting {
+                Some(RuleSetting::Off) => None,
+                Some(RuleSetting::On { severity, options }) => build_rule(id, options, *severity),
+                None => {
+                    if is_default_off(id) {
+                        None
+                    } else {
+                        build_rule(id, &Value::Null, None)
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// Build the boxed rule set to run for `config`: every built-in rule (in [`RULE_IDS`] order)
+/// except those a `config.rules` entry turns off, each constructed with its configured options
+/// and severity. This is the unscoped set; callers that lint a document scope it to the
+/// document language (see [`Linter`]).
+#[must_use]
+pub fn resolve_rules(config: &Config) -> Vec<Box<dyn Rule>> {
+    resolve_rules_from_map(&config.rules)
+}
+
+/// The embeddable linter: a resolved [`Config`] plus the built-in rule/processor registries
+/// (and, in the `morphology` build, an injected morphology registry).
+pub struct Linter {
+    config: Config,
+    registry: Registry,
+    #[cfg(feature = "morphology")]
+    morphology: MorphologyRegistry,
+}
+
+impl Default for Linter {
+    fn default() -> Self {
+        Linter {
+            config: Config::default(),
+            registry: Registry::with_builtins(),
+            #[cfg(feature = "morphology")]
+            morphology: MorphologyRegistry::new(),
+        }
+    }
+}
+
+impl Linter {
+    /// Build a linter with the default config: every built-in rule on, no document language
+    /// pinned (so only language-neutral rules run until the config sets one).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build a linter from a JSON config string. An empty or whitespace-only string is the
+    /// default config.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] when the JSON does not parse or fails validation.
+    pub fn from_config_json(config_json: &str) -> Result<Self, Error> {
+        let config = if config_json.trim().is_empty() {
+            Config::default()
+        } else {
+            Config::parse(config_json, ConfigFormat::Json)?
+        };
+        Ok(Linter {
+            config,
+            registry: Registry::with_builtins(),
+            #[cfg(feature = "morphology")]
+            morphology: MorphologyRegistry::new(),
+        })
+    }
+
+    /// Lint a Markdown document, returning its diagnostics in the engine's stable order.
+    ///
+    /// Rules are scoped to `config.document_lang()`: a language-scoped rule runs only when the
+    /// config pins a matching language, exactly as through the CLI.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Lint`] when the document cannot be processed.
+    pub fn lint_text(&self, text: &str) -> Result<Vec<Diagnostic>, Error> {
+        lint_document(
+            Some("md"),
+            text,
+            &self.registry,
+            &ProcessorConfig::default(),
+            &self.region_rules(),
+            self.morphology_ref(),
+        )
+        .map_err(Error::from)
+    }
+
+    /// Lint a Markdown document, returning the diagnostics as a JSON array string.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Lint`] or [`Error::Json`] on failure.
+    pub fn lint_to_json(&self, text: &str) -> Result<String, Error> {
+        Ok(diagnostics_to_json(&self.lint_text(text)?)?)
+    }
+
+    /// Lint a Markdown document and apply its autofixes to a fixpoint, returning the fixed
+    /// text. A document that cannot be processed is returned unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Never fails today (the core fix engine leaves an unprocessable document unchanged);
+    /// the `Result` keeps the signature aligned with the other entry points.
+    pub fn fix_text(&self, text: &str) -> Result<String, Error> {
+        Ok(tzlint_core::fix(
+            Some("md"),
+            text,
+            &self.registry,
+            &ProcessorConfig::default(),
+            &self.region_rules(),
+            self.morphology_ref(),
+        ))
+    }
+
+    fn region_rules(&self) -> RegionRules {
+        let lang = self.config.document_lang();
+        let rules: Vec<Box<dyn Rule>> = resolve_rules(&self.config)
+            .into_iter()
+            .filter(|rule| rule.meta().applies_to(lang))
+            .collect();
+        RegionRules::base_only(rules)
+    }
+
+    #[cfg(feature = "morphology")]
+    fn morphology_ref(&self) -> Option<&MorphologyRegistry> {
+        Some(&self.morphology)
+    }
+
+    #[cfg(not(feature = "morphology"))]
+    #[allow(clippy::unused_self)]
+    fn morphology_ref(&self) -> Option<&MorphologyRegistry> {
+        None
+    }
+
+    /// Register a Japanese dictionary from its hash-pinned, **compressed** container bytes (handed
+    /// in by the host, which owns fetching and caching), so morphology-dependent rules fire.
+    /// Available in the `morphology` build only.
+    ///
+    /// The bytes are verified against `pin_hex` and decompressed before being bridged into a
+    /// provider — a wrong pin, malformed pin, or undecodable dictionary is an error, never a panic.
+    ///
+    /// # Errors
+    ///
+    /// An unsupported language, a malformed/mismatched pin, or an undecodable dictionary.
+    #[cfg(feature = "morphology")]
+    pub fn register_dictionary(
+        &mut self,
+        lang: &str,
+        compressed: &[u8],
+        pin_hex: &str,
+    ) -> Result<(), Error> {
+        use tzlint_core::DictId;
+        if lang != "ja" {
+            return Err(Error::UnsupportedLanguage(lang.to_string()));
+        }
+        let pin = decode_pin(pin_hex)?;
+        let bytes = tzlint_core::decompress_dictionary(compressed, &pin)?;
+        let provider = tzlint_morphology_native::LinderaProvider::from_dictionary_bytes(&bytes)?;
+        self.morphology
+            .insert(Box::new(provider), DictId::from_pin(pin));
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize)]
+struct DiagnosticJson<'a> {
+    #[serde(rename = "ruleId")]
+    rule_id: &'a str,
+    severity: &'static str,
+    message: &'a str,
+    start: u32,
+    end: u32,
+}
+
+struct DiagnosticsWrapper<'a>(&'a [Diagnostic]);
+
+impl serde::Serialize for DiagnosticsWrapper<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_seq(self.0.iter().map(|d| DiagnosticJson {
+            rule_id: d.rule_id.as_str(),
+            severity: severity_str(d.severity),
+            message: d.message.as_str(),
+            start: d.span.start,
+            end: d.span.end,
+        }))
+    }
+}
+
+fn diagnostics_to_json(diagnostics: &[Diagnostic]) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&DiagnosticsWrapper(diagnostics))
+}
+
+fn severity_str(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info => "info",
+        Severity::Hint => "hint",
+    }
+}
+
+#[cfg(feature = "morphology")]
+fn decode_pin(hex: &str) -> Result<[u8; 32], Error> {
+    if hex.len() != 64 {
+        return Err(Error::InvalidPin(
+            "dictionary pin must be 64 hexadecimal characters".to_string(),
+        ));
+    }
+    blake3::Hash::from_hex(hex)
+        .map(|hash| *hash.as_bytes())
+        .map_err(|_| Error::InvalidPin("dictionary pin has a non-hex character".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule_ids(linter: &Linter, text: &str) -> Vec<String> {
+        linter
+            .lint_text(text)
+            .unwrap()
+            .iter()
+            .map(|d| d.rule_id.as_str().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn default_config_lints_a_known_bad_sample() {
+        // No language pinned: language-neutral rules still run, so a document with no H1 fires.
+        let ids = rule_ids(&Linter::new(), "本文だけの文です。\n");
+        assert!(ids.iter().any(|id| id == "first-line-h1"), "{ids:?}");
+    }
+
+    #[test]
+    fn ja_config_lints_halfwidth_kana() {
+        // `no-hankaku-kana` is JA-scoped, so the config pins the language it applies to.
+        let linter = Linter::from_config_json(r#"{ "language": "ja" }"#).unwrap();
+        let ids = rule_ids(&linter, "ﾊﾛｰ\n");
+        assert!(ids.iter().any(|id| id == "no-hankaku-kana"), "{ids:?}");
+    }
+
+    #[test]
+    fn an_unset_language_scopes_out_ja_only_rules() {
+        let ids = rule_ids(&Linter::new(), "ﾊﾛｰ\n");
+        assert!(
+            !ids.iter().any(|id| id == "no-hankaku-kana"),
+            "a JA-only rule must not fire on untagged text: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn a_blank_config_is_the_default() {
+        let linter = Linter::from_config_json("   ").unwrap();
+        assert!(rule_ids(&linter, "本文だけの文です。\n").contains(&"first-line-h1".to_string()));
+    }
+
+    #[test]
+    fn disabling_a_rule_via_config_json_removes_it() {
+        let linter = Linter::from_config_json(
+            r#"{ "language": "ja", "rules": { "no-hankaku-kana": false } }"#,
+        )
+        .unwrap();
+        assert_eq!(linter.lint_to_json("# 見出し\n\nﾊﾛｰ\n").unwrap(), "[]");
+    }
+
+    #[test]
+    fn an_invalid_config_json_is_an_error() {
+        match Linter::from_config_json("{ not json") {
+            Err(Error::Config(_)) => {}
+            Err(other) => panic!("expected a config error, got {other}"),
+            Ok(_) => panic!("expected a config error, got a linter"),
+        }
+    }
+
+    #[test]
+    fn clean_text_yields_no_diagnostics() {
+        let linter = Linter::from_config_json(r#"{ "language": "ja" }"#).unwrap();
+        assert!(linter.lint_text("# 見出し\n\n本文。\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn options_and_severity_override_are_applied() {
+        let linter = Linter::from_config_json(
+            r#"{ "language": "ja", "rules": { "max-ten": { "severity": "error", "options": { "max": 0 } } } }"#,
+        )
+        .unwrap();
+        let diags = linter.lint_text("あれ、これ、それ。\n").unwrap();
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.rule_id.as_str() == "max-ten" && d.severity == Severity::Error),
+            "{diags:?}"
+        );
+        let json = linter.lint_to_json("あれ、これ、それ。\n").unwrap();
+        assert!(json.contains("\"severity\":\"error\""), "{json}");
+    }
+
+    #[test]
+    fn fix_text_applies_autofixes() {
+        let linter = Linter::from_config_json(
+            r#"{ "language": "ja", "rules": { "ja-prh": { "options": { "terms": [{ "expected": "JavaScript", "pattern": "Javascript" }] } } } }"#,
+        )
+        .unwrap();
+        let fixed = linter.fix_text("# 見出し\n\nJavascriptを使う。\n").unwrap();
+        assert_eq!(fixed, "# 見出し\n\nJavaScriptを使う。\n");
+    }
+
+    #[test]
+    fn severity_renders_every_variant() {
+        assert_eq!(severity_str(Severity::Error), "error");
+        assert_eq!(severity_str(Severity::Warning), "warning");
+        assert_eq!(severity_str(Severity::Info), "info");
+        assert_eq!(severity_str(Severity::Hint), "hint");
+    }
+
+    fn settings(entries: &[(&str, RuleSetting)]) -> BTreeMap<RuleId, RuleSetting> {
+        entries
+            .iter()
+            .map(|(id, s)| (RuleId::from(*id), s.clone()))
+            .collect()
+    }
+
+    fn resolved_ids(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<String> {
+        resolve_rules_from_map(rules)
+            .iter()
+            .map(|r| r.meta().id.as_str().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn overlay_wins_across_alias_spellings() {
+        // Base off by alias, overlay on by canonical id (and the reverse): the overlay
+        // layer must win either way.
+        let merged = merge_rule_settings(
+            &settings(&[("MD001", RuleSetting::Off)]),
+            &settings(&[(
+                "heading-increment",
+                RuleSetting::On {
+                    severity: None,
+                    options: Value::Null,
+                },
+            )]),
+        );
+        assert!(
+            resolved_ids(&merged)
+                .iter()
+                .any(|id| id == "heading-increment")
+        );
+        let merged = merge_rule_settings(
+            &settings(&[("heading-increment", RuleSetting::Off)]),
+            &settings(&[(
+                "MD001",
+                RuleSetting::On {
+                    severity: None,
+                    options: Value::Null,
+                },
+            )]),
+        );
+        assert!(
+            resolved_ids(&merged)
+                .iter()
+                .any(|id| id == "heading-increment")
+        );
+        // And an overlay disabling by alias beats a base enabling by canonical id.
+        let merged = merge_rule_settings(
+            &settings(&[(
+                "heading-increment",
+                RuleSetting::On {
+                    severity: None,
+                    options: Value::Null,
+                },
+            )]),
+            &settings(&[("MD001", RuleSetting::Off)]),
+        );
+        assert!(
+            !resolved_ids(&merged)
+                .iter()
+                .any(|id| id == "heading-increment")
+        );
+    }
+
+    #[test]
+    fn same_layer_canonical_spelling_wins_over_alias() {
+        let rules = settings(&[
+            ("MD009", RuleSetting::Off),
+            (
+                "no-trailing-spaces",
+                RuleSetting::On {
+                    severity: None,
+                    options: Value::Null,
+                },
+            ),
+        ]);
+        assert!(
+            resolved_ids(&rules)
+                .iter()
+                .any(|id| id == "no-trailing-spaces")
+        );
+    }
+
+    #[test]
+    fn resolve_rules_honours_an_md_alias_disable() {
+        // Disabling via the markdownlint alias removes the canonical rule (shared resolver).
+        let config =
+            Config::parse(r#"{ "rules": { "MD009": false } }"#, ConfigFormat::Json).unwrap();
+        let ids: Vec<String> = resolve_rules(&config)
+            .iter()
+            .map(|r| r.meta().id.as_str().to_string())
+            .collect();
+        assert!(!ids.iter().any(|id| id == "no-trailing-spaces"), "{ids:?}");
+    }
+
+    #[cfg(feature = "morphology")]
+    #[test]
+    fn register_dictionary_rejects_bad_lang_and_pin() {
+        let mut linter = Linter::from_config_json("").unwrap();
+        assert!(
+            linter
+                .register_dictionary("ko", b"x", &"0".repeat(64))
+                .is_err()
+        );
+        assert!(linter.register_dictionary("ja", b"x", "abc").is_err());
+        let bad = format!("g{}", "0".repeat(63));
+        assert!(linter.register_dictionary("ja", b"x", &bad).is_err());
+        let err = linter
+            .register_dictionary("ja", b"not a real dictionary", &"0".repeat(64))
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+    }
+}
