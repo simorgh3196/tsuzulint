@@ -60,7 +60,10 @@ impl Rule for NoSpaceInCode {
             .take_while(|b| matches!(b, b' ' | b'\t'))
             .count();
         let leading_content = content[leading_ws..].chars().next();
-        if leading_ws > 0 && leading_content.is_some_and(|c| !c.is_whitespace()) {
+        // One separating space is required (and allowed) on a side whose neighbouring
+        // content char is a backtick, so it cannot merge with the delimiter run.
+        let leading_exempt = usize::from(leading_content == Some('`'));
+        if leading_ws > leading_exempt && leading_content.is_some_and(|c| !c.is_whitespace()) {
             cx.report(node.span(), "Code span should not start with a space.");
         }
         let trailing_ws = content
@@ -73,7 +76,8 @@ impl Rule for NoSpaceInCode {
         } else {
             content[..content.len() - trailing_ws].chars().next_back()
         };
-        if trailing_ws > 0 && trailing_content.is_some_and(|c| !c.is_whitespace()) {
+        let trailing_exempt = usize::from(trailing_content == Some('`'));
+        if trailing_ws > trailing_exempt && trailing_content.is_some_and(|c| !c.is_whitespace()) {
             cx.report(node.span(), "Code span should not end with a space.");
         }
     }
@@ -122,6 +126,13 @@ mod tests {
     fn backtick_code_padding_passes() {
         let input = "text `` `backticks` `` end\n";
         assert!(diagnose(&NoSpaceInCode::new(), input).is_empty());
+    }
+
+    #[test]
+    fn separating_space_next_to_backtick_content_passes() {
+        assert!(diagnose(&NoSpaceInCode::new(), "`` `code``\n").is_empty());
+        assert!(diagnose(&NoSpaceInCode::new(), "``code` ``\n").is_empty());
+        assert_eq!(diagnose(&NoSpaceInCode::new(), "``  `code``\n").len(), 1);
     }
 
     #[test]

@@ -55,7 +55,14 @@ fn marker_hits(node: NodeRef<'_>) -> Vec<MarkerHit> {
                 j += 1;
             }
             let run = j - i;
-            if (1..=3).contains(&run) {
+            // A marker escaped by an odd run of backslashes is literal text, not a candidate.
+            let mut backslashes = 0usize;
+            let mut k = i;
+            while k > 0 && bytes[k - 1] == b'\\' {
+                backslashes += 1;
+                k -= 1;
+            }
+            if (1..=3).contains(&run) && backslashes % 2 == 0 {
                 out.push(MarkerHit {
                     offset: node.span().start as usize + i,
                     marker: match run {
@@ -112,52 +119,63 @@ impl Rule for NoSpaceInEmphasis {
             for child in children {
                 hits.extend(marker_hits(child));
             }
-            // Pair consecutive markers of the same char; `*` and `_` pair independently.
-            for pair in hits.chunks(2) {
-                if pair.len() < 2 {
-                    continue;
+            // Pair consecutive markers per kind and length (`*` never pairs with `_`,
+            // and `*` never with `**`).
+            let mut keys: Vec<&'static str> = Vec::new();
+            for hit in &hits {
+                if !keys.contains(&hit.marker) {
+                    keys.push(hit.marker);
                 }
-                let (start, end) = (pair[0], pair[1]);
-                if start.first != end.first || start.offset == end.offset {
-                    continue;
-                }
-                // Whitespace directly after the opening marker, followed by a non-space.
-                let after = &text[start.offset + start.marker.len()..];
-                let ws: usize = after
-                    .bytes()
-                    .take_while(|b| matches!(b, b' ' | b'\t'))
-                    .count();
-                if ws > 0
-                    && after[ws..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| !c.is_whitespace())
-                {
-                    cx.report(
-                        tzlint_ast::Span::new(
-                            (start.offset + start.marker.len()) as u32,
-                            (start.offset + start.marker.len() + ws) as u32,
-                        ),
-                        format!("Spaces inside emphasis markers: `{}`", start.marker),
-                    );
-                }
-                // Whitespace directly before the closing marker, preceded by a non-space.
-                let before = &text[..end.offset];
-                let ws_end: usize = before
-                    .bytes()
-                    .rev()
-                    .take_while(|b| matches!(b, b' ' | b'\t'))
-                    .count();
-                if ws_end > 0
-                    && before
-                        .as_bytes()
-                        .get(before.len() - ws_end - 1)
-                        .is_some_and(|b| !matches!(b, b' ' | b'\t' | b'\n'))
-                {
-                    cx.report(
-                        tzlint_ast::Span::new((end.offset - ws_end) as u32, end.offset as u32),
-                        format!("Spaces inside emphasis markers: `{}`", end.marker),
-                    );
+            }
+            for key in keys {
+                let group: Vec<MarkerHit> =
+                    hits.iter().copied().filter(|h| h.marker == key).collect();
+                for pair in group.chunks(2) {
+                    if pair.len() < 2 {
+                        continue;
+                    }
+                    let (start, end) = (pair[0], pair[1]);
+                    if start.offset == end.offset {
+                        continue;
+                    }
+                    // Whitespace directly after the opening marker, followed by a non-space.
+                    let after = &text[start.offset + start.marker.len()..];
+                    let ws: usize = after
+                        .bytes()
+                        .take_while(|b| matches!(b, b' ' | b'\t'))
+                        .count();
+                    if ws > 0
+                        && after[ws..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| !c.is_whitespace())
+                    {
+                        cx.report(
+                            tzlint_ast::Span::new(
+                                (start.offset + start.marker.len()) as u32,
+                                (start.offset + start.marker.len() + ws) as u32,
+                            ),
+                            format!("Spaces inside emphasis markers: `{}`", start.marker),
+                        );
+                    }
+                    // Whitespace directly before the closing marker, preceded by a non-space.
+                    let before = &text[..end.offset];
+                    let ws_end: usize = before
+                        .bytes()
+                        .rev()
+                        .take_while(|b| matches!(b, b' ' | b'\t'))
+                        .count();
+                    if ws_end > 0
+                        && before
+                            .as_bytes()
+                            .get(before.len() - ws_end - 1)
+                            .is_some_and(|b| !matches!(b, b' ' | b'\t' | b'\n'))
+                    {
+                        cx.report(
+                            tzlint_ast::Span::new((end.offset - ws_end) as u32, end.offset as u32),
+                            format!("Spaces inside emphasis markers: `{}`", end.marker),
+                        );
+                    }
                 }
             }
         }
@@ -203,6 +221,19 @@ mod tests {
     fn intraword_underscores_pass() {
         let input = "snake_case and a_b_c\n";
         assert!(diagnose(&NoSpaceInEmphasis::new(), input).is_empty());
+    }
+
+    #[test]
+    fn escaped_markers_are_not_candidates() {
+        assert!(diagnose(&NoSpaceInEmphasis::new(), "a \\* em\\*\n").is_empty());
+    }
+
+    #[test]
+    fn markers_pair_per_kind_and_length() {
+        assert_eq!(
+            diagnose(&NoSpaceInEmphasis::new(), "a_b and * bad*\n").len(),
+            1
+        );
     }
 
     #[test]

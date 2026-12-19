@@ -294,6 +294,34 @@ pub fn item_marker(text: &str) -> Option<(char, usize)> {
     Some((trimmed.chars().next().unwrap_or(marker), spaces))
 }
 
+/// The marker char of a list item (`-`/`+`/`*`/first digit), recognized even for an empty
+/// item (`1.`, `-`) with no following space — unlike [`item_marker`], which also measures
+/// the spaces after the marker. Lets callers decide ordered vs unordered from an empty
+/// first item.
+pub fn list_marker_char(text: &str) -> Option<char> {
+    let line = text.lines().next().unwrap_or("");
+    let trimmed = line.trim_start();
+    let first = trimmed.chars().next()?;
+    if first.is_ascii_digit() {
+        let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let sep = trimmed[digits..].chars().next()?;
+        if matches!(sep, '.' | ')') {
+            let after = &trimmed[digits + sep.len_utf8()..];
+            if after.is_empty() || after.starts_with([' ', '\t']) {
+                return Some(first);
+            }
+        }
+        return None;
+    }
+    if matches!(first, '-' | '+' | '*') {
+        let after = &trimmed[first.len_utf8()..];
+        if after.is_empty() || after.starts_with([' ', '\t']) {
+            return Some(first);
+        }
+    }
+    None
+}
+
 /// The numeric prefix of an ordered list item (`1. a` → `1`), or `None`.
 pub fn ordered_item_number(text: &str) -> Option<(u32, usize)> {
     let line = text.lines().next().unwrap_or("");

@@ -4,7 +4,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, item_marker};
+use crate::md_util::{LineMap, item_marker, list_marker_char};
 
 /// The rule id.
 pub const ID: &str = "list-marker-space";
@@ -61,12 +61,13 @@ impl Rule for ListMarkerSpace {
         if items.is_empty() {
             return;
         }
-        let ordered = item_marker(items[0].text()).is_some_and(|(m, _)| m.is_ascii_digit());
+        let ordered = list_marker_char(items[0].text()).is_some_and(|m| m.is_ascii_digit());
         // A list is "single-line" when its line span equals its item count (every item is one
-        // line of content).
+        // line of content). The map is over `list.text()`, so offsets must be list-relative:
+        // the span length, not the document-absolute span.
         let map = LineMap::new(list.text());
-        let start_line = map.line_of(list.span().start);
-        let end_line = map.line_of(list.span().end.saturating_sub(1));
+        let start_line = map.line_of(0);
+        let end_line = map.line_of((list.span().end - list.span().start).saturating_sub(1));
         let all_single_line = end_line.saturating_sub(start_line) + 1 == items.len();
         let expected = if ordered {
             if all_single_line {
@@ -118,6 +119,21 @@ mod tests {
         let input = "1.  a\n";
         let diags = diagnose(&ListMarkerSpace::new(), input);
         assert_eq!(diags.len(), 1);
+    }
+
+    #[test]
+    fn list_after_paragraph_uses_single_line_settings() {
+        let rule =
+            ListMarkerSpace::from_options(&serde_json::json!({ "ul_single": 2, "ul_multi": 1 }));
+        let input = "Some long paragraph text here.\n\n-  a\n-  b\n";
+        assert!(diagnose(&rule, input).is_empty());
+    }
+
+    #[test]
+    fn empty_first_item_keeps_ordered_kind() {
+        let rule =
+            ListMarkerSpace::from_options(&serde_json::json!({ "ol_single": 2, "ul_single": 1 }));
+        assert!(diagnose(&rule, "1.\n2.  b\n").is_empty());
     }
 
     #[test]

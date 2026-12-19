@@ -93,13 +93,21 @@ impl Rule for RequiredHeadings {
             value
         };
 
-        for (level, text) in &headings {
-            if has_error {
-                break;
-            }
+        let mut heading_idx = 0usize;
+        while heading_idx < headings.len() && !has_error {
+            let (level, text) = &headings[heading_idx];
             let actual = format!("{} {}", "#".repeat(*level as usize), text);
             let expected = take(&mut i);
             if expected == "*" {
+                // When the next element is itself an operator, `*` matches zero headings:
+                // reprocess this heading against that operator instead of comparing it to a
+                // literal operator string.
+                if matches!(
+                    self.required.get(i).map(String::as_str),
+                    Some("*" | "+" | "?")
+                ) {
+                    continue;
+                }
                 let next = take(&mut i);
                 if normalize(&next) != normalize(&actual) {
                     match_any = true;
@@ -120,6 +128,7 @@ impl Rule for RequiredHeadings {
                     format!("Expected: {expected}; Actual: {actual}"),
                 );
             }
+            heading_idx += 1;
         }
 
         if has_error {
@@ -128,7 +137,12 @@ impl Rule for RequiredHeadings {
         let extra = self.required.len().saturating_sub(i);
         let remaining = self.required.get(i).map(String::as_str).unwrap_or("");
         let all_star = self.required.iter().all(|h| h == "*");
-        if (extra > 1 || (extra == 1 && remaining != "*")) && (!headings.is_empty() || !all_star) {
+        // Any number of trailing `*`s match zero headings, so a remainder of only `*`s is
+        // satisfied; a leftover literal, `+`, or `?` is still missing.
+        let remaining_all_star = self.required[i.min(self.required.len())..]
+            .iter()
+            .all(|h| h == "*");
+        if extra > 0 && !remaining_all_star && (!headings.is_empty() || !all_star) {
             let span = if let Some(node) = nodes_of_kind(root, NodeKind::HEADING).last() {
                 node.span()
             } else {
@@ -185,6 +199,17 @@ mod tests {
         let bad = "# A\n\n## B\n\n## Description\n";
         let diags = diagnose(&rule(&["?", "## Description"]), bad);
         assert_eq!(diags.len(), 1);
+    }
+
+    #[test]
+    fn star_before_question_marks_zero_headings() {
+        assert!(diagnose(&rule(&["*", "?"]), "# A\n").is_empty());
+        assert!(diagnose(&rule(&["*", "?", "## B"]), "# A\n\n## B\n").is_empty());
+    }
+
+    #[test]
+    fn trailing_multiple_stars_match_empty() {
+        assert!(diagnose(&rule(&["# A", "*", "*"]), "# A\n").is_empty());
     }
 
     #[test]

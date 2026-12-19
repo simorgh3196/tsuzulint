@@ -9,7 +9,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, item_marker, leading_ws, nodes_of_kind};
+use crate::md_util::{LineMap, leading_ws, list_marker_char, nodes_of_kind};
 
 /// The rule id.
 pub const ID: &str = "ul-start-left";
@@ -61,8 +61,8 @@ impl Rule for UlStartLeft {
             // Unordered: the first item's marker is a bullet character.
             let first_item = list.children().find(|c| c.kind() == NodeKind::LIST_ITEM);
             let unordered = first_item
-                .and_then(|item| item_marker(item.text()))
-                .is_some_and(|(marker, _)| matches!(marker, '-' | '+' | '*'));
+                .and_then(|item| list_marker_char(item.text()))
+                .is_some_and(|marker| matches!(marker, '-' | '+' | '*'));
             if !unordered {
                 continue;
             }
@@ -106,6 +106,13 @@ mod tests {
     fn nested_list_is_exempt() {
         let input = "- a\n  - b\n";
         assert!(diagnose(&UlStartLeft::new(), input).is_empty());
+    }
+
+    #[test]
+    fn empty_first_item_is_still_unordered() {
+        let input = "  -\n  - a\n";
+        let diags = diagnose(&UlStartLeft::new(), input);
+        assert_eq!(diags.len(), 2);
     }
 
     #[test]

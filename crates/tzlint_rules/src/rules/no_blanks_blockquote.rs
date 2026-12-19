@@ -37,14 +37,16 @@ impl Rule for NoBlanksBlockquote {
         let text = root.text();
         let map = LineMap::new(text);
         let blockquotes: Vec<NodeRef> = nodes_of_kind(root, NodeKind::BLOCKQUOTE).collect();
-        for (i, quote) in blockquotes.iter().enumerate() {
-            let Some(next) = blockquotes.get(i + 1) else {
+        for quote in &blockquotes {
+            // Compare against the actual next sibling (a child quote is not a sibling, so
+            // document-order neighbours must not be paired).
+            let Some(next) = quote.next_sibling() else {
                 continue;
             };
-            // Only adjacent siblings.
-            if quote.next_sibling().map(|s| s.id()) != Some(next.id()) {
+            if next.kind() != NodeKind::BLOCKQUOTE {
                 continue;
             }
+            let next = &next;
             let gap_start = quote.span().end as usize;
             let gap_end = next.span().start as usize;
             let gap = &text[gap_start..gap_end];
@@ -92,6 +94,12 @@ mod tests {
     fn blockquotes_with_text_between_pass() {
         let input = "> one\n\nplain text\n\n> two\n";
         assert!(diagnose(&NoBlanksBlockquote::new(), input).is_empty());
+    }
+
+    #[test]
+    fn nested_quote_does_not_hide_outer_blank() {
+        let input = "> > nested\n\n> second\n";
+        assert_eq!(diagnose(&NoBlanksBlockquote::new(), input).len(), 1);
     }
 
     #[test]

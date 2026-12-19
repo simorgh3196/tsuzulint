@@ -39,8 +39,9 @@ impl Rule for SingleTrailingNewline {
 
         let len = text.len() as u32;
         if !text.ends_with('\n') {
+            // The empty EOF range: `len - 1` could land inside a multi-byte final char.
             cx.report(
-                Span::new(len.saturating_sub(1), len),
+                Span::new(len, len),
                 "File should end with a newline character.",
             );
         } else if text.ends_with("\n\n") || text.ends_with("\r\n\r\n") {
@@ -68,6 +69,13 @@ mod tests {
         let input = "Line 1\nLine 2";
         let diags = diagnose(&SingleTrailingNewline::new(), input);
         assert_eq!(diags.len(), 1);
+    }
+
+    #[test]
+    fn span_start_is_a_char_boundary() {
+        let diags = diagnose(&SingleTrailingNewline::new(), "日");
+        assert_eq!(diags.len(), 1);
+        assert_eq!((diags[0].span.start, diags[0].span.end), (3, 3));
     }
 
     #[test]

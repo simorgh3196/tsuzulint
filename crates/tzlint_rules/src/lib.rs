@@ -318,7 +318,9 @@ pub fn build_rule(id: &str, options: &Value, severity: Option<Severity>) -> Opti
         no_trailing_punctuation::ID => Box::new(NoTrailingPunctuation::from_options(options)),
         no_emphasis_as_heading::ID => Box::new(NoEmphasisAsHeading::from_options(options)),
         required_headings::ID => Box::new(RequiredHeadings::from_options(options)),
-        no_multiple_space_blockquote::ID => Box::new(NoMultipleSpaceBlockquote::new()),
+        no_multiple_space_blockquote::ID => {
+            Box::new(NoMultipleSpaceBlockquote::from_options(options))
+        }
         no_blanks_blockquote::ID => Box::new(NoBlanksBlockquote::new()),
         line_length::ID => Box::new(LineLength::from_options(options)),
         commands_show_output::ID => Box::new(CommandsShowOutput::new()),
@@ -761,6 +763,19 @@ mod tests {
             diagnose(lenient.as_ref(), src).is_empty(),
             "max:9 should not flag a single comma"
         );
+    }
+
+    #[test]
+    fn build_rule_routes_md027_options() {
+        use crate::test_support::diagnose;
+        let rule = build_rule(
+            "no-multiple-space-blockquote",
+            &serde_json::json!({ "list_items": false }),
+            None,
+        )
+        .unwrap();
+        assert!(diagnose(rule.as_ref(), ">  - item\n").is_empty());
+        assert_eq!(diagnose(rule.as_ref(), ">  text\n").len(), 1);
     }
 
     #[test]

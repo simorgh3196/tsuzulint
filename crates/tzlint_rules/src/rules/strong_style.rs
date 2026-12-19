@@ -48,7 +48,7 @@ impl Default for StrongStyle {
 
 /// Whether `c` is a word character (markdownlint's `\w`).
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 impl Rule for StrongStyle {
@@ -113,6 +113,12 @@ mod tests {
         let input = "**strong** and __strong2__\n";
         let diags = diagnose(&StrongStyle::new(), input);
         assert_eq!(diags.len(), 2);
+    }
+
+    #[test]
+    fn cjk_adjacency_is_not_intraword() {
+        let rule = StrongStyle::from_options(&serde_json::json!({ "style": "underscore" }));
+        assert_eq!(diagnose(&rule, "**文**字\n").len(), 2);
     }
 
     #[test]

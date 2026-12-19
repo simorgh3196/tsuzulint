@@ -65,9 +65,8 @@ impl Rule for NoEmphasisAsHeading {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        if self.punctuation.is_empty() {
-            return;
-        }
+        // An empty `punctuation` set exempts nothing (`contains` is always false) but must
+        // not disable the rule.
         for paragraph in nodes_of_kind(root, NodeKind::PARAGRAPH) {
             // Top-level paragraphs only.
             if paragraph
@@ -142,6 +141,13 @@ mod tests {
     fn emphasis_ending_in_punctuation_passes() {
         let input = "**Section.**\n";
         assert!(diagnose(&NoEmphasisAsHeading::new(), input).is_empty());
+    }
+
+    #[test]
+    fn empty_punctuation_still_checks() {
+        let rule = NoEmphasisAsHeading::from_options(&serde_json::json!({ "punctuation": "" }));
+        assert_eq!(diagnose(&rule, "**Heading**\n").len(), 1);
+        assert_eq!(diagnose(&rule, "**Section.**\n").len(), 1);
     }
 
     #[test]

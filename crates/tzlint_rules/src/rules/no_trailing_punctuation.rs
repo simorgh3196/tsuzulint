@@ -55,16 +55,13 @@ impl Rule for NoTrailingPunctuation {
         if self.punctuation.is_empty() {
             return;
         }
-        // Escape regex metacharacters in the punctuation set.
-        let mut class = String::new();
-        for c in self.punctuation.chars() {
-            if matches!(c, '\\' | ']' | '^' | '-') {
-                class.push('\\');
-            }
-            class.push(c);
-        }
-        let Ok(re) = Regex::new(&format!(r"[{class}]$")) else {
-            return; // a user-supplied punctuation set can be an invalid class; skip the check
+        // The punctuation test is a direct `contains` on the last char, so any configured
+        // character (including `[`) is treated literally.
+        let ends_with_punctuation = |inner: &str| {
+            inner
+                .chars()
+                .next_back()
+                .is_some_and(|c| self.punctuation.contains(c))
         };
         let Ok(entity_re) = Regex::new(r"&(?:[a-zA-Z][a-zA-Z\d]*|#\d+|#x[0-9a-fA-F]+);$") else {
             return;
@@ -74,7 +71,10 @@ impl Rule for NoTrailingPunctuation {
         };
         for heading in nodes_of_kind(root, NodeKind::HEADING) {
             let inner = heading_inner_text(heading.text());
-            if re.is_match(&inner) && !entity_re.is_match(&inner) && !emoji_re.is_match(&inner) {
+            if ends_with_punctuation(&inner)
+                && !entity_re.is_match(&inner)
+                && !emoji_re.is_match(&inner)
+            {
                 cx.report(
                     heading.span(),
                     format!("Trailing punctuation in heading: \"{inner}\"."),
@@ -112,6 +112,13 @@ mod tests {
     fn html_entity_ending_is_exempt() {
         let input = "# Copyright &copy;\n";
         assert!(diagnose(&NoTrailingPunctuation::new(), input).is_empty());
+    }
+
+    #[test]
+    fn bracket_in_punctuation_set_is_literal() {
+        let rule = NoTrailingPunctuation::from_options(&serde_json::json!({ "punctuation": ".[" }));
+        assert_eq!(diagnose(&rule, "# Heading.\n").len(), 1);
+        assert_eq!(diagnose(&rule, "# Heading[\n").len(), 1);
     }
 
     #[test]

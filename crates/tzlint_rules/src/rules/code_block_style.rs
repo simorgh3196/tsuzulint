@@ -42,6 +42,12 @@ impl Default for CodeBlockStyle {
 }
 
 fn block_style(text: &str) -> &'static str {
+    // A fence may be indented by at most three spaces; four or more (or a tab) is an
+    // indented code block even when its content looks like a fence.
+    let leading_spaces = text.len() - text.trim_start_matches(' ').len();
+    if text.starts_with('\t') || leading_spaces >= 4 {
+        return "indented";
+    }
     let trimmed = text.trim_start();
     if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
         "fenced"
@@ -88,6 +94,14 @@ mod tests {
         let input = "```rust\ncode\n```\n\n    indented\n";
         let diags = diagnose(&CodeBlockStyle::new(), input);
         assert_eq!(diags.len(), 1);
+    }
+
+    #[test]
+    fn indented_fence_lines_are_indented_code() {
+        let rule = CodeBlockStyle::from_options(&serde_json::json!({ "style": "indented" }));
+        assert!(diagnose(&rule, "    ```\n    example\n    ```\n").is_empty());
+        let input = "    ```\n    example\n    ```\n\n```rust\ncode\n```\n";
+        assert_eq!(diagnose(&CodeBlockStyle::new(), input).len(), 1);
     }
 
     #[test]

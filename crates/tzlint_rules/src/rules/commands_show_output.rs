@@ -27,19 +27,53 @@ impl Default for CommandsShowOutput {
     }
 }
 
-/// The content lines of a code block (fence lines dropped for fenced blocks).
+/// The fence run at the start of `line`: `(fence byte, run length)`, after stripping any
+/// blockquote container prefix and up to three spaces of indent. `None` for non-fence lines.
+fn fence_run(line: &str) -> Option<(u8, usize)> {
+    let stripped = crate::md_util::strip_container_prefix(line);
+    let indent = stripped.len() - stripped.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let s = &stripped[indent..];
+    let fence = *s.as_bytes().first()?;
+    if fence != b'`' && fence != b'~' {
+        return None;
+    }
+    let len = s.bytes().take_while(|&b| b == fence).count();
+    (len >= 3).then_some((fence, len))
+}
+
+/// Whether `line` closes a fence opened by `open`: same fence char, run at least as long as
+/// the opening run, and nothing but whitespace after it.
+fn is_closing_fence(line: &str, open: (u8, usize)) -> bool {
+    let stripped = crate::md_util::strip_container_prefix(line);
+    let indent = stripped.len() - stripped.trim_start_matches(' ').len();
+    if indent > 3 {
+        return false;
+    }
+    let s = &stripped[indent..];
+    let (fence, open_len) = open;
+    let run = s.bytes().take_while(|&b| b == fence).count();
+    run >= open_len && s[run..].trim().is_empty()
+}
+
+/// The content lines of a code block (fence lines dropped for fenced blocks). The closing
+/// fence line is dropped only when it really closes the opening fence; an unclosed block
+/// (EOF first) keeps every content line.
 fn code_content_lines(text: &str) -> Vec<&str> {
-    let trimmed = text.trim_start();
-    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-        let mut lines: Vec<&str> = text.lines().collect();
-        if lines.len() >= 2 {
-            lines.remove(0);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if lines.len() >= 2
+        && let Some(open) = fence_run(lines[0])
+    {
+        lines.remove(0);
+        if let Some(last) = lines.last()
+            && is_closing_fence(last, open)
+        {
             lines.pop();
         }
-        lines
-    } else {
-        text.lines().collect()
     }
+    lines
 }
 
 /// Whether a content line is a `$ `-prefixed shell command (optional leading whitespace).
@@ -66,24 +100,30 @@ impl Rule for CommandsShowOutput {
             return;
         }
         let text = node.text();
+        // Line count and closing-fence verdict are computed once, not per line.
+        let total_lines = text.lines().count();
+        let open = text.lines().next().and_then(fence_run);
+        let has_closing = open.is_some_and(|o| {
+            text.lines()
+                .last()
+                .is_some_and(|last| is_closing_fence(last, o))
+        });
+        let base = node.span().start;
         let mut byte_offset = 0u32;
-        let is_fenced =
-            text.trim_start().starts_with("```") || text.trim_start().starts_with("~~~");
         for (i, line) in text.split_inclusive('\n').enumerate() {
             let line_len = line.len() as u32;
             let content = line
                 .strip_suffix("\r\n")
                 .unwrap_or_else(|| line.strip_suffix('\n').unwrap_or(line));
-            if is_fenced && (i == 0 || i >= text.lines().count().saturating_sub(1)) {
-                byte_offset += line_len;
-                continue;
+            let is_fence_line = open.is_some() && (i == 0 || (has_closing && i + 1 == total_lines));
+            if !is_fence_line {
+                let leading = content.len() - content.trim_start().len();
+                let start = base + byte_offset + leading as u32;
+                cx.report(
+                    Span::new(start, start + 2),
+                    "Dollar sign used before a command without showing output.",
+                );
             }
-            let leading = content.len() - content.trim_start().len();
-            let start = byte_offset + leading as u32;
-            cx.report(
-                Span::new(start, start + 2),
-                "Dollar sign used before a command without showing output.",
-            );
             byte_offset += line_len;
         }
     }
@@ -118,6 +158,26 @@ mod tests {
         let input = "    $ ls\n    $ pwd\n";
         let diags = diagnose(&CommandsShowOutput::new(), input);
         assert_eq!(diags.len(), 2);
+    }
+
+    #[test]
+    fn unclosed_fence_still_checks_last_line() {
+        assert_eq!(diagnose(&CommandsShowOutput::new(), "```\n$ ls").len(), 1);
+        assert!(diagnose(&CommandsShowOutput::new(), "```\n$ ls\noutput").is_empty());
+    }
+
+    #[test]
+    fn non_closing_fence_lines_are_content() {
+        // A different fence character, or a shorter run, does not close the block.
+        assert!(diagnose(&CommandsShowOutput::new(), "```\n$ ls\n~~~\n").is_empty());
+        assert!(diagnose(&CommandsShowOutput::new(), "````\n$ ls\n```\n").is_empty());
+    }
+
+    #[test]
+    fn diagnostic_span_is_absolute() {
+        let diags = diagnose(&CommandsShowOutput::new(), "intro\n\n```\n$ ls\n```\n");
+        assert_eq!(diags.len(), 1);
+        assert_eq!((diags[0].span.start, diags[0].span.end), (11, 13));
     }
 
     #[test]
