@@ -3,6 +3,8 @@
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::md_util::{LineMap, code_lines};
+
 /// The rule id.
 pub const ID: &str = "no-missing-space-at-heading";
 
@@ -33,10 +35,16 @@ impl Rule for NoMissingSpaceAtHeading {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
+        let map = LineMap::new(text);
+        let code = code_lines(root, &map);
         let mut byte_offset = 0u32;
 
-        for line in text.split_inclusive('\n') {
+        for (index, line) in text.split_inclusive('\n').enumerate() {
             let line_len = line.len() as u32;
+            if code.get(index).copied().unwrap_or(false) {
+                byte_offset += line_len;
+                continue;
+            }
             let trimmed = line.trim_start();
             if trimmed.starts_with('#') {
                 let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
@@ -69,6 +77,20 @@ mod tests {
     fn valid_heading_passes() {
         let input = "# Heading\n\n## Subheading\n";
         assert!(diagnose(&NoMissingSpaceAtHeading::new(), input).is_empty());
+    }
+
+    #[test]
+    fn code_block_contents_are_exempt() {
+        assert!(diagnose(&NoMissingSpaceAtHeading::new(), "```\n#Heading\n```\n").is_empty());
+        assert!(diagnose(&NoMissingSpaceAtHeading::new(), "    #Heading\n").is_empty());
+        assert_eq!(
+            diagnose(
+                &NoMissingSpaceAtHeading::new(),
+                "```\ncode\n```\n#Heading\n"
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]

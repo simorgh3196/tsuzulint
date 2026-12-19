@@ -4,6 +4,8 @@
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::md_util::{LineMap, code_lines};
+
 /// The rule id.
 pub const ID: &str = "no-missing-space-closed-heading";
 
@@ -70,9 +72,15 @@ impl Rule for NoMissingSpaceClosedHeading {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
+        let map = LineMap::new(text);
+        let code = code_lines(root, &map);
         let mut byte_offset = 0u32;
-        for line in text.split_inclusive('\n') {
+        for (index, line) in text.split_inclusive('\n').enumerate() {
             let line_len = line.len() as u32;
+            if code.get(index).copied().unwrap_or(false) {
+                byte_offset += line_len;
+                continue;
+            }
             let content = line
                 .strip_suffix("\r\n")
                 .unwrap_or_else(|| line.strip_suffix('\n').unwrap_or(line));
@@ -100,6 +108,12 @@ impl Rule for NoMissingSpaceClosedHeading {
 mod tests {
     use super::*;
     use crate::test_support::diagnose;
+
+    #[test]
+    fn code_block_contents_are_exempt() {
+        let input = "```\n#Heading #\n```\n";
+        assert!(diagnose(&NoMissingSpaceClosedHeading::new(), input).is_empty());
+    }
 
     #[test]
     fn properly_spaced_closed_heading_passes() {

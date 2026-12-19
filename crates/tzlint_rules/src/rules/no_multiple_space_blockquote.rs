@@ -4,6 +4,8 @@ use serde_json::Value;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::md_util::{LineMap, code_lines};
+
 /// The rule id.
 pub const ID: &str = "no-multiple-space-blockquote";
 
@@ -53,8 +55,12 @@ fn is_list_marker(line: &str, start: usize) -> bool {
         for c in chars {
             if c.is_ascii_digit() {
                 count += c.len_utf8();
+            } else if matches!(c, '.' | ')') {
+                // `count` points at the delimiter; the marker separator is the char after it.
+                let after = &rest[count + c.len_utf8()..];
+                return after.is_empty() || after.starts_with([' ', '\t']);
             } else {
-                return matches!(c, '.' | ')') && rest[count..].starts_with([' ', '\t']);
+                return false;
             }
         }
     }
@@ -68,15 +74,28 @@ impl Rule for NoMultipleSpaceBlockquote {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
+        let map = LineMap::new(text);
+        let code = code_lines(root, &map);
         let mut byte_offset = 0u32;
-        for line in text.split_inclusive('\n') {
+        for (index, line) in text.split_inclusive('\n').enumerate() {
             let line_len = line.len() as u32;
+            if code.get(index).copied().unwrap_or(false) {
+                byte_offset += line_len;
+                continue;
+            }
             let content = line
                 .strip_suffix("\r\n")
                 .unwrap_or_else(|| line.strip_suffix('\n').unwrap_or(line));
             // Scan the leading sequence of blockquote markers, each `>` plus one optional space.
+            // Up to three spaces of indent may precede the first marker (four would be an
+            // indented code block, already excluded above).
             let bytes = content.as_bytes();
             let mut i = 0usize;
+            let mut indent = 0usize;
+            while i < bytes.len() && bytes[i] == b' ' && indent < 3 {
+                i += 1;
+                indent += 1;
+            }
             while i < bytes.len() && bytes[i] == b'>' {
                 i += 1;
                 if i < bytes.len() && bytes[i] == b' ' {
@@ -124,6 +143,42 @@ mod tests {
         let input = "> >  nested\n";
         let diags = diagnose(&NoMultipleSpaceBlockquote::new(), input);
         assert_eq!(diags.len(), 1);
+    }
+
+    #[test]
+    fn code_block_contents_are_exempt() {
+        assert!(
+            diagnose(
+                &NoMultipleSpaceBlockquote::new(),
+                "```text\n>  literal\n```\n"
+            )
+            .is_empty()
+        );
+        // Indented code is not a blockquote either.
+        assert!(diagnose(&NoMultipleSpaceBlockquote::new(), "    >  literal\n").is_empty());
+        assert_eq!(
+            diagnose(
+                &NoMultipleSpaceBlockquote::new(),
+                "```\ncode\n```\n>  bad\n"
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn indented_blockquote_marker_is_checked() {
+        let input = " >  bad\n";
+        assert_eq!(diagnose(&NoMultipleSpaceBlockquote::new(), input).len(), 1);
+    }
+
+    #[test]
+    fn list_items_false_skips_ordered_markers() {
+        let rule =
+            NoMultipleSpaceBlockquote::from_options(&serde_json::json!({ "list_items": false }));
+        assert!(diagnose(&rule, ">  1. item\n").is_empty());
+        assert!(diagnose(&rule, ">  12) item\n").is_empty());
+        assert_eq!(diagnose(&rule, ">  text\n").len(), 1);
     }
 
     #[test]

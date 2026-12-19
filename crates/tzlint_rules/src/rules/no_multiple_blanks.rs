@@ -3,6 +3,8 @@
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::md_util::{LineMap, code_lines};
+
 /// The rule id.
 pub const ID: &str = "no-multiple-blanks";
 
@@ -33,11 +35,19 @@ impl Rule for NoMultipleBlanks {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
+        let map = LineMap::new(text);
+        let code = code_lines(root, &map);
         let mut consecutive_blanks = 0;
         let mut byte_offset = 0u32;
 
-        for line in text.split_inclusive('\n') {
+        for (index, line) in text.split_inclusive('\n').enumerate() {
             let line_len = line.len() as u32;
+            // Blank lines inside code blocks never count (and break any outside run).
+            if code.get(index).copied().unwrap_or(false) {
+                consecutive_blanks = 0;
+                byte_offset += line_len;
+                continue;
+            }
             let content = line
                 .strip_suffix("\r\n")
                 .unwrap_or_else(|| line.strip_suffix('\n').unwrap_or(line));
@@ -66,6 +76,14 @@ mod tests {
     fn single_blank_line_passes() {
         let input = "Line 1\n\nLine 2\n";
         assert!(diagnose(&NoMultipleBlanks::new(), input).is_empty());
+    }
+
+    #[test]
+    fn code_block_blanks_are_exempt() {
+        let input = "~~~text\na\n\n\nb\n~~~\n";
+        assert!(diagnose(&NoMultipleBlanks::new(), input).is_empty());
+        let outside = "~~~text\na\n~~~\n\n\ntext\n";
+        assert_eq!(diagnose(&NoMultipleBlanks::new(), outside).len(), 1);
     }
 
     #[test]
