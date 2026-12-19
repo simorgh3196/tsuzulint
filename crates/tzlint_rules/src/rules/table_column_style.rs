@@ -12,7 +12,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::display_width;
+use crate::md_util::{display_width, strip_container_prefix};
 
 /// The rule id.
 pub const ID: &str = "table-column-style";
@@ -33,12 +33,35 @@ struct Error {
     detail: String,
 }
 
-/// Byte offsets of the unescaped, out-of-code-span `|` dividers in a table row line.
+/// Whether a backtick run of length `len` occurs in `bytes[from..]`.
+fn has_closing_run(bytes: &[u8], from: usize, len: usize) -> bool {
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b'`' {
+                j += 1;
+            }
+            if j - i == len {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Byte offsets of the unescaped, out-of-code-span `|` dividers in a table row line. A
+/// backtick run opens a code span only when a closing run of equal length exists later in
+/// the line, so an unclosed backtick cannot hide the remaining dividers.
 fn divider_offsets(line: &str) -> Vec<usize> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
     let mut in_code = false;
+    let mut open_len = 0usize;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2, // an escaped char (e.g. `\|` or `\\`) is literal content
@@ -47,7 +70,14 @@ fn divider_offsets(line: &str) -> Vec<usize> {
                 while j < bytes.len() && bytes[j] == b'`' {
                     j += 1;
                 }
-                in_code = !in_code;
+                if in_code {
+                    if j - i == open_len {
+                        in_code = false;
+                    }
+                } else if has_closing_run(bytes, j, j - i) {
+                    in_code = true;
+                    open_len = j - i;
+                }
                 i = j;
             }
             b'|' if !in_code => {
@@ -262,19 +292,36 @@ impl Rule for TableColumnStyle {
     fn check<'ast>(&self, table: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = table.text();
         let table_start = table.span().start as usize;
-        let lines: Vec<&str> = text.split('\n').collect();
+        let raw_lines: Vec<&str> = text.split('\n').collect();
+        // Analyze CR-stripped, container-prefix-stripped lines; diagnostic offsets still
+        // use the original line starts and prefix lengths.
+        let mut lines: Vec<&str> = Vec::with_capacity(raw_lines.len());
+        let mut prefix_lens: Vec<usize> = Vec::with_capacity(raw_lines.len());
+        for raw in &raw_lines {
+            let no_cr = raw.strip_suffix('\r').unwrap_or(raw);
+            let stripped = strip_container_prefix(no_cr);
+            prefix_lens.push(no_cr.len() - stripped.len());
+            lines.push(stripped);
+        }
         // The delimiter row is the first delimiter-shaped line after the header row (the AST
-        // drops it, so it must be re-derived from the source).
-        let Some(delim) = lines.iter().position(|l| is_delimiter_line(l)) else {
+        // drops it, so it must be re-derived from the source); the header itself (which may
+        // coincidentally match) is never a candidate.
+        let Some(delim) = lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, l)| is_delimiter_line(l))
+            .map(|(i, _)| i)
+        else {
             return;
         };
         // Rows in markdownlint's order: header, delimiter, then every data row.
         let mut indices: Vec<usize> = vec![0, delim];
         indices.extend(delim + 1..lines.len());
 
-        let mut line_offsets = Vec::with_capacity(lines.len());
+        let mut line_offsets = Vec::with_capacity(raw_lines.len());
         let mut acc = 0usize;
-        for l in &lines {
+        for l in &raw_lines {
             line_offsets.push(acc);
             acc += l.len() + 1;
         }
@@ -343,7 +390,7 @@ impl Rule for TableColumnStyle {
         }
 
         for e in errs {
-            let abs = table_start + line_offsets[e.line] + e.offset;
+            let abs = table_start + line_offsets[e.line] + prefix_lens[e.line] + e.offset;
             cx.report(
                 tzlint_ast::Span::new(abs as u32, (abs + 1) as u32),
                 e.detail,
@@ -430,6 +477,44 @@ mod tests {
         let input = "| a | b |\n| --- | - |\n| 1 | 2 |\n";
         // The delimiter row does not align with the header row.
         assert_eq!(diagnose(&rule, input).len(), 2);
+    }
+
+    #[test]
+    fn unclosed_backtick_does_not_hide_later_pipes() {
+        let rule = TableColumnStyle::from_options(&serde_json::json!({ "style": "aligned" }));
+        let input = "| `a | b |\n| -- | - |\n| x | y |\n";
+        let diags = diagnose(&rule, input);
+        assert_eq!(diags.len(), 2);
+        assert!(diags[0].message.contains("aligned"));
+    }
+
+    #[test]
+    fn crlf_table_passes_compact() {
+        let rule = TableColumnStyle::from_options(&serde_json::json!({ "style": "compact" }));
+        let input = "| a | b |\r\n| - | - |\r\n| 1 | 2 |\r\n";
+        assert!(diagnose(&rule, input).is_empty());
+    }
+
+    #[test]
+    fn header_row_is_not_the_delimiter() {
+        let rule = TableColumnStyle::from_options(
+            &serde_json::json!({ "style": "compact", "aligned_delimiter": true }),
+        );
+        let input = "| - | - |\n| --- | --- |\n| a | b |\n";
+        let diags = diagnose(&rule, input);
+        assert_eq!(diags.len(), 2);
+        assert!(diags[0].message.contains("aligned_delimiter"));
+    }
+
+    #[test]
+    fn blockquote_table_rows_are_checked() {
+        let rule = TableColumnStyle::from_options(&serde_json::json!({ "style": "compact" }));
+        let input = "> | a | b |\n> | - | - |\n> | 1  | 2 |\n";
+        let diags = diagnose(&rule, input);
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("compact"));
+        // The span points at the pipe in the original (prefixed) line.
+        assert_eq!(diags[0].span.start, 31);
     }
 
     #[test]

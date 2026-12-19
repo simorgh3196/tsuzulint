@@ -11,7 +11,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::nodes_of_kind;
+use crate::md_util::{nodes_of_kind, strip_container_prefix};
 
 /// The rule id.
 pub const ID: &str = "table-pipe-style";
@@ -48,6 +48,22 @@ impl Default for TablePipeStyle {
     }
 }
 
+/// Whether the final `|` of `trimmed` is escaped by an odd run of backslashes (cell content,
+/// not a trailing divider).
+fn trailing_pipe_is_escaped(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.last() != Some(&b'|') {
+        return false;
+    }
+    let mut count = 0usize;
+    let mut i = trimmed.len() - 1;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        count += 1;
+        i -= 1;
+    }
+    count % 2 == 1
+}
+
 /// The expected leading/trailing pipe flags for a style name.
 fn expected_pipes(style: &str) -> (bool, bool) {
     match style {
@@ -77,9 +93,9 @@ impl Rule for TablePipeStyle {
                     line_offset += line.len() + 1;
                     continue;
                 }
-                let trimmed = line.trim();
+                let trimmed = strip_container_prefix(line).trim();
                 let leading = trimmed.starts_with('|');
-                let trailing = trimmed.ends_with('|');
+                let trailing = trimmed.ends_with('|') && !trailing_pipe_is_escaped(trimmed);
                 let actual_style = match (leading, trailing) {
                     (true, true) => "leading_and_trailing",
                     (true, false) => "leading_only",
@@ -147,6 +163,18 @@ mod tests {
         let diags = diagnose(&TablePipeStyle::new(), input);
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("trailing pipe"));
+    }
+
+    #[test]
+    fn blockquote_table_passes() {
+        let input = "> | a | b |\n> | - | - |\n> | 1 | 2 |\n";
+        assert!(diagnose(&TablePipeStyle::new(), input).is_empty());
+    }
+
+    #[test]
+    fn escaped_trailing_pipe_is_content() {
+        let input = "| a | b\n| - | -\n| c | d\\|\n";
+        assert!(diagnose(&TablePipeStyle::new(), input).is_empty());
     }
 
     #[test]
