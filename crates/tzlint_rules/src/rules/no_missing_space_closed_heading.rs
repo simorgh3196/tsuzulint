@@ -38,7 +38,8 @@ fn closed_atx_parts(line: &str) -> Option<(usize, usize, bool, bool)> {
     if !trimmed.starts_with('#') {
         return None;
     }
-    let leading = line.len() - trimmed.len();
+    // Leading indent is at the line start, not the trimmed trailing whitespace.
+    let leading = line.len() - line.trim_start().len();
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
     if !(1..=6).contains(&hashes) {
         return None;
@@ -113,6 +114,13 @@ mod tests {
     fn code_block_contents_are_exempt() {
         let input = "```\n#Heading #\n```\n";
         assert!(diagnose(&NoMissingSpaceClosedHeading::new(), input).is_empty());
+    }
+
+    #[test]
+    fn span_points_at_opening_hashes_despite_trailing_spaces() {
+        let diags = diagnose(&NoMissingSpaceClosedHeading::new(), "#Heading #   \n");
+        assert_eq!(diags.len(), 1);
+        assert_eq!((diags[0].span.start, diags[0].span.end), (0, 1));
     }
 
     #[test]

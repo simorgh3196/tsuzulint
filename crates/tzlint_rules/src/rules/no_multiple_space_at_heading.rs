@@ -37,7 +37,13 @@ impl Rule for NoMultipleSpaceAtHeading {
             let hashes = text.bytes().take_while(|&b| b == b'#').count();
             if (1..=6).contains(&hashes) {
                 let rest = &text[hashes..];
-                if rest.starts_with("  ") || rest.starts_with(" \t") || rest.starts_with('\t') {
+                // Multiple means two or more space/tab characters in a row; a single tab
+                // is one space-equivalent.
+                let ws = rest
+                    .bytes()
+                    .take_while(|b| matches!(b, b' ' | b'\t'))
+                    .count();
+                if ws >= 2 {
                     cx.report(
                         node.span(),
                         "Multiple spaces after hash on ATX style heading.",
@@ -57,6 +63,15 @@ mod tests {
     fn valid_heading_passes() {
         let input = "# Heading\n";
         assert!(diagnose(&NoMultipleSpaceAtHeading::new(), input).is_empty());
+    }
+
+    #[test]
+    fn single_tab_is_one_space() {
+        assert!(diagnose(&NoMultipleSpaceAtHeading::new(), "#\tHeading\n").is_empty());
+        assert_eq!(
+            diagnose(&NoMultipleSpaceAtHeading::new(), "# \tHeading\n").len(),
+            1
+        );
     }
 
     #[test]

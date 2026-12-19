@@ -3,6 +3,8 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::md_util::heading_level;
+
 /// The rule id.
 pub const ID: &str = "heading-increment";
 
@@ -17,18 +19,6 @@ impl HeadingIncrement {
         HeadingIncrement {
             meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
         }
-    }
-
-    /// Extract heading level from text or structure.
-    fn extract_level(text: &str) -> Option<u32> {
-        let trimmed = text.trim_start();
-        if trimmed.starts_with('#') {
-            let count = trimmed.bytes().take_while(|&b| b == b'#').count() as u32;
-            if (1..=6).contains(&count) {
-                return Some(count);
-            }
-        }
-        None
     }
 }
 
@@ -53,7 +43,7 @@ impl Rule for HeadingIncrement {
 
         while let Some(node) = stack.pop() {
             if node.kind() == NodeKind::HEADING
-                && let Some(level) = Self::extract_level(node.text())
+                && let Some(level) = heading_level(node.text())
             {
                 if let Some(prev) = prev_level
                     && level > prev + 1
@@ -93,6 +83,19 @@ mod tests {
     fn valid_increments_pass() {
         let input = "# H1\n\n## H2\n\n### H3\n\n# Back to H1\n";
         assert!(diagnose(&HeadingIncrement::new(), input).is_empty());
+    }
+
+    #[test]
+    fn setext_headings_count_in_the_chain() {
+        assert!(diagnose(&HeadingIncrement::new(), "# A\n\nB\n---\n\n### C\n").is_empty());
+        assert_eq!(
+            diagnose(&HeadingIncrement::new(), "B\n===\n\n### C\n").len(),
+            1
+        );
+        assert_eq!(
+            diagnose(&HeadingIncrement::new(), "A\nB\n---\n\n#### D\n").len(),
+            1
+        );
     }
 
     #[test]

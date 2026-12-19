@@ -33,43 +33,45 @@ impl Rule for FirstLineH1 {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
-        let mut lines = text.lines();
-
-        // Skip YAML frontmatter if present
-        let mut first_line = match lines.next() {
-            Some(l) => l,
-            None => return,
-        };
-
-        if first_line.trim() == "---" {
-            let mut in_frontmatter = true;
-            for l in lines.by_ref() {
-                if l.trim() == "---" {
-                    in_frontmatter = false;
-                    break;
-                }
-            }
-            if in_frontmatter {
-                return;
-            }
-            first_line = match lines.find(|l| !l.trim().is_empty()) {
-                Some(l) => l,
-                None => return,
-            };
-        } else {
-            while first_line.trim().is_empty() {
-                first_line = match lines.next() {
-                    Some(l) => l,
-                    None => return,
-                };
-            }
+        // Locate the first content line (absolute byte start + text), skipping YAML
+        // frontmatter and blank lines.
+        let mut lines: Vec<(usize, &str)> = Vec::new();
+        let mut offset = 0usize;
+        for chunk in text.split_inclusive('\n') {
+            let content = chunk
+                .strip_suffix("\r\n")
+                .unwrap_or_else(|| chunk.strip_suffix('\n').unwrap_or(chunk));
+            lines.push((offset, content));
+            offset += chunk.len();
         }
+        let first_idx = if lines.first().is_some_and(|(_, l)| l.trim() == "---") {
+            let Some(close) = lines[1..].iter().position(|(_, l)| l.trim() == "---") else {
+                return; // unterminated frontmatter: nothing to check
+            };
+            lines[(close + 2)..]
+                .iter()
+                .position(|(_, l)| !l.trim().is_empty())
+                .map(|i| i + close + 2)
+        } else {
+            lines.iter().position(|(_, l)| !l.trim().is_empty())
+        };
+        let Some(first_idx) = first_idx else {
+            return;
+        };
+        let (line_start, line_text) = lines[first_idx];
 
-        let trimmed = first_line.trim_start();
-        let is_h1 = trimmed.starts_with("# ") || trimmed.starts_with("#\t");
+        // The line is an H1 only when a top-level HEADING node of level 1 covers it
+        // (setext included, indented-code `#` lines excluded).
+        let is_h1 = crate::md_util::nodes_of_kind(root, NodeKind::HEADING).any(|h| {
+            let span = h.span();
+            (span.start as usize) <= line_start
+                && line_start < span.end as usize
+                && crate::md_util::heading_level(h.text()) == Some(1)
+                && h.parent().is_none_or(|p| p.kind() == NodeKind::ROOT)
+        });
         if !is_h1 {
             cx.report(
-                Span::new(0, first_line.len() as u32),
+                Span::new(line_start as u32, (line_start + line_text.len()) as u32),
                 "First line in file should be a top-level heading (H1).",
             );
         }
@@ -91,6 +93,23 @@ mod tests {
     fn frontmatter_followed_by_h1_passes() {
         let input = "---\ntitle: Hi\n---\n\n# Title\n";
         assert!(diagnose(&FirstLineH1::new(), input).is_empty());
+    }
+
+    #[test]
+    fn setext_h1_passes_and_indented_code_is_not_h1() {
+        assert!(diagnose(&FirstLineH1::new(), "Title\n=====\n").is_empty());
+        assert_eq!(diagnose(&FirstLineH1::new(), "    # Code\n").len(), 1);
+        assert!(diagnose(&FirstLineH1::new(), "#\n").is_empty());
+    }
+
+    #[test]
+    fn diagnostic_span_is_absolute() {
+        let diags = diagnose(&FirstLineH1::new(), "\n\nBody\n");
+        assert_eq!(diags.len(), 1);
+        assert_eq!((diags[0].span.start, diags[0].span.end), (2, 6));
+        let diags = diagnose(&FirstLineH1::new(), "---\ntitle: Hi\n---\n\nBody text\n");
+        assert_eq!(diags.len(), 1);
+        assert_eq!((diags[0].span.start, diags[0].span.end), (19, 28));
     }
 
     #[test]

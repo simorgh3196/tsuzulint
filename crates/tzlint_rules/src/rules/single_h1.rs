@@ -3,6 +3,8 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::md_util::heading_level;
+
 /// The rule id.
 pub const ID: &str = "single-h1";
 
@@ -20,12 +22,8 @@ impl SingleH1 {
     }
 
     fn is_h1(text: &str) -> bool {
-        let trimmed = text.trim_start();
-        if let Some(rest) = trimmed.strip_prefix('#') {
-            let count = 1 + rest.bytes().take_while(|&b| b == b'#').count();
-            return count == 1 && (rest.starts_with(' ') || rest.starts_with('\t'));
-        }
-        false
+        // ATX (including the empty `#`) and setext H1s both count.
+        heading_level(text) == Some(1)
     }
 }
 
@@ -81,6 +79,19 @@ mod tests {
     fn single_h1_passes() {
         let input = "# Title\n\n## Section 1\n\n## Section 2\n";
         assert!(diagnose(&SingleH1::new(), input).is_empty());
+    }
+
+    #[test]
+    fn setext_and_empty_atx_h1_count() {
+        assert_eq!(
+            diagnose(&SingleH1::new(), "# First\n\nSecond\n======\n").len(),
+            1
+        );
+        assert_eq!(diagnose(&SingleH1::new(), "#\n\n# Second\n").len(), 1);
+        assert_eq!(
+            diagnose(&SingleH1::new(), "# First\n\nAlpha\nBeta\n======\n").len(),
+            1
+        );
     }
 
     #[test]
