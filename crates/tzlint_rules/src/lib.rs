@@ -12,6 +12,7 @@
 //! default options, no override). The morphology-dependent [`NoDoubledJoshi`] declares
 //! `with_morphology` and runs only when a Japanese morphology table is available.
 
+mod md_util;
 pub mod rules;
 mod util;
 
@@ -19,33 +20,70 @@ mod util;
 mod test_support;
 
 use serde_json::Value;
-use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use rules::{
-    arabic_kanji_numbers, ja_no_abusage, ja_no_mixed_period, ja_no_redundant_expression,
-    ja_no_successive_word, ja_no_weak_phrase, ja_prh, ja_unnatural_alphabet, max_comma,
-    max_kanji_continuous_len, max_ten, no_double_negative_ja, no_doubled_conjunction,
-    no_doubled_conjunctive_particle_ga, no_doubled_joshi, no_dropping_the_ra,
-    no_exclamation_question_mark, no_hankaku_kana, no_invalid_control_character,
-    no_mix_dearu_desumasu, no_mixed_zenkaku_hankaku_alphabet, no_nfd, no_todo, no_unmatched_pair,
-    no_zero_width_spaces, sentence_length,
+    arabic_kanji_numbers, blanks_around_fences, blanks_around_lists, blanks_around_tables,
+    code_block_style, code_fence_style, commands_show_output, descriptive_link_text,
+    emphasis_style, fenced_code_language, first_heading_h1, first_line_h1, heading_increment,
+    heading_start_left, heading_style, headings_space, hr_style, ja_no_abusage, ja_no_mixed_period,
+    ja_no_redundant_expression, ja_no_successive_word, ja_no_weak_phrase, ja_prh,
+    ja_unnatural_alphabet, line_length, link_fragments, link_image_reference_definitions,
+    link_image_style, list_indent, list_marker_space, max_comma, max_kanji_continuous_len, max_ten,
+    no_alt_text, no_bare_urls, no_blanks_blockquote, no_double_negative_ja, no_doubled_conjunction,
+    no_doubled_conjunctive_particle_ga, no_doubled_joshi, no_dropping_the_ra, no_duplicate_heading,
+    no_emphasis_as_heading, no_empty_links, no_exclamation_question_mark, no_hankaku_kana,
+    no_hard_tabs, no_inline_html, no_invalid_control_character, no_missing_space_at_heading,
+    no_missing_space_closed_heading, no_mix_dearu_desumasu, no_mixed_zenkaku_hankaku_alphabet,
+    no_multiple_blanks, no_multiple_space_at_heading, no_multiple_space_blockquote,
+    no_multiple_space_closed_heading, no_nfd, no_reversed_links, no_space_in_code,
+    no_space_in_emphasis, no_space_in_links, no_todo, no_trailing_punctuation, no_trailing_spaces,
+    no_unmatched_pair, no_zero_width_spaces, ol_prefix, proper_names, reference_links_images,
+    required_headings, sentence_length, single_h1, single_trailing_newline, strong_style,
+    table_column_count, table_column_style, table_pipe_style, ul_indent, ul_start_left, ul_style,
 };
 pub use rules::{
-    arabic_kanji_numbers::ArabicKanjiNumbers, ja_no_abusage::JaNoAbusage,
-    ja_no_mixed_period::JaNoMixedPeriod, ja_no_redundant_expression::JaNoRedundantExpression,
-    ja_no_successive_word::JaNoSuccessiveWord, ja_no_weak_phrase::JaNoWeakPhrase, ja_prh::JaPrh,
-    ja_unnatural_alphabet::JaUnnaturalAlphabet, max_comma::MaxComma,
-    max_kanji_continuous_len::MaxKanjiContinuousLen, max_ten::MaxTen,
+    arabic_kanji_numbers::ArabicKanjiNumbers, blanks_around_fences::BlanksAroundFences,
+    blanks_around_lists::BlanksAroundLists, blanks_around_tables::BlanksAroundTables,
+    code_block_style::CodeBlockStyle, code_fence_style::CodeFenceStyle,
+    commands_show_output::CommandsShowOutput, descriptive_link_text::DescriptiveLinkText,
+    emphasis_style::EmphasisStyle, fenced_code_language::FencedCodeLanguage,
+    first_heading_h1::FirstHeadingH1, first_line_h1::FirstLineH1,
+    heading_increment::HeadingIncrement, heading_start_left::HeadingStartLeft,
+    heading_style::HeadingStyle, headings_space::HeadingsSpace, hr_style::HrStyle,
+    ja_no_abusage::JaNoAbusage, ja_no_mixed_period::JaNoMixedPeriod,
+    ja_no_redundant_expression::JaNoRedundantExpression, ja_no_successive_word::JaNoSuccessiveWord,
+    ja_no_weak_phrase::JaNoWeakPhrase, ja_prh::JaPrh, ja_unnatural_alphabet::JaUnnaturalAlphabet,
+    line_length::LineLength, link_fragments::LinkFragments,
+    link_image_reference_definitions::LinkImageReferenceDefinitions,
+    link_image_style::LinkImageStyle, list_indent::ListIndent, list_marker_space::ListMarkerSpace,
+    max_comma::MaxComma, max_kanji_continuous_len::MaxKanjiContinuousLen, max_ten::MaxTen,
+    no_alt_text::NoAltText, no_bare_urls::NoBareUrls, no_blanks_blockquote::NoBlanksBlockquote,
     no_double_negative_ja::NoDoubleNegativeJa, no_doubled_conjunction::NoDoubledConjunction,
     no_doubled_conjunctive_particle_ga::NoDoubledConjunctiveParticleGa,
     no_doubled_joshi::NoDoubledJoshi, no_dropping_the_ra::NoDroppingTheRa,
-    no_exclamation_question_mark::NoExclamationQuestionMark, no_hankaku_kana::NoHankakuKana,
+    no_duplicate_heading::NoDuplicateHeading, no_emphasis_as_heading::NoEmphasisAsHeading,
+    no_empty_links::NoEmptyLinks, no_exclamation_question_mark::NoExclamationQuestionMark,
+    no_hankaku_kana::NoHankakuKana, no_hard_tabs::NoHardTabs, no_inline_html::NoInlineHtml,
     no_invalid_control_character::NoInvalidControlCharacter,
+    no_missing_space_at_heading::NoMissingSpaceAtHeading,
+    no_missing_space_closed_heading::NoMissingSpaceClosedHeading,
     no_mix_dearu_desumasu::NoMixDearuDesumasu,
-    no_mixed_zenkaku_hankaku_alphabet::NoMixedZenkakuHankakuAlphabet, no_nfd::NoNfd,
-    no_todo::NoTodo, no_unmatched_pair::NoUnmatchedPair, no_zero_width_spaces::NoZeroWidthSpaces,
-    sentence_length::SentenceLength,
+    no_mixed_zenkaku_hankaku_alphabet::NoMixedZenkakuHankakuAlphabet,
+    no_multiple_blanks::NoMultipleBlanks, no_multiple_space_at_heading::NoMultipleSpaceAtHeading,
+    no_multiple_space_blockquote::NoMultipleSpaceBlockquote,
+    no_multiple_space_closed_heading::NoMultipleSpaceClosedHeading, no_nfd::NoNfd,
+    no_reversed_links::NoReversedLinks, no_space_in_code::NoSpaceInCode,
+    no_space_in_emphasis::NoSpaceInEmphasis, no_space_in_links::NoSpaceInLinks, no_todo::NoTodo,
+    no_trailing_punctuation::NoTrailingPunctuation, no_trailing_spaces::NoTrailingSpaces,
+    no_unmatched_pair::NoUnmatchedPair, no_zero_width_spaces::NoZeroWidthSpaces,
+    ol_prefix::OlPrefix, proper_names::ProperNames, reference_links_images::ReferenceLinksImages,
+    required_headings::RequiredHeadings, sentence_length::SentenceLength, single_h1::SingleH1,
+    single_trailing_newline::SingleTrailingNewline, strong_style::StrongStyle,
+    table_column_count::TableColumnCount, table_column_style::TableColumnStyle,
+    table_pipe_style::TablePipeStyle, ul_indent::UlIndent, ul_start_left::UlStartLeft,
+    ul_style::UlStyle,
 };
+use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 /// The ids of every built-in rule, in [`builtin_rules`] order. Single source of truth — preset
 /// keys in `tzlint_core` must match these verbatim.
@@ -76,7 +114,150 @@ pub const RULE_IDS: &[&str] = &[
     ja_no_successive_word::ID,
     ja_no_weak_phrase::ID,
     ja_no_abusage::ID,
+    heading_increment::ID,
+    no_trailing_spaces::ID,
+    no_hard_tabs::ID,
+    no_multiple_blanks::ID,
+    no_missing_space_at_heading::ID,
+    no_multiple_space_at_heading::ID,
+    single_h1::ID,
+    fenced_code_language::ID,
+    first_line_h1::ID,
+    no_alt_text::ID,
+    single_trailing_newline::ID,
+    table_column_count::ID,
+    first_heading_h1::ID,
+    heading_style::ID,
+    no_missing_space_closed_heading::ID,
+    no_multiple_space_closed_heading::ID,
+    headings_space::ID,
+    heading_start_left::ID,
+    no_duplicate_heading::ID,
+    no_trailing_punctuation::ID,
+    no_emphasis_as_heading::ID,
+    required_headings::ID,
+    no_multiple_space_blockquote::ID,
+    no_blanks_blockquote::ID,
+    line_length::ID,
+    commands_show_output::ID,
+    blanks_around_fences::ID,
+    no_space_in_code::ID,
+    code_block_style::ID,
+    code_fence_style::ID,
+    ul_style::ID,
+    list_indent::ID,
+    ul_indent::ID,
+    ol_prefix::ID,
+    list_marker_space::ID,
+    blanks_around_lists::ID,
+    no_reversed_links::ID,
+    no_bare_urls::ID,
+    no_space_in_emphasis::ID,
+    no_space_in_links::ID,
+    no_empty_links::ID,
+    proper_names::ID,
+    emphasis_style::ID,
+    strong_style::ID,
+    link_fragments::ID,
+    reference_links_images::ID,
+    link_image_reference_definitions::ID,
+    link_image_style::ID,
+    no_inline_html::ID,
+    hr_style::ID,
+    table_pipe_style::ID,
+    blanks_around_tables::ID,
+    descriptive_link_text::ID,
+    table_column_style::ID,
+    ul_start_left::ID,
 ];
+
+/// Rules that are disabled by default and require explicit enabling in config.
+///
+/// Mirrors markdownlint's default configuration for migration compatibility: only the
+/// **deprecated** rules are off by default (`first-heading-h1`/MD002 and
+/// `ul-start-left`/MD006, which markdownlint struck through and kept only for
+/// backward-compatibility). Every other markdownlint rule is on by default, matching
+/// `markdownlint`'s `default: true`.
+pub const DEFAULT_OFF_RULE_IDS: &[&str] = &[first_heading_h1::ID, ul_start_left::ID];
+
+/// Whether a rule is disabled by default unless explicitly configured in user config.
+pub fn is_default_off(id: &str) -> bool {
+    let canonical = resolve_rule_id(id);
+    DEFAULT_OFF_RULE_IDS.contains(&canonical)
+}
+
+/// Resolve a rule id or alias (e.g. `"MD001"` or `"md001"`) to its primary [`kebab-case`] rule id.
+pub fn resolve_rule_id(id: &str) -> &str {
+    let lower = id.to_ascii_lowercase();
+    match lower.as_str() {
+        "md001" | "heading-increment" | "header-increment" => heading_increment::ID,
+        "md004" | "ul-style" => ul_style::ID,
+        "md005" | "list-indent" => list_indent::ID,
+        "md007" | "ul-indent" => ul_indent::ID,
+        "md009" | "no-trailing-spaces" => no_trailing_spaces::ID,
+        "md010" | "no-hard-tabs" => no_hard_tabs::ID,
+        "md012" | "no-multiple-blanks" => no_multiple_blanks::ID,
+        "md013" | "line-length" => line_length::ID,
+        "md014" | "commands-show-output" => commands_show_output::ID,
+        "md018" | "no-missing-space-at-heading" | "no-missing-space-at-header" => {
+            no_missing_space_at_heading::ID
+        }
+        "md019" | "no-multiple-space-at-heading" | "no-multiple-space-at-header" => {
+            no_multiple_space_at_heading::ID
+        }
+        "md002" | "first-heading-h1" | "first-heading-h1-deprecated" => first_heading_h1::ID,
+        "md003" | "heading-style" | "header-style" => heading_style::ID,
+        "md020" | "no-missing-space-closed-heading" | "no-missing-space-closed-atx" => {
+            no_missing_space_closed_heading::ID
+        }
+        "md021" | "no-multiple-space-closed-heading" | "no-multiple-space-closed-atx" => {
+            no_multiple_space_closed_heading::ID
+        }
+        "md022" | "headings-space" | "headers-space" | "blanks-around-headings" => {
+            headings_space::ID
+        }
+        "md023" | "heading-start-left" | "header-start-left" => heading_start_left::ID,
+        "md024" | "no-duplicate-heading" | "no-duplicate-header" => no_duplicate_heading::ID,
+        "md025" | "single-h1" | "single-title" => single_h1::ID,
+        "md026" | "no-trailing-punctuation" => no_trailing_punctuation::ID,
+        "md027" | "no-multiple-space-blockquote" => no_multiple_space_blockquote::ID,
+        "md028" | "no-blanks-blockquote" => no_blanks_blockquote::ID,
+        "md029" | "ol-prefix" => ol_prefix::ID,
+        "md030" | "list-marker-space" => list_marker_space::ID,
+        "md031" | "blanks-around-fences" => blanks_around_fences::ID,
+        "md032" | "blanks-around-lists" => blanks_around_lists::ID,
+        "md033" | "no-inline-html" => no_inline_html::ID,
+        "md034" | "no-bare-urls" => no_bare_urls::ID,
+        "md035" | "hr-style" => hr_style::ID,
+        "md036" | "no-emphasis-as-heading" | "no-emphasis-as-header" => no_emphasis_as_heading::ID,
+        "md037" | "no-space-in-emphasis" => no_space_in_emphasis::ID,
+        "md038" | "no-space-in-code" => no_space_in_code::ID,
+        "md039" | "no-space-in-links" => no_space_in_links::ID,
+        "md040" | "fenced-code-language" => fenced_code_language::ID,
+        "md041" | "first-line-h1" | "first-line-heading" => first_line_h1::ID,
+        "md042" | "no-empty-links" => no_empty_links::ID,
+        "md043" | "required-headings" | "required-headers" => required_headings::ID,
+        "md044" | "proper-names" => proper_names::ID,
+        "md045" | "no-alt-text" => no_alt_text::ID,
+        "md049" | "emphasis-style" => emphasis_style::ID,
+        "md050" | "strong-style" => strong_style::ID,
+        "md051" | "link-fragments" => link_fragments::ID,
+        "md052" | "reference-links-images" => reference_links_images::ID,
+        "md053" | "link-image-reference-definitions" => link_image_reference_definitions::ID,
+        "md054" | "link-image-style" => link_image_style::ID,
+        "md055" | "table-pipe-style" => table_pipe_style::ID,
+        "md006" | "ul-start-left" => ul_start_left::ID,
+        "md011" | "no-reversed-links" => no_reversed_links::ID,
+        "md046" | "code-block-style" => code_block_style::ID,
+        "md048" | "code-fence-style" => code_fence_style::ID,
+        "md047" | "single-trailing-newline" => single_trailing_newline::ID,
+        "md056" | "table-column-count" => table_column_count::ID,
+        "md058" | "blanks-around-tables" => blanks_around_tables::ID,
+        "md059" | "descriptive-link-text" => descriptive_link_text::ID,
+        "md060" | "table-column-style" => table_column_style::ID,
+        _ => id,
+    }
+}
 
 /// Construct a single built-in rule by `id`, applying config `options` (through the rule's
 /// `from_options`, where it has one — rules without options ignore it) and an optional
@@ -85,7 +266,8 @@ pub const RULE_IDS: &[&str] = &[
 /// This is the one place a config rule entry becomes a rule instance; every id in [`RULE_IDS`]
 /// must be handled here (a test enforces it).
 pub fn build_rule(id: &str, options: &Value, severity: Option<Severity>) -> Option<Box<dyn Rule>> {
-    let rule: Box<dyn Rule> = match id {
+    let canonical_id = resolve_rule_id(id);
+    let rule: Box<dyn Rule> = match canonical_id {
         sentence_length::ID => Box::new(SentenceLength::from_options(options)),
         max_ten::ID => Box::new(MaxTen::from_options(options)),
         max_kanji_continuous_len::ID => Box::new(MaxKanjiContinuousLen::from_options(options)),
@@ -114,6 +296,63 @@ pub fn build_rule(id: &str, options: &Value, severity: Option<Severity>) -> Opti
         ja_no_successive_word::ID => Box::new(JaNoSuccessiveWord::from_options(options)),
         ja_no_weak_phrase::ID => Box::new(JaNoWeakPhrase::new()),
         ja_no_abusage::ID => Box::new(JaNoAbusage::new()),
+        heading_increment::ID => Box::new(HeadingIncrement::new()),
+        no_trailing_spaces::ID => Box::new(NoTrailingSpaces::new()),
+        no_hard_tabs::ID => Box::new(NoHardTabs::new()),
+        no_multiple_blanks::ID => Box::new(NoMultipleBlanks::new()),
+        no_missing_space_at_heading::ID => Box::new(NoMissingSpaceAtHeading::new()),
+        no_multiple_space_at_heading::ID => Box::new(NoMultipleSpaceAtHeading::new()),
+        single_h1::ID => Box::new(SingleH1::new()),
+        fenced_code_language::ID => Box::new(FencedCodeLanguage::new()),
+        first_line_h1::ID => Box::new(FirstLineH1::new()),
+        no_alt_text::ID => Box::new(NoAltText::new()),
+        single_trailing_newline::ID => Box::new(SingleTrailingNewline::new()),
+        table_column_count::ID => Box::new(TableColumnCount::new()),
+        first_heading_h1::ID => Box::new(FirstHeadingH1::new()),
+        heading_style::ID => Box::new(HeadingStyle::from_options(options)),
+        no_missing_space_closed_heading::ID => Box::new(NoMissingSpaceClosedHeading::new()),
+        no_multiple_space_closed_heading::ID => Box::new(NoMultipleSpaceClosedHeading::new()),
+        headings_space::ID => Box::new(HeadingsSpace::from_options(options)),
+        heading_start_left::ID => Box::new(HeadingStartLeft::new()),
+        no_duplicate_heading::ID => Box::new(NoDuplicateHeading::from_options(options)),
+        no_trailing_punctuation::ID => Box::new(NoTrailingPunctuation::from_options(options)),
+        no_emphasis_as_heading::ID => Box::new(NoEmphasisAsHeading::from_options(options)),
+        required_headings::ID => Box::new(RequiredHeadings::from_options(options)),
+        no_multiple_space_blockquote::ID => Box::new(NoMultipleSpaceBlockquote::new()),
+        no_blanks_blockquote::ID => Box::new(NoBlanksBlockquote::new()),
+        line_length::ID => Box::new(LineLength::from_options(options)),
+        commands_show_output::ID => Box::new(CommandsShowOutput::new()),
+        blanks_around_fences::ID => Box::new(BlanksAroundFences::from_options(options)),
+        no_space_in_code::ID => Box::new(NoSpaceInCode::new()),
+        code_block_style::ID => Box::new(CodeBlockStyle::from_options(options)),
+        code_fence_style::ID => Box::new(CodeFenceStyle::from_options(options)),
+        ul_style::ID => Box::new(UlStyle::from_options(options)),
+        list_indent::ID => Box::new(ListIndent::new()),
+        ul_indent::ID => Box::new(UlIndent::from_options(options)),
+        ol_prefix::ID => Box::new(OlPrefix::from_options(options)),
+        list_marker_space::ID => Box::new(ListMarkerSpace::from_options(options)),
+        blanks_around_lists::ID => Box::new(BlanksAroundLists::new()),
+        no_reversed_links::ID => Box::new(NoReversedLinks::new()),
+        no_bare_urls::ID => Box::new(NoBareUrls::new()),
+        no_space_in_emphasis::ID => Box::new(NoSpaceInEmphasis::new()),
+        no_space_in_links::ID => Box::new(NoSpaceInLinks::new()),
+        no_empty_links::ID => Box::new(NoEmptyLinks::new()),
+        proper_names::ID => Box::new(ProperNames::from_options(options)),
+        emphasis_style::ID => Box::new(EmphasisStyle::from_options(options)),
+        strong_style::ID => Box::new(StrongStyle::from_options(options)),
+        link_fragments::ID => Box::new(LinkFragments::from_options(options)),
+        reference_links_images::ID => Box::new(ReferenceLinksImages::from_options(options)),
+        link_image_reference_definitions::ID => {
+            Box::new(LinkImageReferenceDefinitions::from_options(options))
+        }
+        link_image_style::ID => Box::new(LinkImageStyle::from_options(options)),
+        no_inline_html::ID => Box::new(NoInlineHtml::from_options(options)),
+        hr_style::ID => Box::new(HrStyle::from_options(options)),
+        table_pipe_style::ID => Box::new(TablePipeStyle::from_options(options)),
+        blanks_around_tables::ID => Box::new(BlanksAroundTables::new()),
+        descriptive_link_text::ID => Box::new(DescriptiveLinkText::from_options(options)),
+        table_column_style::ID => Box::new(TableColumnStyle::from_options(options)),
+        ul_start_left::ID => Box::new(UlStartLeft::new()),
         _ => return None,
     };
     Some(match severity {
@@ -338,6 +577,127 @@ mod tests {
             "ja-no-weak-phrase"
         );
         assert_eq!(JaNoAbusage::default().meta().id.as_str(), "ja-no-abusage");
+        assert_eq!(
+            HeadingIncrement::default().meta().id.as_str(),
+            "heading-increment"
+        );
+        assert_eq!(
+            NoTrailingSpaces::default().meta().id.as_str(),
+            "no-trailing-spaces"
+        );
+        assert_eq!(NoHardTabs::default().meta().id.as_str(), "no-hard-tabs");
+        assert_eq!(
+            NoMultipleBlanks::default().meta().id.as_str(),
+            "no-multiple-blanks"
+        );
+        assert_eq!(
+            NoMissingSpaceAtHeading::default().meta().id.as_str(),
+            "no-missing-space-at-heading"
+        );
+        assert_eq!(
+            NoMultipleSpaceAtHeading::default().meta().id.as_str(),
+            "no-multiple-space-at-heading"
+        );
+        assert_eq!(SingleH1::default().meta().id.as_str(), "single-h1");
+        assert_eq!(
+            FencedCodeLanguage::default().meta().id.as_str(),
+            "fenced-code-language"
+        );
+        assert_eq!(FirstLineH1::default().meta().id.as_str(), "first-line-h1");
+        assert_eq!(NoAltText::default().meta().id.as_str(), "no-alt-text");
+        assert_eq!(
+            SingleTrailingNewline::default().meta().id.as_str(),
+            "single-trailing-newline"
+        );
+        assert_eq!(
+            TableColumnCount::default().meta().id.as_str(),
+            "table-column-count"
+        );
+        assert_eq!(
+            FirstHeadingH1::default().meta().id.as_str(),
+            "first-heading-h1"
+        );
+        assert_eq!(HeadingStyle::default().meta().id.as_str(), "heading-style");
+        assert_eq!(
+            NoMissingSpaceClosedHeading::default().meta().id.as_str(),
+            "no-missing-space-closed-heading"
+        );
+        assert_eq!(
+            NoMultipleSpaceClosedHeading::default().meta().id.as_str(),
+            "no-multiple-space-closed-heading"
+        );
+        assert_eq!(
+            HeadingsSpace::default().meta().id.as_str(),
+            "headings-space"
+        );
+        assert_eq!(
+            HeadingStartLeft::default().meta().id.as_str(),
+            "heading-start-left"
+        );
+        assert_eq!(
+            NoDuplicateHeading::default().meta().id.as_str(),
+            "no-duplicate-heading"
+        );
+        assert_eq!(
+            NoTrailingPunctuation::default().meta().id.as_str(),
+            "no-trailing-punctuation"
+        );
+        assert_eq!(
+            NoEmphasisAsHeading::default().meta().id.as_str(),
+            "no-emphasis-as-heading"
+        );
+        assert_eq!(
+            RequiredHeadings::default().meta().id.as_str(),
+            "required-headings"
+        );
+    }
+
+    #[test]
+    fn resolve_rule_id_maps_aliases() {
+        assert_eq!(resolve_rule_id("MD001"), "heading-increment");
+        assert_eq!(resolve_rule_id("md001"), "heading-increment");
+        assert_eq!(resolve_rule_id("MD002"), "first-heading-h1");
+        assert_eq!(resolve_rule_id("MD003"), "heading-style");
+        assert_eq!(resolve_rule_id("MD009"), "no-trailing-spaces");
+        assert_eq!(resolve_rule_id("MD010"), "no-hard-tabs");
+        assert_eq!(resolve_rule_id("MD012"), "no-multiple-blanks");
+        assert_eq!(resolve_rule_id("MD018"), "no-missing-space-at-heading");
+        assert_eq!(resolve_rule_id("MD019"), "no-multiple-space-at-heading");
+        assert_eq!(resolve_rule_id("MD020"), "no-missing-space-closed-heading");
+        assert_eq!(resolve_rule_id("MD021"), "no-multiple-space-closed-heading");
+        assert_eq!(resolve_rule_id("MD022"), "headings-space");
+        assert_eq!(resolve_rule_id("MD023"), "heading-start-left");
+        assert_eq!(resolve_rule_id("MD024"), "no-duplicate-heading");
+        assert_eq!(resolve_rule_id("MD025"), "single-h1");
+        assert_eq!(resolve_rule_id("MD026"), "no-trailing-punctuation");
+        assert_eq!(resolve_rule_id("MD036"), "no-emphasis-as-heading");
+        assert_eq!(resolve_rule_id("MD040"), "fenced-code-language");
+        assert_eq!(resolve_rule_id("MD041"), "first-line-h1");
+        assert_eq!(resolve_rule_id("MD043"), "required-headings");
+        assert_eq!(resolve_rule_id("MD044"), "proper-names");
+        assert_eq!(resolve_rule_id("MD045"), "no-alt-text");
+        assert_eq!(resolve_rule_id("MD047"), "single-trailing-newline");
+        assert_eq!(resolve_rule_id("MD049"), "emphasis-style");
+        assert_eq!(resolve_rule_id("MD050"), "strong-style");
+        assert_eq!(resolve_rule_id("MD051"), "link-fragments");
+        assert_eq!(resolve_rule_id("MD052"), "reference-links-images");
+        assert_eq!(resolve_rule_id("MD053"), "link-image-reference-definitions");
+        assert_eq!(resolve_rule_id("MD054"), "link-image-style");
+        assert_eq!(resolve_rule_id("MD055"), "table-pipe-style");
+        assert_eq!(resolve_rule_id("MD056"), "table-column-count");
+        assert_eq!(resolve_rule_id("MD058"), "blanks-around-tables");
+        assert_eq!(resolve_rule_id("MD059"), "descriptive-link-text");
+        assert_eq!(resolve_rule_id("MD060"), "table-column-style");
+        assert_eq!(resolve_rule_id("MD006"), "ul-start-left");
+        assert_eq!(resolve_rule_id("MD011"), "no-reversed-links");
+        assert_eq!(resolve_rule_id("MD033"), "no-inline-html");
+        assert_eq!(resolve_rule_id("MD034"), "no-bare-urls");
+        assert_eq!(resolve_rule_id("MD035"), "hr-style");
+        assert_eq!(resolve_rule_id("MD037"), "no-space-in-emphasis");
+        assert_eq!(resolve_rule_id("MD038"), "no-space-in-code");
+        assert_eq!(resolve_rule_id("MD039"), "no-space-in-links");
+        assert_eq!(resolve_rule_id("MD042"), "no-empty-links");
+        assert_eq!(resolve_rule_id("unknown-rule"), "unknown-rule");
     }
 
     #[test]
