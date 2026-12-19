@@ -9,52 +9,21 @@
 //! `from_options` and wraps it for a severity override). A rule absent from `config.rules` runs
 //! with default options and its default severity. Unknown rule ids in config are surfaced via
 //! [`unknown_rule_ids`] so a typo'd setting is not silently ignored.
+//!
+//! The resolver itself ([`resolve_rules`]/[`resolve_rules_from_map`]) lives in the `tzlint`
+//! facade, re-exported here: the CLI-specific layering (language scoping, column overlays) is
+//! built on top of it in this module, and library/wasm embedders share the same resolution.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde_json::Value;
 use tzlint_ast::morphology::Lang;
 use tzlint_core::processor::{ColumnTarget, DelimitedConfig};
 use tzlint_core::{Config, ProcessorConfig, RegionRules, RuleSetting};
-use tzlint_pdk::{Rule, RuleId, Severity};
+use tzlint_pdk::{Rule, Severity};
 use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
 
-/// Build the boxed rule set for an explicit rule-settings map (every built-in on by default,
-/// minus those turned off, each with its configured options/severity).
-#[must_use]
-pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<dyn Rule>> {
-    RULE_IDS
-        .iter()
-        .filter_map(|id| {
-            let setting = rules.iter().find_map(|(k, v)| {
-                if tzlint_rules::resolve_rule_id(k.as_str()) == *id {
-                    Some(v)
-                } else {
-                    None
-                }
-            });
-            match setting {
-                Some(RuleSetting::Off) => None,
-                Some(RuleSetting::On { severity, options }) => build_rule(id, options, *severity),
-                None => {
-                    if is_default_off(id) {
-                        None
-                    } else {
-                        build_rule(id, &Value::Null, None)
-                    }
-                }
-            }
-        })
-        .collect()
-}
-
-/// Build the boxed rule set to run for `config`: every built-in rule (in [`RULE_IDS`] order)
-/// except those a `config.rules` entry turns off, each constructed with its configured options
-/// and severity.
-#[must_use]
-pub fn resolve_rules(config: &Config) -> Vec<Box<dyn Rule>> {
-    resolve_rules_from_map(&config.rules)
-}
+pub use tzlint::{resolve_rules, resolve_rules_from_map};
 
 /// Whether **any** rule runs anywhere under `config`: the base set, or any column overlay
 /// (`formats.*.columns.*.rules`). A column overlay can re-enable a rule the base turned off, so a
@@ -409,6 +378,7 @@ mod processing_builders {
     use std::collections::BTreeMap;
     use tzlint_core::processor::{ColumnSelector, ParseMode};
     use tzlint_core::{ColumnConfig, Config, FormatConfig};
+    use tzlint_pdk::RuleId;
 
     fn csv_config() -> Config {
         let mut formats = BTreeMap::new();
@@ -486,6 +456,60 @@ mod processing_builders {
             ja.contains(&"no-nfd".to_string()),
             "neutral still runs under ja"
         );
+    }
+
+    #[test]
+    fn facade_linter_matches_cli_resolver_path() {
+        // Dispatch parity: the `tzlint` facade `Linter` and the CLI resolver path
+        // (`region_rules_for` + `lint_document`) must report identical diagnostics for the
+        // same config and text, including language scoping. This lives in the CLI crate
+        // because the CLI is a binary crate whose resolver path is not importable from the
+        // facade's own tests.
+        use tzlint_core::{ConfigFormat, ProcessorConfig, Registry, lint_document};
+        use tzlint_pdk::Diagnostic;
+
+        fn normalised(diagnostics: &[Diagnostic]) -> Vec<(String, Severity, u32, u32, String)> {
+            diagnostics
+                .iter()
+                .map(|d| {
+                    (
+                        d.rule_id.as_str().to_string(),
+                        d.severity,
+                        d.span.start,
+                        d.span.end,
+                        d.message.clone(),
+                    )
+                })
+                .collect()
+        }
+
+        let text = "# 見出し\n\nﾊﾛｰ\n";
+        for (config_json, expect_hankaku) in [(r#"{ "language": "ja" }"#, true), (r#"{}"#, false)] {
+            let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
+            let registry = Registry::with_builtins();
+            let cli_diags = lint_document(
+                Some("md"),
+                text,
+                &registry,
+                &ProcessorConfig::default(),
+                &region_rules_for(&config, Some("md")),
+                None,
+            )
+            .unwrap();
+            let facade_diags = tzlint::Linter::from_config_json(config_json)
+                .unwrap()
+                .lint_text(text)
+                .unwrap();
+            assert_eq!(
+                normalised(&facade_diags),
+                normalised(&cli_diags),
+                "facade and CLI paths diverged for config {config_json}"
+            );
+            let fired = facade_diags
+                .iter()
+                .any(|d| d.rule_id.as_str() == "no-hankaku-kana");
+            assert_eq!(fired, expect_hankaku, "config {config_json}");
+        }
     }
 
     #[test]

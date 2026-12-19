@@ -2,6 +2,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/tzlint",
     "crates/tzlint_ast",
     "crates/tzlint_core",
     "crates/tzlint_rules",
