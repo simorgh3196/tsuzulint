@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+# Not published to crates.io: ships via npm as the wasm artifact; the `tzlint` facade is the Rust embedding surface.
+publish = false
 description = "WebAssembly bindings for TsuzuLint. Lean by default (the wasm-clean seam, no tokenizer); the optional `morphology` feature bundles the morphology backend (the language is chosen at runtime by the registered dictionary) for a full, CLI-consistent build."
 
 [lib]

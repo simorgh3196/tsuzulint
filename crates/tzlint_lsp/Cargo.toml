@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+# Not published to crates.io: ships with the editor tooling, not as a library; the `tzlint` facade is the Rust embedding surface.
+publish = false
 description = "TsuzuLint LSP server (scaffold only in v1; full build is a later milestone)."
 
 [lints]
