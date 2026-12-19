@@ -91,7 +91,12 @@ impl Rule for LinkImageReferenceDefinitions {
             while scan_start > 0 && text.as_bytes().get(scan_start - 1) == Some(&b'\\') {
                 scan_start -= 1;
             }
-            let scan_text = &text[scan_start..node.span().end as usize];
+            // Region ASTs (e.g. CSV columns) carry document-absolute spans over a shorter
+            // region text; fall back to the node's own text when the widened window does
+            // not lie inside `text`.
+            let scan_text = text
+                .get(scan_start..node.span().end as usize)
+                .unwrap_or_else(|| node.text());
             for hit in find_references(scan_text) {
                 let label = normalize_label(&hit.label);
                 if !used.contains(&label) {
