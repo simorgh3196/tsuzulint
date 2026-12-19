@@ -43,7 +43,7 @@ impl ReferenceLinksImages {
             .map(|arr| {
                 arr.iter()
                     .filter_map(Value::as_str)
-                    .map(str::to_string)
+                    .map(|s| normalize_label(s))
                     .collect()
             })
             .unwrap_or_else(|| vec!["x".to_string()]);
@@ -72,22 +72,33 @@ impl Rule for ReferenceLinksImages {
         let definitions = collect_definitions(root, &map);
         let defined: Vec<String> = definitions.into_iter().map(|d| d.label).collect();
 
-        for node in nodes_of_kind(root, NodeKind::TEXT) {
-            let base = node.span().start as usize;
-            for hit in find_references(node.text()) {
-                let is_shortcut = hit.kind == ReferenceKind::Shortcut;
-                if is_shortcut && !self.shortcut_syntax {
-                    continue;
-                }
-                let label = normalize_label(&hit.label);
-                if defined.contains(&label) || self.ignored_labels.contains(&label) {
-                    continue;
-                }
-                cx.report(
-                    tzlint_ast::Span::new((base + hit.start) as u32, (base + hit.end) as u32),
-                    format!("Missing link or image reference definition: \"{label}\""),
-                );
+        // Scan the whole region text rather than per-TEXT-node runs: a reference whose
+        // label contains emphasis (`[**text**][missing]`) is split across several TEXT
+        // nodes, and only the joined scan sees the full reference. Hits overlapping code
+        // spans are skipped; inline links produce no hits (their `[label]` is followed
+        // by `(`), and defined references resolve through `defined` below.
+        let excluded: Vec<(usize, usize)> = nodes_of_kind(root, NodeKind::CODE)
+            .chain(nodes_of_kind(root, NodeKind::INLINE_CODE))
+            .map(|n| (n.span().start as usize, n.span().end as usize))
+            .collect();
+        let base = root.span().start as usize;
+        for hit in find_references(text) {
+            let (hit_start, hit_end) = (base + hit.start, base + hit.end);
+            if excluded.iter().any(|&(s, e)| hit_start < e && s < hit_end) {
+                continue;
             }
+            let is_shortcut = hit.kind == ReferenceKind::Shortcut;
+            if is_shortcut && !self.shortcut_syntax {
+                continue;
+            }
+            let label = normalize_label(&hit.label);
+            if defined.contains(&label) || self.ignored_labels.contains(&label) {
+                continue;
+            }
+            cx.report(
+                tzlint_ast::Span::new(hit_start as u32, hit_end as u32),
+                format!("Missing link or image reference definition: \"{label}\""),
+            );
         }
     }
 }
@@ -140,6 +151,21 @@ mod tests {
     fn ignored_label_x_passes() {
         let input = "[x][x]\n";
         assert!(diagnose(&ReferenceLinksImages::new(), input).is_empty());
+    }
+
+    #[test]
+    fn ignored_labels_are_normalized() {
+        let rule =
+            ReferenceLinksImages::from_options(&serde_json::json!({ "ignored_labels": ["TODO"] }));
+        assert!(diagnose(&rule, "[text][TODO]\n").is_empty());
+    }
+
+    #[test]
+    fn full_reference_with_emphasis_label_is_checked() {
+        let diags = diagnose(&ReferenceLinksImages::new(), "[**text**][missing]\n");
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("missing"));
+        assert!(diagnose(&ReferenceLinksImages::new(), "`[text][missing]`\n").is_empty());
     }
 
     #[test]

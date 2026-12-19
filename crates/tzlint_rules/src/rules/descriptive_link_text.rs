@@ -9,6 +9,8 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::md_util::matching_bracket_close;
+
 /// The rule id.
 pub const ID: &str = "descriptive-link-text";
 
@@ -31,9 +33,11 @@ fn normalize_link_text(s: &str) -> String {
 
 /// The label of a link node: the text between the first `[` and its matching `]`.
 fn label_of(node_text: &str) -> Option<&str> {
-    let rest = node_text.strip_prefix('[')?;
-    let close = rest.find(']')?;
-    Some(&rest[..close])
+    if !node_text.starts_with('[') {
+        return None;
+    }
+    let close = matching_bracket_close(node_text, 0)?;
+    Some(&node_text[1..close])
 }
 
 /// Flags links whose (normalized) label text is in the prohibited list.
@@ -181,6 +185,15 @@ mod tests {
         );
         let input = "[click](https://e.x) [here](https://e.x)\n";
         assert_eq!(diagnose(&rule, input).len(), 1);
+    }
+
+    #[test]
+    fn nested_brackets_are_part_of_the_label() {
+        let rule = DescriptiveLinkText::from_options(
+            &serde_json::json!({ "prohibited_texts": ["here details"] }),
+        );
+        assert!(diagnose(&rule, "[here [details] documentation](https://e.x)\n").is_empty());
+        assert_eq!(diagnose(&rule, "[here details](https://e.x)\n").len(), 1);
     }
 
     #[test]

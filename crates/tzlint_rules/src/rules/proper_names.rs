@@ -38,6 +38,7 @@ impl ProperNames {
             .map(|arr| {
                 arr.iter()
                     .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .collect()
             })
@@ -140,8 +141,22 @@ impl Rule for ProperNames {
                 _ => false,
             })
             .collect();
-        // Autolinks / bare URLs: names inside them must not be flagged.
+        // Autolinks / bare URLs: names inside them must not be flagged. Ordinary inline
+        // links (`[text](url)`) are not excluded — their display text is checked; only
+        // the destination (never a scanned TEXT node) stays out.
         let link_spans: Vec<(usize, usize)> = nodes_of_kind(root, NodeKind::LINK)
+            .filter(|n| {
+                let text = n.text();
+                let scheme = |p: &str| {
+                    text.as_bytes()
+                        .get(..p.len())
+                        .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
+                };
+                text.starts_with('<')
+                    || scheme("http://")
+                    || scheme("https://")
+                    || text.starts_with("www.")
+            })
             .map(|n| (n.span().start as usize, n.span().end as usize))
             .collect();
         // Already-flagged ranges: overlapping matches from shorter names are skipped.
@@ -237,6 +252,20 @@ mod tests {
         // "Javascripty" is not a standalone occurrence of the name.
         let input = "Javascripty thing\n";
         assert!(diagnose(&rule, input).is_empty());
+    }
+
+    #[test]
+    fn empty_names_are_ignored() {
+        let rule = ProperNames::from_options(&serde_json::json!({ "names": [""] }));
+        assert!(diagnose(&rule, "a\n").is_empty());
+        let rule = ProperNames::from_options(&serde_json::json!({ "names": ["", "JavaScript"] }));
+        assert_eq!(diagnose(&rule, "javascript\n").len(), 1);
+    }
+
+    #[test]
+    fn ordinary_link_text_is_checked() {
+        let rule = ProperNames::from_options(&serde_json::json!({ "names": ["JavaScript"] }));
+        assert_eq!(diagnose(&rule, "[javascript](/target)\n").len(), 1);
     }
 
     #[test]

@@ -36,7 +36,7 @@ impl LinkImageReferenceDefinitions {
             .map(|arr| {
                 arr.iter()
                     .filter_map(Value::as_str)
-                    .map(str::to_string)
+                    .map(|s| normalize_label(s))
                     .collect()
             })
             .unwrap_or_else(|| vec!["//".to_string()]);
@@ -167,6 +167,14 @@ mod tests {
         let diags = diagnose(&LinkImageReferenceDefinitions::new(), input);
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("Duplicate"));
+    }
+
+    #[test]
+    fn ignored_definitions_are_normalized() {
+        let rule = LinkImageReferenceDefinitions::from_options(
+            &serde_json::json!({ "ignored_definitions": ["COMMENT"] }),
+        );
+        assert!(diagnose(&rule, "[COMMENT]: https://e.x\n").is_empty());
     }
 
     #[test]

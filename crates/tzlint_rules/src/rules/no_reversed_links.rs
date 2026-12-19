@@ -84,7 +84,11 @@ impl Rule for NoReversedLinks {
                 };
                 let text_part = &after_open[..close_rel];
                 if text_part.contains('(') || text_part.contains(')') {
-                    pos = open + 1;
+                    // Every `(` before the last one shares this same `)` and is rejected
+                    // for the same reason; jump straight past the last `(`.
+                    pos = text_part
+                        .rfind('(')
+                        .map_or(open + 1, |last| open + 1 + last);
                     continue;
                 }
                 // The `)` sits at `open + 1 + close_rel`; the destination starts after it.
@@ -108,8 +112,8 @@ impl Rule for NoReversedLinks {
                 };
                 let dest = &bracket[..close_bracket];
                 let end = after_close + 1 + close_bracket;
-                // The match must not be followed by `(`.
-                if line[end..].starts_with('(') {
+                // The match must not be followed by `(` (`end` is the `]` itself).
+                if line[end + 1..].starts_with('(') {
                     pos = open + 1;
                     continue;
                 }
@@ -145,6 +149,19 @@ mod tests {
         let input = "(text)[https://example.com]\n";
         let diags = diagnose(&NoReversedLinks::new(), input);
         assert_eq!(diags.len(), 1);
+    }
+
+    #[test]
+    fn normal_link_after_paren_text_passes() {
+        assert!(diagnose(&NoReversedLinks::new(), "(text)[label](url)\n").is_empty());
+    }
+
+    #[test]
+    fn many_open_parens_stay_linear() {
+        // Only the last `(` forms a simple `(text)[url]` match; every earlier `(` shares
+        // the same `)` and is rejected in one jump instead of rescanning per paren.
+        let input = format!("{}x)[url]\n", "(".repeat(5000));
+        assert_eq!(diagnose(&NoReversedLinks::new(), &input).len(), 1);
     }
 
     #[test]

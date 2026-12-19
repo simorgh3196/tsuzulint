@@ -134,8 +134,9 @@ impl Rule for LinkImageStyle {
             .chain(nodes_of_kind(root, NodeKind::IMAGE_REFERENCE))
         {
             if let Some((label, kind)) = parse_reference(node.text()) {
-                let dest = dest_of(&label).unwrap_or_default();
-                if dest.is_empty() {
+                // An empty destination (`[r]: <>`) is still a defined reference: only an
+                // unresolved label skips the syntax check.
+                if dest_of(&label).is_none() {
                     continue;
                 }
                 let disabled = match kind {
@@ -213,6 +214,14 @@ mod tests {
         // A titled or differently-labelled inline link is not a url_inline case.
         let input2 = "[click](https://e.x)\n";
         assert!(diagnose(&rule, input2).is_empty());
+    }
+
+    #[test]
+    fn empty_destination_still_counts_as_reference() {
+        let rule = LinkImageStyle::from_options(&serde_json::json!({ "full": false }));
+        assert_eq!(diagnose(&rule, "[x][r]\n\n[r]: <>\n").len(), 1);
+        let rule = LinkImageStyle::from_options(&serde_json::json!({ "shortcut": false }));
+        assert_eq!(diagnose(&rule, "[t]\n\n[t]: <>\n").len(), 1);
     }
 
     #[test]

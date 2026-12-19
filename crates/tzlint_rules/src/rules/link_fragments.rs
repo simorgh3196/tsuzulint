@@ -13,7 +13,7 @@ use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use crate::md_util::{
     LineMap, collect_definitions, definition_destination, encode_uri_component,
-    github_heading_fragment, heading_inner_text, html_tags, is_line_fragment, nodes_of_kind,
+    github_heading_fragment, html_tags, is_line_fragment, nodes_in_document_order, nodes_of_kind,
     parse_inline_link, parse_reference,
 };
 
@@ -61,33 +61,105 @@ impl Default for LinkFragments {
 }
 
 /// The value of an HTML attribute (`id`/`name`) in a tag's attribute section, or `None`.
+/// The attribute name matches ASCII case-insensitively, but the returned value keeps its
+/// original case; text inside quoted attribute values is never taken for an attribute name
+/// (markdownlint requires whitespace before the name).
 fn find_attr(attrs: &str, name: &str) -> Option<String> {
-    let lower = attrs.to_ascii_lowercase();
-    let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find(name) {
-        let i = pos + rel;
-        // markdownlint requires whitespace before the attribute name (`\sid`).
-        let preceded_by_ws = i == 0 || lower[..i].chars().last().is_some_and(char::is_whitespace);
-        if preceded_by_ws {
-            let after = lower[i + name.len()..].trim_start();
-            if let Some(rest) = after.strip_prefix('=') {
-                let rest = rest.trim_start();
-                let value = if let Some(rest) = rest.strip_prefix('"') {
-                    rest.split('"').next().unwrap_or("")
-                } else if let Some(rest) = rest.strip_prefix('\'') {
-                    rest.split('\'').next().unwrap_or("")
-                } else {
-                    let end = rest
-                        .find(|c: char| c.is_whitespace() || c == '>')
-                        .unwrap_or(rest.len());
-                    &rest[..end]
-                };
-                return Some(value.to_string());
+    let bytes = attrs.as_bytes();
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match quote {
+            Some(q) if bytes[i] == q => {
+                quote = None;
+                i += 1;
+            }
+            Some(_) => i += 1,
+            None if bytes[i] == b'"' || bytes[i] == b'\'' => {
+                quote = Some(bytes[i]);
+                i += 1;
+            }
+            None => {
+                let preceded_by_ws = i == 0 || is_ws(bytes[i - 1]);
+                if preceded_by_ws
+                    && bytes.len() - i >= name.len()
+                    && bytes[i..i + name.len()].eq_ignore_ascii_case(name.as_bytes())
+                {
+                    let mut j = i + name.len();
+                    while j < bytes.len() && is_ws(bytes[j]) {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'=') {
+                        j += 1;
+                        while j < bytes.len() && is_ws(bytes[j]) {
+                            j += 1;
+                        }
+                        if j >= bytes.len() {
+                            return Some(String::new());
+                        }
+                        if bytes[j] == b'"' || bytes[j] == b'\'' {
+                            let q = bytes[j];
+                            let value_start = j + 1;
+                            let mut k = value_start;
+                            while k < bytes.len() && bytes[k] != q {
+                                k += 1;
+                            }
+                            return Some(attrs[value_start..k].to_string());
+                        }
+                        let value_start = j;
+                        let mut k = value_start;
+                        while k < bytes.len() && !is_ws(bytes[k]) && bytes[k] != b'>' {
+                            k += 1;
+                        }
+                        return Some(attrs[value_start..k].to_string());
+                    }
+                }
+                i += 1;
             }
         }
-        pos = i + name.len();
     }
     None
+}
+
+/// Register `key` in `keys` (registration order) and `used` (collision checks), once.
+fn register_key(keys: &mut Vec<String>, used: &mut std::collections::HashSet<String>, key: String) {
+    if used.insert(key.clone()) {
+        keys.push(key);
+    }
+}
+
+/// The rendered (display) text of a heading: the concatenation of its TEXT descendants, so
+/// link destinations and HTML attributes never leak into the GitHub slug.
+fn heading_display_text(heading: NodeRef<'_>) -> String {
+    nodes_in_document_order(heading)
+        .into_iter()
+        .filter(|n| n.kind() == NodeKind::TEXT)
+        .map(|n| n.text())
+        .collect()
+}
+
+/// Percent-decode `%XX` escapes in a link fragment (invalid sequences stay literal).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `id`/`name` anchors of every opening HTML tag in `text`, as `#value` fragments.
@@ -153,36 +225,34 @@ impl Rule for LinkFragments {
         let definitions = collect_definitions(root, &map);
 
         // Registered fragments (keys), in registration order for the case-insensitive lookup.
+        // `used` holds every registered key so generated slugs can avoid collisions with
+        // any existing slug, not just duplicates of the same base.
         let mut keys: Vec<String> = vec!["#top".to_string()];
-        let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-        let mut register = |key: String| {
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        };
+        let mut used: std::collections::HashSet<String> = keys.iter().cloned().collect();
 
         // Heading fragments (GitHub slug, with `-n` suffixes for duplicates).
         for heading in nodes_of_kind(root, NodeKind::HEADING) {
             let fragment = format!(
                 "#{}",
-                github_heading_fragment(&heading_inner_text(heading.text()))
+                github_heading_fragment(&heading_display_text(heading))
             );
             if fragment != "#" {
-                let count = counts.get(&fragment).copied().unwrap_or(0);
-                if count > 0 {
-                    register(format!("{fragment}-{count}"));
+                let mut candidate = fragment.clone();
+                let mut suffix = 0u32;
+                while used.contains(&candidate) {
+                    suffix += 1;
+                    candidate = format!("{fragment}-{suffix}");
                 }
-                counts.insert(fragment.clone(), count + 1);
-                register(fragment);
+                register_key(&mut keys, &mut used, candidate);
             }
             for anchor in custom_anchors(heading.text()) {
-                register(anchor);
+                register_key(&mut keys, &mut used, anchor);
             }
         }
         // HTML id/name anchors.
         for html in nodes_of_kind(root, NodeKind::HTML) {
             for anchor in html_anchor_fragments(html.text()) {
-                register(anchor);
+                register_key(&mut keys, &mut used, anchor);
             }
         }
 
@@ -224,6 +294,10 @@ impl Rule for LinkFragments {
             if frag.is_empty() {
                 continue;
             }
+            // Decode any existing percent-encoding before normalizing, so `#he%61ding`
+            // matches the `#heading` key instead of being re-encoded to `#he%2561ding`.
+            let decoded = percent_decode(frag);
+            let frag = decoded.as_str();
             let encoded = format!("#{}", encode_uri_component(frag));
             if keys.contains(&encoded) || is_line_fragment(&format!("#{frag}")) {
                 continue;
@@ -322,6 +396,55 @@ mod tests {
     fn duplicate_headings_get_suffixed_fragments() {
         let input = "# Same\n\n## Same\n\n# Same\n\n[text](#same-1)\n";
         assert!(diagnose(&LinkFragments::new(), input).is_empty());
+    }
+
+    #[test]
+    fn html_id_value_case_is_preserved() {
+        assert!(
+            diagnose(
+                &LinkFragments::new(),
+                "<div id=\"Target\"></div>\n\n[x](#Target)\n"
+            )
+            .is_empty()
+        );
+        let diags = diagnose(
+            &LinkFragments::new(),
+            "<div id=\"Target\"></div>\n\n[x](#target)\n",
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("#Target"));
+    }
+
+    #[test]
+    fn quoted_attribute_text_is_not_an_anchor() {
+        let input = "<div title=\" id='fake'\"></div>\n\n[x](#fake)\n";
+        assert_eq!(diagnose(&LinkFragments::new(), input).len(), 1);
+    }
+
+    #[test]
+    fn heading_slug_uses_display_text() {
+        let input = "# [Guide](guide.md)\n\n[x](#guide)\n";
+        assert!(diagnose(&LinkFragments::new(), input).is_empty());
+    }
+
+    #[test]
+    fn generated_slugs_do_not_collide() {
+        let input = "# Foo\n\n# Foo\n\n# Foo-1\n\n[x](#foo-1-1)\n";
+        assert!(diagnose(&LinkFragments::new(), input).is_empty());
+        let input2 = "# Foo\n\n# Foo\n\n# Foo-1\n\n[x](#foo-1)\n";
+        assert!(diagnose(&LinkFragments::new(), input2).is_empty());
+    }
+
+    #[test]
+    fn percent_encoded_fragment_is_decoded() {
+        let input = "# Heading\n\n[x](#he%61ding)\n";
+        assert!(diagnose(&LinkFragments::new(), input).is_empty());
+    }
+
+    #[test]
+    fn angle_bracket_destination_is_checked() {
+        let input = "# Heading\n\n[x](<#missing>)\n";
+        assert_eq!(diagnose(&LinkFragments::new(), input).len(), 1);
     }
 
     #[test]

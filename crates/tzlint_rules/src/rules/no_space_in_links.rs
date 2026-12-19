@@ -3,7 +3,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::nodes_of_kind;
+use crate::md_util::{matching_bracket_close, nodes_of_kind};
 
 /// The rule id.
 pub const ID: &str = "no-space-in-links";
@@ -36,8 +36,8 @@ fn label_text(text: &str) -> Option<&str> {
     if open != 0 {
         return None;
     }
-    let close = rest[1..].find(']')? + 1;
-    Some(&rest[1..close])
+    let close = matching_bracket_close(rest, open)?;
+    Some(&rest[open + 1..close])
 }
 
 impl Rule for NoSpaceInLinks {
@@ -46,7 +46,10 @@ impl Rule for NoSpaceInLinks {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        for node in nodes_of_kind(root, NodeKind::LINK).chain(nodes_of_kind(root, NodeKind::IMAGE))
+        for node in nodes_of_kind(root, NodeKind::LINK)
+            .chain(nodes_of_kind(root, NodeKind::IMAGE))
+            .chain(nodes_of_kind(root, NodeKind::LINK_REFERENCE))
+            .chain(nodes_of_kind(root, NodeKind::IMAGE_REFERENCE))
         {
             let text = node.text();
             // Bare-URL autolinks (`https://…`, `<https://…>`) have no label; skip them.
@@ -102,6 +105,24 @@ mod tests {
     fn trailing_space_flagged() {
         let input = "[text ](https://example.com)\n";
         assert_eq!(diagnose(&NoSpaceInLinks::new(), input).len(), 1);
+    }
+
+    #[test]
+    fn nested_and_escaped_labels_are_spanned_fully() {
+        assert_eq!(diagnose(&NoSpaceInLinks::new(), "[a [b] ](url)\n").len(), 1);
+        assert_eq!(diagnose(&NoSpaceInLinks::new(), "[a \\] ](url)\n").len(), 1);
+    }
+
+    #[test]
+    fn reference_forms_are_checked() {
+        assert_eq!(
+            diagnose(&NoSpaceInLinks::new(), "[ text ][ref]\n\n[ref]: /target\n").len(),
+            2
+        );
+        assert_eq!(
+            diagnose(&NoSpaceInLinks::new(), "![ alt ][ref]\n\n[ref]: /target\n").len(),
+            2
+        );
     }
 
     #[test]

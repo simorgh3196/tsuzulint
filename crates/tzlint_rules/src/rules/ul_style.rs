@@ -50,6 +50,15 @@ fn marker_style(marker: char) -> &'static str {
     }
 }
 
+/// The next marker style in markdownlint's sublist rotation (`dash → plus → asterisk`).
+fn next_style(style: &str) -> &'static str {
+    match style {
+        "dash" => "plus",
+        "plus" => "asterisk",
+        _ => "dash",
+    }
+}
+
 fn style_marker(style: &str) -> char {
     match style {
         "dash" => '-',
@@ -100,21 +109,25 @@ impl Rule for UlStyle {
                     if nesting_styles.len() <= nesting {
                         nesting_styles.resize(nesting + 1, None);
                     }
+                    let parent_style = nesting
+                        .checked_sub(1)
+                        .and_then(|i| nesting_styles.get(i))
+                        .and_then(|s| s.clone());
                     if nesting_styles[nesting].is_none() {
-                        let parent_style = nesting
-                            .checked_sub(1)
-                            .and_then(|i| nesting_styles.get(i))
-                            .and_then(|s| s.clone());
                         nesting_styles[nesting] =
                             Some(if parent_style.as_deref() == Some(actual) {
-                                match actual {
-                                    "dash" => "plus".to_string(),
-                                    "plus" => "asterisk".to_string(),
-                                    _ => "dash".to_string(),
-                                }
+                                next_style(actual).to_string()
                             } else {
                                 actual.to_string()
                             });
+                    } else if let (Some(existing), Some(parent)) =
+                        (nesting_styles[nesting].clone(), parent_style.clone())
+                        && existing == parent
+                    {
+                        // The depth was recorded before its parent style was known; now
+                        // that the parent is known, a stored style equal to the parent's
+                        // violates the differs-from-parent requirement.
+                        nesting_styles[nesting] = Some(next_style(&parent).to_string());
                     }
                     expected_style = nesting_styles[nesting]
                         .clone()
@@ -166,6 +179,13 @@ mod tests {
         let input = "* a\n- b\n";
         let diags = diagnose(&rule, input);
         assert_eq!(diags.len(), 1);
+    }
+
+    #[test]
+    fn sublist_parent_resolved_later_still_differs() {
+        let rule = UlStyle::from_options(&serde_json::json!({ "style": "sublist" }));
+        let input = "1. ordered\n   - first\n\n- outer\n  - child\n";
+        assert_eq!(diagnose(&rule, input).len(), 1);
     }
 
     #[test]

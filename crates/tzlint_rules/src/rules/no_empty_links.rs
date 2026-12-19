@@ -136,6 +136,25 @@ mod tests {
     }
 
     #[test]
+    fn nested_label_empty_links_are_flagged() {
+        assert_eq!(diagnose(&NoEmptyLinks::new(), "[a [b] c](#)\n").len(), 1);
+        assert_eq!(
+            diagnose(&NoEmptyLinks::new(), "[a [b] c][r]\n\n[r]: #\n").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn angle_and_title_forms_of_empty_destination() {
+        assert_eq!(diagnose(&NoEmptyLinks::new(), "[x](<>)\n").len(), 1);
+        assert_eq!(diagnose(&NoEmptyLinks::new(), "[x](<#>)\n").len(), 1);
+        assert_eq!(
+            diagnose(&NoEmptyLinks::new(), "[x](# \"title\")\n").len(),
+            1
+        );
+    }
+
+    #[test]
     fn undefined_reference_is_not_empty_link() {
         // markdownlint: an undefined reference's destination lookup fails → no error.
         let input = "[text][undef]\n";

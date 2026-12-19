@@ -38,10 +38,14 @@ impl Rule for NoBareUrls {
         for link in nodes_of_kind(root, NodeKind::LINK) {
             let text = link.text();
             // Autolinks written with `<…>` start with `<`; inline links start with `[`; a bare
-            // URL starts directly with the scheme or `www.`.
-            let bare = text.starts_with("http://")
-                || text.starts_with("https://")
-                || text.starts_with("www.");
+            // URL starts directly with the scheme or `www.`. Schemes match ASCII
+            // case-insensitively (`HTTP://…` is a bare URL too).
+            let scheme = |p: &str| {
+                text.as_bytes()
+                    .get(..p.len())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
+            };
+            let bare = scheme("http://") || scheme("https://") || text.starts_with("www.");
             if bare {
                 cx.report(
                     link.span(),
@@ -62,6 +66,18 @@ mod tests {
         let input = "Visit https://example.com now\n";
         let diags = diagnose(&NoBareUrls::new(), input);
         assert_eq!(diags.len(), 1);
+    }
+
+    #[test]
+    fn scheme_case_is_insensitive() {
+        assert_eq!(
+            diagnose(&NoBareUrls::new(), "HTTP://example.com\n").len(),
+            1
+        );
+        assert_eq!(
+            diagnose(&NoBareUrls::new(), "HtTpS://example.com\n").len(),
+            1
+        );
     }
 
     #[test]
