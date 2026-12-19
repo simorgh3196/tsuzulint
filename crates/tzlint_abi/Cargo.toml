@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+# Not published to crates.io: an internal plugin-ABI crate; the `tzlint` facade is the Rust embedding surface.
+publish = false
 description = "TsuzuLint plugin ABI: host + guest sides, bytecheck boundaries, interface versioning, calling convention."
 
 [lints]

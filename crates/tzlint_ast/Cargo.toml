@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+homepage.workspace = true
 description = "Frozen ABI types for TsuzuLint: index-based AST (NodeId(u32)) and Span. no_std-friendly."
 
 [lints]

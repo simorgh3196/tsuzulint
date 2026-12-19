@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+homepage.workspace = true
 description = "lindera-backed morphology backend for TsuzuLint (native CLI/LSP; the bridge also compiles for wasm so the browser provider can reuse it). Kept out of the wasm-clean morphology seam."
 
 [lints]

@@ -1,0 +1,30 @@
+[package]
+name = "tzlint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+description = "TsuzuLint Rust library: the embeddable facade over tzlint_core, tzlint_pdk, and the built-in rules."
+
+[lints]
+workspace = true
+
+[dependencies]
+tzlint_core = { path = "../tzlint_core", version = "0.1.0" }
+tzlint_pdk = { path = "../tzlint_pdk", version = "0.1.0" }
+tzlint_rules = { path = "../tzlint_rules", version = "0.1.0" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tzlint_morphology_native = { path = "../tzlint_morphology_native", version = "0.1.0", optional = true }
+blake3 = { workspace = true, optional = true }
+
+[features]
+morphology = ["dep:tzlint_morphology_native", "dep:blake3"]
