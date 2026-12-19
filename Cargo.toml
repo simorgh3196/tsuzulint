@@ -107,6 +107,13 @@ expect_used = "deny"
 [workspace.lints.rust]
 unsafe_code = "warn"
 
+# Dev-profile artifacts dominate disk use across parallel worktrees (measured: full
+# debuginfo costs ~35% more target-dir size than line-tables-only on a cold tzlint_cli
+# build). Line tables keep panic backtraces and rust-analyzer navigation usable.
+# See docs/build-cache.md. Rollback: delete this section.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 # Per-rule native fault isolation relies on std::panic::catch_unwind, which requires unwinding.
 panic = "unwind"

@@ -91,6 +91,8 @@ cargo test           # または: just test
 just check           # rustfmt + clippy + tests（CI と同等）
 ```
 
+ビルド時間・ディスク・worktreeキャッシュの方針は [`docs/build-cache.md`](docs/build-cache.md) を参照してください。
+
 MSRV: Rust **1.94** — ローリングポリシー: **最新安定版 − 2**（wasmtime の「直近3つの安定版」に追従）。
 Rust のリリースごとに更新します。開発は最新安定版で行います。
 ライセンス: **Apache-2.0**。
