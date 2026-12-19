@@ -117,6 +117,12 @@ mod tests {
     }
 
     #[test]
+    fn comment_contents_are_not_elements() {
+        assert!(diagnose(&NoInlineHtml::new(), "<!-- <b> <i> -->\n").is_empty());
+        assert!(diagnose(&NoInlineHtml::new(), "<!-- > <span> -->\n").is_empty());
+    }
+
+    #[test]
     fn closing_tag_not_flagged_separately() {
         let input = "<div>x</div>\n";
         // Only the opening `<div>` is flagged; `</div>` is a closing tag.

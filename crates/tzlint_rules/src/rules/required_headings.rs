@@ -213,6 +213,11 @@ mod tests {
     }
 
     #[test]
+    fn multiline_setext_matches_joined_text() {
+        assert!(diagnose(&rule(&["# Alpha Beta"]), "Alpha\nBeta\n==========\n").is_empty());
+    }
+
+    #[test]
     fn case_insensitive_by_default() {
         let input = "# heading\n";
         assert!(diagnose(&rule(&["# Heading"]), input).is_empty());

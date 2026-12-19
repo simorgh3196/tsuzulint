@@ -82,7 +82,17 @@ impl Rule for LinkImageReferenceDefinitions {
             }
         }
         for node in nodes_of_kind(root, NodeKind::TEXT) {
-            for hit in find_references(node.text()) {
+            // TEXT spans exclude a preceding escape backslash (the span of `\[ref]`'s text
+            // is `[ref]`), so widen the scan window over the document to include any
+            // backslash run immediately before the node; `find_references` then sees the
+            // escape. Only labels are used here, so the shifted offsets do not matter.
+            let node_start = node.span().start as usize;
+            let mut scan_start = node_start;
+            while scan_start > 0 && text.as_bytes().get(scan_start - 1) == Some(&b'\\') {
+                scan_start -= 1;
+            }
+            let scan_text = &text[scan_start..node.span().end as usize];
+            for hit in find_references(scan_text) {
                 let label = normalize_label(&hit.label);
                 if !used.contains(&label) {
                     used.push(label);
@@ -167,6 +177,14 @@ mod tests {
         let diags = diagnose(&LinkImageReferenceDefinitions::new(), input);
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("Duplicate"));
+    }
+
+    #[test]
+    fn escaped_bracket_is_not_a_use() {
+        let input = "\\[ref]\n\n[ref]: https://e.x\n";
+        let diags = diagnose(&LinkImageReferenceDefinitions::new(), input);
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("Unused"));
     }
 
     #[test]

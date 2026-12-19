@@ -416,6 +416,12 @@ mod tests {
     }
 
     #[test]
+    fn quoted_gt_does_not_truncate_the_tag() {
+        let input = "<a title=\">\" id=\"target\"></a>\n\n[x](#target)\n";
+        assert!(diagnose(&LinkFragments::new(), input).is_empty());
+    }
+
+    #[test]
     fn quoted_attribute_text_is_not_an_anchor() {
         let input = "<div title=\" id='fake'\"></div>\n\n[x](#fake)\n";
         assert_eq!(diagnose(&LinkFragments::new(), input).len(), 1);

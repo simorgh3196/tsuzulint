@@ -115,6 +115,15 @@ mod tests {
     }
 
     #[test]
+    fn multiline_setext_uses_last_content_line() {
+        assert_eq!(
+            diagnose(&NoTrailingPunctuation::new(), "First line\nSecond.\n---\n").len(),
+            1
+        );
+        assert!(diagnose(&NoTrailingPunctuation::new(), "Ends here.\nMore\n---\n").is_empty());
+    }
+
+    #[test]
     fn bracket_in_punctuation_set_is_literal() {
         let rule = NoTrailingPunctuation::from_options(&serde_json::json!({ "punctuation": ".[" }));
         assert_eq!(diagnose(&rule, "# Heading.\n").len(), 1);

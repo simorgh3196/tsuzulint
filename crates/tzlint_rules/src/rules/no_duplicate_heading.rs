@@ -112,4 +112,9 @@ mod tests {
         let diags = diagnose(&rule, input);
         assert_eq!(diags.len(), 1);
     }
+    #[test]
+    fn multiline_setext_duplicate_flagged() {
+        let input = "Alpha\nBeta\n===\n\nAlpha\nBeta\n===\n";
+        assert_eq!(diagnose(&NoDuplicateHeading::new(), input).len(), 1);
+    }
 }

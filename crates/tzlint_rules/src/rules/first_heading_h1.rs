@@ -67,6 +67,12 @@ mod tests {
     }
 
     #[test]
+    fn multiline_setext_h2_is_first_heading() {
+        let input = "Alpha\nBeta\n---\n";
+        assert_eq!(diagnose(&FirstHeadingH1::new(), input).len(), 1);
+    }
+
+    #[test]
     fn no_headings_passes() {
         assert!(diagnose(&FirstHeadingH1::new(), "plain text\n").is_empty());
     }
