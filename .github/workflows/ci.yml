@@ -192,13 +192,15 @@ jobs:
       # (`cargo llvm-cov --doctests`) and is intentionally omitted here.
       # Accumulate runs into one report: the default workspace tests, then the native backend's
       # mapping tests behind `embed-ipadic` (otherwise `LinderaProvider::analyze` reads as uncovered,
-      # since the default run only exercises its error paths), then the wasm bindings' `morphology`
+      # since the default run only exercises its error paths), then the facade's `morphology`
       # feature (so `register_dictionary` / pin decoding are measured, not just the lean path).
+      # The facade, not `tzlint_wasm`: the Linter core and its native tests moved there, and the
+      # wasm crate's remaining tests are wasm-bindgen tests that do not run on this host.
       - name: Generate coverage (lcov)
         run: |
           cargo llvm-cov nextest --workspace --no-tests=warn --no-report
           cargo llvm-cov nextest -p tzlint_morphology_native --features embed-ipadic --no-report
-          cargo llvm-cov nextest -p tzlint_wasm --features morphology --no-report
+          cargo llvm-cov nextest -p tzlint --features morphology --no-report
           cargo llvm-cov report --lcov --output-path lcov.info
       - name: Upload to Codecov
         uses: codecov/codecov-action@v7
