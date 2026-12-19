@@ -124,10 +124,13 @@ unsupported — a pattern using them is skipped rather than failing the load (Ja
 literals is unaffected). The prh `specs`, `regexpMustEmpty`, and `options.wordBoundary` fields are
 parsed but not yet applied.
 
+**Markdown-structural (markdownlint) rules are implemented.** The MD001-MD060 family (with
+MD057 excepted, as in markdownlint) ships as built-in rules, addressable by their MD number as
+well as their kebab-case id. See [`docs/design/markdownlint-rules.md`](design/markdownlint-rules.md)
+for the rule-by-rule parity design.
+
 ## What's not covered yet
 
-- **Markdown-structural rules** (the `markdownlint`-style MD0xx family) and a bundled Markdown
-  preset are deferred to 0.2.0 — keep using `markdownlint`/`textlint` for those for now.
 - **Off-preset prose rules** outside `textlint-rule-preset-ja-technical-writing` — e.g. pangu-style
   spacing (`ja-space-between-half-and-full-width` and friends) — are not implemented yet.
 - **Custom textlint rules / plugins** authored in JavaScript do not run; TsuzuLint rules are

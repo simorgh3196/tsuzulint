@@ -1,6 +1,8 @@
 # Embedding and distribution
 
-> Status: template (M0). "Compiles to wasm" ≠ embeddable for free.
+> Status: the Rust embedding surface ships as the `tzlint` facade crate (`tzlint::Linter`);
+> the wasm, npm, and LSP notes below describe the remaining surfaces. "Compiles to wasm" ≠
+> embeddable for free.
 
 Three deliberate, semver'd surfaces:
 

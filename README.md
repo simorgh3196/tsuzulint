@@ -3,7 +3,8 @@
 **日本語** | [English](README.en.md)
 
 > **ステータス: プレリリース（0.1.0 開発中）。** 日本語リントの中核は完成済みです — 23ルールの
-> `textlint-rule-preset-ja-technical-writing` と完全パリティ（組み込みルールは合計26）、形態素解析
+> `textlint-rule-preset-ja-technical-writing` と完全パリティ（同プリセットにはオリジナルの
+> `no-mixed-zenkaku-hankaku-alphabet` を加えた24ルール、組み込みルールは合計81）、形態素解析
 > ベースの文体ルール、`prh` 相当の表記ゆれ/用語ルールを搭載。残る 0.1.0 の作業は VSCode 拡張とリリース
 > パッケージングです。マイルストーンは [`docs/roadmap.md`](docs/roadmap.md) を参照してください。
 
