@@ -96,7 +96,7 @@ cargo test           # or: just test
 just check           # rustfmt + clippy + tests (CI-equivalent)
 ```
 
-MSRV: Rust **1.94** — rolling policy: **latest stable − 2** (tracking wasmtime's "last 3
+MSRV: Rust **1.98** — rolling policy: **latest stable − 2** (tracking wasmtime's "last 3
 stable releases"); bumped each Rust release. Development uses the latest stable.
 License: **Apache-2.0**.
 
