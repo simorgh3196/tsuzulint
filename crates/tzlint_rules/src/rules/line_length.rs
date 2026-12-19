@@ -83,18 +83,13 @@ impl Rule for LineLength {
             }
         }
 
-        // Lines whose only content is a link/image (possibly with emphasis) are exempt: they
-        // cannot be wrapped without breaking the URL.
+        // Lines whose only content is a link/image (possibly wrapped in emphasis/strong that
+        // itself contains only links/images) are exempt: they cannot be wrapped without
+        // breaking the URL. Plain emphasized prose is not exempt.
         let mut link_only_lines = vec![false; map.count()];
         for paragraph in nodes_of_kind(root, NodeKind::PARAGRAPH) {
             let children: Vec<NodeRef> = paragraph.children().collect();
-            let all_linkish = !children.is_empty()
-                && children.iter().all(|c| {
-                    matches!(
-                        c.kind(),
-                        NodeKind::LINK | NodeKind::IMAGE | NodeKind::EMPHASIS | NodeKind::STRONG
-                    ) || (c.kind() == NodeKind::TEXT && c.text().trim().is_empty())
-                });
+            let all_linkish = !children.is_empty() && children.iter().all(|c| is_linkish(*c));
             if all_linkish {
                 mark_lines(&map, paragraph, &mut link_only_lines);
             }
@@ -110,7 +105,8 @@ impl Rule for LineLength {
 
         for line_idx in 0..map.count() {
             let line = map.line(line_idx);
-            let len = line.len();
+            // Lengths are character counts (like markdownlint); spans stay byte-based.
+            let len = line.chars().count();
             let in_code = code_lines[line_idx];
             let is_heading = heading_lines[line_idx];
             let max_length = if in_code {
@@ -141,15 +137,20 @@ impl Rule for LineLength {
             } else if (self.stern && is_not_wrappable(line)) || link_only {
                 continue;
             }
+            // A line at or under the limit never reports, whatever the trailing-word
+            // exception computes (it would otherwise add one past a trailing space).
+            if len <= max_length {
+                continue;
+            }
             // Unless strict/stern, a trailing run of non-whitespace that starts within the limit
             // is allowed (e.g. a long URL).
             let effective_len = if self.strict || self.stern {
                 len
             } else {
                 let trailing_word = line
-                    .bytes()
+                    .chars()
                     .rev()
-                    .take_while(|b| !b.is_ascii_whitespace())
+                    .take_while(|c| !c.is_whitespace())
                     .count();
                 len - trailing_word + 1
             };
@@ -174,12 +175,40 @@ fn mark_lines(map: &LineMap<'_>, node: NodeRef<'_>, set: &mut [bool]) {
 
 /// A line that cannot be wrapped (a heading-marker prefix and a single word, or no whitespace at
 /// all) — `^(?:[#>\s]*\s)?\S*$`; `stern` mode skips it.
+/// Whether `node` consists solely of links/images (possibly inside emphasis/strong) and
+/// whitespace-only text. Cycle-safe.
+fn is_linkish(node: NodeRef<'_>) -> bool {
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if !seen.insert(current.id().0) {
+            continue;
+        }
+        match current.kind() {
+            NodeKind::LINK | NodeKind::IMAGE => {}
+            NodeKind::EMPHASIS | NodeKind::STRONG => {
+                let children: Vec<NodeRef> = current.children().collect();
+                if children.is_empty() {
+                    return false;
+                }
+                stack.extend(children);
+            }
+            NodeKind::TEXT => {
+                if !current.text().trim().is_empty() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn is_not_wrappable(line: &str) -> bool {
-    let trimmed = line.trim();
-    let first_word_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    trimmed[first_word_end..]
-        .chars()
-        .all(|c| !c.is_whitespace())
+    // Drop the `[#> ]` prefix (and its separating whitespace) before testing for a single
+    // remaining word, so `# word` counts as one word.
+    let rest = line.trim_start_matches(|c: char| matches!(c, '#' | '>' | ' ' | '\t'));
+    !rest.trim().is_empty() && rest.chars().all(|c| !c.is_whitespace())
 }
 
 #[cfg(test)]
@@ -233,6 +262,50 @@ mod tests {
     fn link_only_lines_are_exempt() {
         let input = format!("[text](https://example.com/{})\n", "u".repeat(100));
         assert!(diagnose(&LineLength::new(), &input).is_empty());
+    }
+
+    #[test]
+    fn emphasis_without_link_is_not_exempt() {
+        let input = format!("*{}", "word ".repeat(20)) + "end*\n";
+        assert_eq!(diagnose(&LineLength::new(), &input).len(), 1);
+        let input = format!("**{}", "word ".repeat(20)) + "end**\n";
+        assert_eq!(diagnose(&LineLength::new(), &input).len(), 1);
+    }
+
+    #[test]
+    fn link_inside_emphasis_is_exempt() {
+        let input = format!("*[text](https://example.com/{})*\n", "u".repeat(100));
+        assert!(diagnose(&LineLength::new(), &input).is_empty());
+    }
+
+    #[test]
+    fn length_counts_characters_not_bytes() {
+        let input = format!("{}終\n", "あ ".repeat(21));
+        assert!(diagnose(&LineLength::new(), &input).is_empty());
+        let rule = LineLength::from_options(&serde_json::json!({ "strict": true }));
+        let input = format!("{}終\n", "あ ".repeat(41));
+        let diags = diagnose(&rule, &input);
+        assert_eq!(diags.len(), 1);
+        assert!(
+            diags[0].message.contains("Line length 83"),
+            "{}",
+            diags[0].message
+        );
+    }
+
+    #[test]
+    fn at_limit_with_trailing_space_passes() {
+        let input = format!("{} \n", "a".repeat(79));
+        assert!(diagnose(&LineLength::new(), &input).is_empty());
+    }
+
+    #[test]
+    fn stern_allows_single_word_heading() {
+        let rule = LineLength::from_options(&serde_json::json!({ "stern": true }));
+        let input = format!("# {}\n", "a".repeat(90));
+        assert!(diagnose(&rule, &input).is_empty());
+        let wrappable = format!("{}end\n", "word ".repeat(20));
+        assert_eq!(diagnose(&rule, &wrappable).len(), 1);
     }
 
     #[test]
