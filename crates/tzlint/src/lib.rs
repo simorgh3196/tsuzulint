@@ -113,21 +113,51 @@ impl From<MorphologyError> for Error {
     }
 }
 
+/// Canonicalize a rule-settings map's keys to canonical rule ids (aliases such as `MD001`
+/// become `heading-increment`); unknown ids pass through unchanged. When one layer spells
+/// the same rule both ways, the canonical spelling wins within that layer.
+fn canonicalize_rule_settings(
+    rules: &BTreeMap<RuleId, RuleSetting>,
+) -> BTreeMap<RuleId, RuleSetting> {
+    let mut out = BTreeMap::new();
+    for canonical_only in [false, true] {
+        for (key, setting) in rules {
+            let canonical = tzlint_rules::resolve_rule_id(key.as_str());
+            if (canonical == key.as_str()) == canonical_only {
+                out.insert(RuleId::from(canonical), setting.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Layer `overlay` over `base` (overlay wins), canonicalizing each layer's keys first so
+/// the same rule spelled by alias in one layer and canonical id in the other still
+/// resolves by layer precedence rather than map iteration order. This is the one merge the
+/// CLI column overlays and the facade resolver share.
+#[must_use]
+pub fn merge_rule_settings(
+    base: &BTreeMap<RuleId, RuleSetting>,
+    overlay: &BTreeMap<RuleId, RuleSetting>,
+) -> BTreeMap<RuleId, RuleSetting> {
+    let mut merged = canonicalize_rule_settings(base);
+    for (key, setting) in canonicalize_rule_settings(overlay) {
+        merged.insert(key, setting);
+    }
+    merged
+}
+
 /// Build the boxed rule set for an explicit rule-settings map: every built-in rule on by
 /// default, minus those turned off, each with its configured options/severity. Rule ids and
 /// their markdownlint aliases (`MD001`, …) resolve to the canonical id.
 #[must_use]
 pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<dyn Rule>> {
+    let canonical = canonicalize_rule_settings(rules);
     RULE_IDS
         .iter()
         .filter_map(|id| {
-            let setting = rules.iter().find_map(|(k, v)| {
-                if tzlint_rules::resolve_rule_id(k.as_str()) == *id {
-                    Some(v)
-                } else {
-                    None
-                }
-            });
+            let key = RuleId::from(*id);
+            let setting = canonical.get(&key);
             match setting {
                 Some(RuleSetting::Off) => None,
                 Some(RuleSetting::On { severity, options }) => build_rule(id, options, *severity),
@@ -449,6 +479,91 @@ mod tests {
         assert_eq!(severity_str(Severity::Warning), "warning");
         assert_eq!(severity_str(Severity::Info), "info");
         assert_eq!(severity_str(Severity::Hint), "hint");
+    }
+
+    fn settings(entries: &[(&str, RuleSetting)]) -> BTreeMap<RuleId, RuleSetting> {
+        entries
+            .iter()
+            .map(|(id, s)| (RuleId::from(*id), s.clone()))
+            .collect()
+    }
+
+    fn resolved_ids(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<String> {
+        resolve_rules_from_map(rules)
+            .iter()
+            .map(|r| r.meta().id.as_str().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn overlay_wins_across_alias_spellings() {
+        // Base off by alias, overlay on by canonical id (and the reverse): the overlay
+        // layer must win either way.
+        let merged = merge_rule_settings(
+            &settings(&[("MD001", RuleSetting::Off)]),
+            &settings(&[(
+                "heading-increment",
+                RuleSetting::On {
+                    severity: None,
+                    options: Value::Null,
+                },
+            )]),
+        );
+        assert!(
+            resolved_ids(&merged)
+                .iter()
+                .any(|id| id == "heading-increment")
+        );
+        let merged = merge_rule_settings(
+            &settings(&[("heading-increment", RuleSetting::Off)]),
+            &settings(&[(
+                "MD001",
+                RuleSetting::On {
+                    severity: None,
+                    options: Value::Null,
+                },
+            )]),
+        );
+        assert!(
+            resolved_ids(&merged)
+                .iter()
+                .any(|id| id == "heading-increment")
+        );
+        // And an overlay disabling by alias beats a base enabling by canonical id.
+        let merged = merge_rule_settings(
+            &settings(&[(
+                "heading-increment",
+                RuleSetting::On {
+                    severity: None,
+                    options: Value::Null,
+                },
+            )]),
+            &settings(&[("MD001", RuleSetting::Off)]),
+        );
+        assert!(
+            !resolved_ids(&merged)
+                .iter()
+                .any(|id| id == "heading-increment")
+        );
+    }
+
+    #[test]
+    fn same_layer_canonical_spelling_wins_over_alias() {
+        let rules = settings(&[
+            ("MD009", RuleSetting::Off),
+            (
+                "no-trailing-spaces",
+                RuleSetting::On {
+                    severity: None,
+                    options: Value::Null,
+                },
+            ),
+        ]);
+        assert!(
+            resolved_ids(&rules)
+                .iter()
+                .any(|id| id == "no-trailing-spaces")
+        );
     }
 
     #[test]
