@@ -43,7 +43,7 @@ impl ReferenceLinksImages {
             .map(|arr| {
                 arr.iter()
                     .filter_map(Value::as_str)
-                    .map(|s| normalize_label(s))
+                    .map(normalize_label)
                     .collect()
             })
             .unwrap_or_else(|| vec!["x".to_string()]);

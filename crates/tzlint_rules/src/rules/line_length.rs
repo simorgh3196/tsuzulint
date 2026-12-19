@@ -207,7 +207,7 @@ fn is_linkish(node: NodeRef<'_>) -> bool {
 fn is_not_wrappable(line: &str) -> bool {
     // Drop the `[#> ]` prefix (and its separating whitespace) before testing for a single
     // remaining word, so `# word` counts as one word.
-    let rest = line.trim_start_matches(|c: char| matches!(c, '#' | '>' | ' ' | '\t'));
+    let rest = line.trim_start_matches(['#', '>', ' ', '\t']);
     !rest.trim().is_empty() && rest.chars().all(|c| !c.is_whitespace())
 }
 

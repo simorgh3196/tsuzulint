@@ -38,7 +38,6 @@ impl Default for NoSpaceInEmphasis {
 struct MarkerHit {
     offset: usize,
     marker: &'static str,
-    first: u8,
 }
 
 /// Scan a text node for bare marker runs of 1–3 identical chars.
@@ -62,7 +61,7 @@ fn marker_hits(node: NodeRef<'_>) -> Vec<MarkerHit> {
                 backslashes += 1;
                 k -= 1;
             }
-            if (1..=3).contains(&run) && backslashes % 2 == 0 {
+            if (1..=3).contains(&run) && backslashes.is_multiple_of(2) {
                 out.push(MarkerHit {
                     offset: node.span().start as usize + i,
                     marker: match run {
@@ -88,7 +87,6 @@ fn marker_hits(node: NodeRef<'_>) -> Vec<MarkerHit> {
                             }
                         }
                     },
-                    first: b,
                 });
             }
             i = j;

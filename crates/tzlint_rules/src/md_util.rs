@@ -840,8 +840,9 @@ pub fn code_lines<'ast>(root: NodeRef<'ast>, map: &LineMap<'_>) -> Vec<bool> {
     for node in nodes_of_kind(root, NodeKind::CODE) {
         let start = map.line_of(node.span().start);
         let end = map.line_of(node.span().end.saturating_sub(1));
-        for line in start..=end.min(map.count().saturating_sub(1)) {
-            set[line] = true;
+        let hi = end.min(map.count().saturating_sub(1));
+        for slot in &mut set[start..=hi] {
+            *slot = true;
         }
     }
     set
