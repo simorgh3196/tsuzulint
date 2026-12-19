@@ -48,8 +48,10 @@ wrapper choice stays in `~/.cargo/config.toml`. Options:
 rustc-wrapper = "sccache"
 ```
 
-Rollback: remove the wrapper line; cached artifacts are simply ignored, and `cargo
-clean` reclaims the cache directory when wanted.
+Rollback: remove the wrapper line; cached artifacts are simply ignored. `cargo clean`
+only reclaims that worktree's `target/` — an external compiler cache (kache, sccache)
+keeps its files after the wrapper is removed and must be reclaimed with the tool's own
+procedure (see "Reclaiming disk" below).
 
 ## Linkers
 
@@ -72,10 +74,15 @@ before adding sccache to CI.
 `target/` is regenerable. Safe reclaim, cheapest first:
 
 ```sh
-cargo clean                      # this worktree's target/
+cargo clean                      # this worktree's target/ only — never the compiler cache
 git worktree list                # find stale agent/worktree checkouts
 rm -rf <stale-worktree>/target   # or remove the worktree entirely
+kache clean --cache              # empty the kache cache (when kache is the wrapper)
+rm -rf "${SCCACHE_DIR:-$HOME/.cache/sccache}"  # sccache cache dir (or its platform default)
 ```
+
+External caches survive both `cargo clean` and removing the `rustc-wrapper` line, so
+reclaim them with the tool's own procedure above when they grow.
 
 With a compiler cache warm, the first rebuild after `cargo clean` is mostly file
 restores, not recompilation.
