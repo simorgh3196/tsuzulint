@@ -4,7 +4,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, nodes_of_kind};
+use crate::md_util::{LineMap, has_ancestor, nodes_of_kind};
 
 /// The rule id.
 pub const ID: &str = "blanks-around-fences";
@@ -42,14 +42,7 @@ impl Default for BlanksAroundFences {
 
 /// Whether `node` is inside a list.
 fn in_list(node: NodeRef<'_>) -> bool {
-    let mut cur = node.parent();
-    while let Some(p) = cur {
-        if p.kind() == NodeKind::LIST {
-            return true;
-        }
-        cur = p.parent();
-    }
-    false
+    has_ancestor(node, NodeKind::LIST)
 }
 
 impl Rule for BlanksAroundFences {
@@ -116,6 +109,12 @@ mod tests {
     #[test]
     fn document_start_and_end_are_exempt() {
         let input = "```rust\ncode\n```\n";
+        assert!(diagnose(&BlanksAroundFences::new(), input).is_empty());
+    }
+
+    #[test]
+    fn blockquote_marker_only_lines_count_as_blank() {
+        let input = "> text\n>\n> ```rust\n> code\n> ```\n>\n> more\n";
         assert!(diagnose(&BlanksAroundFences::new(), input).is_empty());
     }
 

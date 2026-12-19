@@ -58,9 +58,10 @@ impl<'a> LineMap<'a> {
         self.text[start..end].trim_end_matches(['\n', '\r'])
     }
 
-    /// Whether `line` exists and is blank (empty or whitespace-only).
+    /// Whether `line` exists and is blank (empty or whitespace-only, ignoring any blockquote
+    /// container prefix such as `>` or `> >`).
     pub fn is_blank(&self, line: usize) -> bool {
-        self.line(line).trim().is_empty()
+        strip_container_prefix(self.line(line)).trim().is_empty()
     }
 
     /// The byte offset of the start of `line` (0-based), or the text length when out of range.
@@ -72,6 +73,66 @@ impl<'a> LineMap<'a> {
 /// Whether a line is blank (empty or whitespace-only).
 pub fn is_blank_line(line: &str) -> bool {
     line.trim().is_empty()
+}
+
+/// Strip repeated blockquote container prefixes (`>`, `> >`, …) from the start of `line`,
+/// including up to three spaces of indent before each `>` and one optional space/tab after
+/// it. Leading indentation that is not part of a blockquote prefix is preserved.
+pub fn strip_container_prefix(line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        match trimmed.strip_prefix('>') {
+            Some(after) => rest = after.strip_prefix([' ', '\t']).unwrap_or(after),
+            None => return rest,
+        }
+    }
+}
+
+/// The byte length of the blockquote container prefix at the start of `line` (see
+/// [`strip_container_prefix`]).
+pub fn container_prefix_len(line: &str) -> usize {
+    line.len() - strip_container_prefix(line).len()
+}
+
+/// Whether the byte at `idx` in `text` is escaped by an odd run of backslashes immediately
+/// before it.
+fn is_escaped(text: &str, idx: usize) -> bool {
+    let mut count = 0usize;
+    let mut i = idx;
+    while i > 0 && text.as_bytes()[i - 1] == b'\\' {
+        count += 1;
+        i -= 1;
+    }
+    count % 2 == 1
+}
+
+/// The byte index of the `]` matching the `[` at `open` in `text`, honoring nesting and
+/// backslash escapes, or `None` when there is no matching close.
+pub fn matching_bracket_close(text: &str, open: usize) -> Option<usize> {
+    if !text[open..].starts_with('[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (rel, c) in text[open..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open + rel);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The ATX heading level (1–6) of raw heading text, or `None` for setext headings.
@@ -86,14 +147,14 @@ pub fn atx_heading_level(text: &str) -> Option<u32> {
     None
 }
 
-/// The setext heading level (1 for `=`, 2 for `-`) of raw heading text, or `None`.
+/// The setext heading level (1 for `=`, 2 for `-`) of raw heading text, or `None`. The
+/// underline is the last line; the content may span several lines.
 pub fn setext_heading_level(text: &str) -> Option<u32> {
-    let mut lines = text.lines();
-    let _content = lines.next()?;
-    let underline = lines.next()?;
-    if lines.next().is_some() {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 2 {
         return None;
     }
+    let underline = lines[lines.len() - 1];
     let underline = underline.trim();
     if !underline.is_empty() && underline.bytes().all(|b| b == b'=') {
         Some(1)
@@ -114,7 +175,7 @@ pub fn heading_style(text: &str) -> Option<&'static str> {
     if text.contains('\n') {
         return Some("setext");
     }
-    let trimmed = text.trim_end();
+    let trimmed = text.trim_start().trim_end();
     if trimmed.starts_with('#') {
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
         let after = &trimmed[hashes..];
@@ -129,13 +190,19 @@ pub fn heading_style(text: &str) -> Option<&'static str> {
 /// The raw inline content of a heading (markers removed, newlines → spaces, trimmed).
 ///
 /// For ATX headings this is the text between the opening hashes and any closing hashes; for
-/// setext headings it is the content line above the underline. Inline markup is preserved as
+/// setext headings it is every content line above the underline, joined with spaces. Inline
+/// markup is preserved as
 /// written, matching markdownlint's heading-text semantics.
 pub fn heading_inner_text(text: &str) -> String {
     let body = if text.contains('\n') {
-        text.lines().next().unwrap_or("")
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() >= 2 {
+            lines[..lines.len() - 1].join(" ")
+        } else {
+            lines.join(" ")
+        }
     } else {
-        let trimmed = text.trim_end();
+        let trimmed = text.trim_start().trim_end();
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
         let rest = &trimmed[hashes..];
         let rest = rest
@@ -144,9 +211,9 @@ pub fn heading_inner_text(text: &str) -> String {
             .unwrap_or(rest);
         let without_trailing = rest.trim_end_matches('#');
         if without_trailing.len() < rest.len() && without_trailing.ends_with([' ', '\t']) {
-            without_trailing.trim_end_matches([' ', '\t'])
+            without_trailing.trim_end_matches([' ', '\t']).to_string()
         } else {
-            rest
+            rest.to_string()
         }
     };
     body.replace('\n', " ").trim().to_string()
@@ -158,7 +225,7 @@ pub fn heading_closing_hashes(text: &str) -> Option<(usize, usize)> {
     if text.contains('\n') {
         return None;
     }
-    let trimmed = text.trim_end();
+    let trimmed = text.trim_start().trim_end();
     if !trimmed.starts_with('#') {
         return None;
     }
@@ -275,42 +342,43 @@ pub struct ReferenceHit {
 /// `[` (a full reference) — mirroring the parser, which only keeps undefined references as text.
 pub fn find_references(text: &str) -> Vec<ReferenceHit> {
     let mut out = Vec::new();
+    let bytes = text.as_bytes();
     let mut pos = 0usize;
-    while let Some(rel) = text[pos..].find('[') {
-        let start = pos + rel;
-        let after = &text[start..];
-        let image = after.starts_with("![");
-        let body_start = start + if image { 2 } else { 1 };
-        let body = &text[body_start..];
-        let Some(close) = body.find(']') else {
+    while pos < bytes.len() {
+        let Some(rel) = text[pos..].find('[') else {
             break;
         };
-        let label = &body[..close];
-        let after_close = body_start + close + 1;
+        let bracket = pos + rel;
+        if is_escaped(text, bracket) {
+            pos = bracket + 1;
+            continue;
+        }
+        let image = bracket > 0 && bytes[bracket - 1] == b'!' && !is_escaped(text, bracket - 1);
+        let start = if image { bracket - 1 } else { bracket };
+        let Some(close) = matching_bracket_close(text, bracket) else {
+            break;
+        };
+        let label = &text[bracket + 1..close];
+        let after_close = close + 1;
         let tail = &text[after_close..];
-        if let Some(inner) = tail.strip_prefix('[') {
-            let Some(c2) = inner.find(']') else {
+        if tail.starts_with('[') {
+            let Some(close2) = matching_bracket_close(text, after_close) else {
                 break;
             };
-            let ref_label = &inner[..c2];
-            if ref_label.is_empty() {
-                out.push(ReferenceHit {
-                    start,
-                    end: after_close + c2 + 1,
-                    label: label.to_string(),
-                    kind: ReferenceKind::Collapsed,
-                    image,
-                });
+            let ref_label = &text[after_close + 1..close2];
+            let (resolved, kind) = if ref_label.is_empty() {
+                (label.to_string(), ReferenceKind::Collapsed)
             } else {
-                out.push(ReferenceHit {
-                    start,
-                    end: after_close + c2 + 1,
-                    label: ref_label.to_string(),
-                    kind: ReferenceKind::Full,
-                    image,
-                });
-            }
-            pos = after_close + c2 + 1;
+                (ref_label.to_string(), ReferenceKind::Full)
+            };
+            out.push(ReferenceHit {
+                start,
+                end: close2 + 1,
+                label: resolved,
+                kind,
+                image,
+            });
+            pos = close2 + 1;
             continue;
         }
         if !tail.starts_with('(') {
@@ -343,18 +411,18 @@ pub struct DefinitionInfo {
 pub fn parse_reference(text: &str) -> Option<(String, ReferenceKind)> {
     let text = text.trim();
     let rest = text.strip_prefix('!').unwrap_or(text);
-    let close1 = rest.find(']')?;
     if !rest.starts_with('[') {
         return None;
     }
+    let close1 = matching_bracket_close(rest, 0)?;
     let label = &rest[1..close1];
     let tail = &rest[close1 + 1..];
     if tail.is_empty() {
         return Some((label.to_string(), ReferenceKind::Shortcut));
     }
-    if let Some(inner) = tail.strip_prefix('[') {
-        let close2 = inner.find(']')? + 1;
-        let ref_label = &inner[..close2 - 1];
+    if tail.starts_with('[') {
+        let close2 = matching_bracket_close(tail, 0)?;
+        let ref_label = &tail[1..close2];
         if ref_label.is_empty() {
             return Some((label.to_string(), ReferenceKind::Collapsed));
         }
@@ -367,31 +435,45 @@ pub fn parse_reference(text: &str) -> Option<(String, ReferenceKind)> {
 pub fn definition_label(text: &str) -> Option<String> {
     let text = text.trim_start();
     let open = text.find('[')?;
-    let close = text[open + 1..].find(']')? + open + 1;
+    let close = matching_bracket_close(text, open)?;
     Some(text[open + 1..close].to_string())
 }
 
 /// The destination of a link reference definition line (`[label]: url "title"` → `url`), or `None`.
 pub fn definition_destination(text: &str) -> Option<String> {
-    let close = text.find(']')?;
-    let rest = text[close + 1..].trim_start();
+    let trimmed = text.trim_start();
+    let open = trimmed.find('[')?;
+    let close = matching_bracket_close(trimmed, open)?;
+    let rest = trimmed[close + 1..].trim_start();
     let rest = rest.strip_prefix(':')?.trim_start();
-    let dest = rest.split_whitespace().next().unwrap_or("");
-    let dest = dest
-        .strip_prefix('<')
-        .and_then(|d| d.strip_suffix('>'))
-        .unwrap_or(dest);
+    let dest = if let Some(angle) = rest.strip_prefix('<') {
+        angle.split('>').next().unwrap_or("")
+    } else {
+        rest.split_whitespace().next().unwrap_or("")
+    };
     Some(dest.to_string())
 }
 
+/// The destination part of an inline link's parentheses content: angle brackets stripped and
+/// any title dropped (`<a b> "t"` → `a b`, `# "t"` → `#`).
+fn link_destination(inner: &str) -> String {
+    let trimmed = inner.trim();
+    if let Some(angle) = trimmed.strip_prefix('<') {
+        angle.split('>').next().unwrap_or("").to_string()
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("").to_string()
+    }
+}
+
 /// Split the raw text of an inline link/image (`[label](destination)`, `![alt](destination)`)
-/// into (label, destination). The destination includes any `"title"` suffix; the closing paren is
-/// found by balancing parentheses and honoring quoted strings.
+/// into (label, destination). The destination has any angle brackets stripped and any
+/// `"title"` suffix dropped; the closing paren is found by balancing parentheses and honoring
+/// quoted strings.
 pub fn parse_inline_link(text: &str) -> Option<(String, String)> {
     let text = text.trim();
     let rest = text.strip_prefix('!').unwrap_or(text);
     let open = rest.find('[')?;
-    let close = rest[open + 1..].find(']')? + open + 1;
+    let close = matching_bracket_close(rest, open)?;
     let label = &rest[open + 1..close];
     let tail = &rest[close + 1..];
 
@@ -413,7 +495,7 @@ pub fn parse_inline_link(text: &str) -> Option<(String, String)> {
             ')' if in_quote.is_none() => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return Some((label.to_string(), tail[1..i].to_string()));
+                    return Some((label.to_string(), link_destination(&tail[1..i])));
                 }
             }
             _ => {}
@@ -467,6 +549,14 @@ pub fn html_tags(text: &str) -> Vec<(String, bool, usize, usize)> {
     while let Some(rel) = text[pos..].find('<') {
         let start = pos + rel;
         let after = &text[start + 1..];
+        // Comments end at `-->`; a lone `>` inside the comment does not close it.
+        if after.starts_with("!--") {
+            match after.find("-->") {
+                Some(i) => pos = start + 1 + i + 3,
+                None => break,
+            }
+            continue;
+        }
         if after.starts_with('!') || after.starts_with('?') {
             match after.find('>') {
                 Some(i) => pos = start + 1 + i + 1,
@@ -474,24 +564,51 @@ pub fn html_tags(text: &str) -> Vec<(String, bool, usize, usize)> {
             }
             continue;
         }
-        let name_end = after
+        let (close, name_start) = if after.starts_with('/') {
+            (true, 1)
+        } else {
+            (false, 0)
+        };
+        let name_end = after[name_start..]
             .find(|c| [' ', '\t', '\n', '/', '>'].contains(&c))
+            .map(|i| i + name_start)
             .unwrap_or(after.len());
-        let raw_name = &after[..name_end];
+        let raw_name = &after[name_start..name_end];
         if raw_name.is_empty() {
             pos = start + 1;
             continue;
         }
-        let close = raw_name.starts_with('/');
-        let name = raw_name.trim_start_matches('/').to_ascii_lowercase();
-        let tag_end = match after.find('>') {
-            Some(i) => start + 1 + i,
-            None => text.len(),
+        let name = raw_name.to_ascii_lowercase();
+        if name.is_empty() {
+            pos = start + 1;
+            continue;
+        }
+        // An unterminated tag (or a `>` that never appears outside quotes) ends the scan;
+        // it is not reported and must not drive `pos` past the end of the text.
+        let Some(tag_end_rel) = find_tag_end(after) else {
+            break;
         };
+        let tag_end = start + 1 + tag_end_rel;
         out.push((name, close, start, tag_end + 1));
         pos = tag_end + 1;
     }
     out
+}
+
+/// The byte index of the `>` ending a tag that starts at `after` (the text just past `<`),
+/// ignoring `>` characters inside single- or double-quoted attribute values.
+fn find_tag_end(after: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, b) in after.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+    }
+    None
 }
 
 /// Normalize a reference-label or definition-label the way markdownlint does (CommonMark labels
@@ -637,11 +754,17 @@ pub fn github_heading_fragment(inner: &str) -> String {
 /// The default ASCII punctuation set used by markdownlint's emphasis/heading punctuation rules.
 pub const ASCII_PUNCTUATION: &str = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 
-/// All nodes of the subtree rooted at `root`, in pre-order (document order).
+/// All nodes of the subtree rooted at `root`, in pre-order (document order). Cycle-safe: a
+/// byte-valid but malformed archive whose links revisit a node visits each node once,
+/// mirroring the engine's `visited` guard.
 pub fn nodes_in_document_order<'ast>(root: NodeRef<'ast>) -> Vec<NodeRef<'ast>> {
     let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
+        if !seen.insert(node.id().0) {
+            continue;
+        }
         out.push(node);
         let children: Vec<_> = node.children().collect();
         for child in children.into_iter().rev() {
@@ -649,6 +772,51 @@ pub fn nodes_in_document_order<'ast>(root: NodeRef<'ast>) -> Vec<NodeRef<'ast>> 
         }
     }
     out
+}
+
+/// The ancestors of `node`, nearest first. Cycle-safe (see [`nodes_in_document_order`]).
+pub fn ancestors<'ast>(node: NodeRef<'ast>) -> Vec<NodeRef<'ast>> {
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut cur = node.parent();
+    while let Some(parent) = cur {
+        if !seen.insert(parent.id().0) {
+            break;
+        }
+        out.push(parent);
+        cur = parent.parent();
+    }
+    out
+}
+
+/// Whether `node` has an ancestor of kind `kind`. Cycle-safe.
+pub fn has_ancestor(node: NodeRef<'_>, kind: NodeKind) -> bool {
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut cur = node.parent();
+    while let Some(parent) = cur {
+        if !seen.insert(parent.id().0) {
+            break;
+        }
+        if parent.kind() == kind {
+            return true;
+        }
+        cur = parent.parent();
+    }
+    false
+}
+
+/// Per-line flags for the lines covered by `CODE` nodes in `root` (fenced and indented code
+/// blocks), sized to `map.count()`. Line-scanning rules use this to skip code-block bodies.
+pub fn code_lines<'ast>(root: NodeRef<'ast>, map: &LineMap<'_>) -> Vec<bool> {
+    let mut set = vec![false; map.count()];
+    for node in nodes_of_kind(root, NodeKind::CODE) {
+        let start = map.line_of(node.span().start);
+        let end = map.line_of(node.span().end.saturating_sub(1));
+        for line in start..=end.min(map.count().saturating_sub(1)) {
+            set[line] = true;
+        }
+    }
+    set
 }
 
 /// The nodes of kind `kind` under `root`, in document order.
@@ -760,6 +928,173 @@ mod tests {
         assert_eq!(display_width("😀"), 2); // emoji
         assert_eq!(display_width("e\u{301}"), 1); // combining accent is zero-width
         assert_eq!(display_width("\x1b[31mred\x1b[0m"), 3); // ANSI escapes ignored
+    }
+
+    #[test]
+    fn multiline_setext_headings() {
+        assert_eq!(heading_level("first\nsecond\n---"), Some(2));
+        assert_eq!(heading_level("first\nsecond\n==="), Some(1));
+        assert_eq!(heading_inner_text("first\nsecond\n---"), "first second");
+        assert_eq!(
+            heading_inner_text("First line\nSecond.\n---"),
+            "First line Second."
+        );
+    }
+
+    #[test]
+    fn atx_heading_with_leading_spaces() {
+        assert_eq!(heading_style("  # H"), Some("atx"));
+        assert_eq!(heading_style("  # H #"), Some("atx_closed"));
+        assert_eq!(heading_inner_text("  # H ##"), "H");
+        assert_eq!(atx_heading_level("  # H"), heading_level("  # H"));
+    }
+
+    #[test]
+    fn html_comments_and_quoted_gt() {
+        let tags = html_tags("<!-- <b> <i> --><div>");
+        let names: Vec<&str> = tags.iter().map(|(n, _, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["div"]);
+        assert!(html_tags("<!-- > <span> -->").is_empty());
+        let text = "<a title=\">\" id=\"target\"></a>";
+        let tags = html_tags(text);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].0, "a");
+        assert_eq!(tags[0].3, text.find("</a>").unwrap());
+        assert_eq!(&text[tags[0].2..tags[0].3], "<a title=\">\" id=\"target\">");
+    }
+
+    #[test]
+    fn html_unterminated_tag_does_not_panic() {
+        assert!(html_tags("<div").is_empty());
+        let tags = html_tags("<div>\n<span");
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].0, "div");
+    }
+
+    #[test]
+    fn reference_scanner_spans_and_nesting() {
+        let hits = find_references("[a][b]");
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].start, hits[0].end), (0, 6));
+        assert_eq!(hits[0].label, "b");
+        assert_eq!(hits[0].kind, ReferenceKind::Full);
+        let hits = find_references("![a][b]");
+        assert_eq!((hits[0].start, hits[0].end, hits[0].image), (0, 7, true));
+        let hits = find_references("[a][]");
+        assert_eq!((hits[0].start, hits[0].end), (0, 5));
+        assert_eq!(hits[0].kind, ReferenceKind::Collapsed);
+        let hits = find_references("[a [b] c][r]");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].label, "r");
+        assert_eq!(hits[0].end, "[a [b] c][r]".len());
+        assert!(find_references("\\[ref]").is_empty());
+        let hits = find_references("\\\\[ref]");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].label, "ref");
+    }
+
+    #[test]
+    fn inline_link_and_reference_parsing() {
+        assert_eq!(
+            parse_inline_link("[a [b] c](url)"),
+            Some(("a [b] c".to_string(), "url".to_string()))
+        );
+        assert_eq!(
+            parse_inline_link("[x](<url>)"),
+            Some(("x".to_string(), "url".to_string()))
+        );
+        assert_eq!(
+            parse_inline_link("[x](# \"title\")"),
+            Some(("x".to_string(), "#".to_string()))
+        );
+        assert_eq!(
+            parse_inline_link("[x](url \"title\")"),
+            Some(("x".to_string(), "url".to_string()))
+        );
+        assert_eq!(
+            parse_reference("[a [b] c][r]"),
+            Some(("r".to_string(), ReferenceKind::Full))
+        );
+        assert_eq!(
+            parse_reference("[a [b] c][]"),
+            Some(("a [b] c".to_string(), ReferenceKind::Collapsed))
+        );
+    }
+
+    #[test]
+    fn container_prefix_and_blank_lines() {
+        assert_eq!(strip_container_prefix("> > | a"), "| a");
+        assert_eq!(container_prefix_len("> > | a"), 4);
+        assert_eq!(strip_container_prefix("  - a"), "  - a");
+        assert_eq!(container_prefix_len("  - a"), 0);
+        let map = LineMap::new("> \n> >\ntext\n");
+        assert!(map.is_blank(0));
+        assert!(map.is_blank(1));
+        assert!(!map.is_blank(2));
+    }
+
+    #[test]
+    fn cyclic_archive_traversal_terminates() {
+        use tzlint_ast::{Ast, Node, NodeId, OptionNodeId};
+        let ast = Ast {
+            nodes: vec![
+                Node {
+                    kind: NodeKind::ROOT,
+                    span: tzlint_ast::Span::new(0, 1),
+                    parent: NodeId(0),
+                    first_child: OptionNodeId::some(NodeId(1)),
+                    next_sibling: OptionNodeId::NONE,
+                },
+                Node {
+                    kind: NodeKind::PARAGRAPH,
+                    span: tzlint_ast::Span::new(0, 1),
+                    parent: NodeId(0),
+                    first_child: OptionNodeId::some(NodeId(2)),
+                    next_sibling: OptionNodeId::NONE,
+                },
+                Node {
+                    kind: NodeKind::TEXT,
+                    span: tzlint_ast::Span::new(0, 1),
+                    parent: NodeId(1),
+                    first_child: OptionNodeId::some(NodeId(1)),
+                    next_sibling: OptionNodeId::NONE,
+                },
+            ],
+            text: String::from("x"),
+            root: NodeId(0),
+        };
+        let bytes = tzlint_ast::to_archive(&ast).unwrap();
+        let archived = tzlint_ast::access(&bytes).unwrap();
+        let root = NodeRef::root(archived).unwrap();
+        let nodes = nodes_in_document_order(root);
+        assert_eq!(nodes.len(), 3);
+        // Parent-pointer cycle: 1 <-> 2, neither is a LIST ancestor of the other.
+        let ast2 = Ast {
+            nodes: vec![
+                ast.nodes[0].clone(),
+                Node {
+                    kind: NodeKind::PARAGRAPH,
+                    span: tzlint_ast::Span::new(0, 1),
+                    parent: NodeId(2),
+                    first_child: OptionNodeId::NONE,
+                    next_sibling: OptionNodeId::NONE,
+                },
+                Node {
+                    kind: NodeKind::TEXT,
+                    span: tzlint_ast::Span::new(0, 1),
+                    parent: NodeId(1),
+                    first_child: OptionNodeId::NONE,
+                    next_sibling: OptionNodeId::NONE,
+                },
+            ],
+            text: String::from("x"),
+            root: NodeId(0),
+        };
+        let bytes2 = tzlint_ast::to_archive(&ast2).unwrap();
+        let archived2 = tzlint_ast::access(&bytes2).unwrap();
+        let node1 = NodeRef::at(archived2, NodeId(1)).unwrap();
+        assert!(has_ancestor(node1, NodeKind::TEXT));
+        assert!(!has_ancestor(node1, NodeKind::LIST));
     }
 
     #[test]

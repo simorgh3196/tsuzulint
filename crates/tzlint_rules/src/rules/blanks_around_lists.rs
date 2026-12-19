@@ -3,7 +3,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, nodes_of_kind};
+use crate::md_util::{LineMap, has_ancestor, nodes_of_kind};
 
 /// The rule id.
 pub const ID: &str = "blanks-around-lists";
@@ -38,16 +38,7 @@ impl Rule for BlanksAroundLists {
         let map = LineMap::new(text);
         for list in nodes_of_kind(root, NodeKind::LIST) {
             // Only top-level lists (not nested inside another list).
-            let mut is_nested = false;
-            let mut cur = list.parent();
-            while let Some(node) = cur {
-                if node.kind() == NodeKind::LIST {
-                    is_nested = true;
-                    break;
-                }
-                cur = node.parent();
-            }
-            if is_nested {
+            if has_ancestor(list, NodeKind::LIST) {
                 continue;
             }
             let start_line = map.line_of(list.span().start);

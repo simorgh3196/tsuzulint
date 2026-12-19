@@ -146,6 +146,12 @@ mod tests {
     }
 
     #[test]
+    fn blockquote_marker_only_lines_count_as_blank() {
+        let input = "> intro\n>\n> # Heading\n>\n> body\n";
+        assert!(diagnose(&HeadingsSpace::new(), input).is_empty());
+    }
+
+    #[test]
     fn zero_lines_disables_the_check() {
         let rule = HeadingsSpace::from_options(&serde_json::json!({ "lines_above": 0 }));
         let input = "body\n# H\n";
