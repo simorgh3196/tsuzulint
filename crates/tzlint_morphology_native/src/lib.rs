@@ -9,11 +9,12 @@
 //! `tzlint_core::MorphologyRegistry`, which names no `lindera` type.
 
 use std::path::Path;
+use std::sync::Arc;
 
+use lindera::analysis::tokenizer::Tokenizer;
 use lindera::dictionary::load_dictionary;
 use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
-use lindera::tokenizer::Tokenizer;
 use lindera_dictionary::dictionary::Dictionary;
 use lindera_dictionary::dictionary::character_definition::CharacterDefinition;
 use lindera_dictionary::dictionary::connection_cost_matrix::ConnectionCostMatrix;
@@ -86,13 +87,11 @@ impl LinderaProvider {
         let c = container::parse(container)
             .map_err(|e| MorphologyError::Backend(format!("dictionary container: {e}")))?;
 
-        // Guard the connection-cost matrix BEFORE handing it to lindera. `ConnectionCostMatrix::load`
-        // computes `len/2 - 3` `i16`s and feeds `&data[6..]` to `byteorder::read_i16_into`, which
-        // PANICS unless `src.len() == 2 * dst.len()` — i.e. it panics on an odd-length matrix — and
-        // its old-format branch indexes by attacker-declared sizes. Our packaging always emits the
-        // "new" transposed format (leading `i16 == -1`, so bytes `FF FF`) with an even length, which
-        // takes the panic-free new-format path; require exactly that shape and reject anything else
-        // as a corrupt container rather than risk an abort.
+        // Guard the connection-cost matrix BEFORE handing it to lindera. Our packaging always emits
+        // the canonical "new" transposed format (leading `i16 == -1`, so bytes `FF FF`) with an
+        // even length. Lindera 7's loader is bounds-checked (it rounds down trailing odd bytes and
+        // validates the axes), but keep this strict shape check so a malformed or non-canonical
+        // matrix is rejected as a corrupt container here rather than silently reinterpreted.
         let matrix = c.connection_matrix();
         let new_format_matrix = matrix.len() >= 6
             && matrix.len() % 2 == 0
@@ -105,20 +104,21 @@ impl LinderaProvider {
             ));
         }
 
-        // Assemble the Dictionary exactly as lindera's embedded loader does (component load order,
-        // `is_system = true` for a system dictionary). The four prefix-dictionary blobs need owned
-        // `Vec<u8>` (lindera's `Data` has no `From<&[u8]>` for a borrowed slice); the rkyv/JSON
-        // members take a borrowed `&[u8]` and copy internally.
+        // Assemble the Dictionary exactly as lindera 7's embedded loader does (`is_system` no longer
+        // exists on the system prefix dictionary; user dictionaries still use daachorse). The
+        // prefix blobs need owned `Vec<u8>` (`Data` has no `From<&[u8]>` for a borrowed slice); the
+        // rkyv/JSON members take a borrowed `&[u8]` and copy internally.
         let metadata = Metadata::load(c.metadata())
             .map_err(|e| MorphologyError::Backend(format!("dictionary metadata: {e}")))?;
+        metadata
+            .validate_format_version()
+            .map_err(|e| MorphologyError::Backend(format!("dictionary metadata: {e}")))?;
         let prefix_dictionary = PrefixDictionary::load(
-            c.prefix_da().to_vec(),
+            c.prefix_trie().to_vec(),
+            c.prefix_vals_idx().to_vec(),
             c.prefix_vals().to_vec(),
             c.prefix_words_idx().to_vec(),
             c.prefix_words().to_vec(),
-            // `is_system = true`: a system dictionary. `false` is for user dictionaries and would
-            // silently corrupt the value (offset, count) bit-packing.
-            true,
         )
         .map_err(|e| MorphologyError::Backend(format!("prefix dictionary: {e}")))?;
         let connection_cost_matrix = ConnectionCostMatrix::load(matrix.to_vec())
@@ -129,11 +129,11 @@ impl LinderaProvider {
             .map_err(|e| MorphologyError::Backend(format!("unknown dictionary: {e}")))?;
 
         let dictionary = Dictionary {
-            prefix_dictionary,
-            connection_cost_matrix,
-            character_definition,
-            unknown_dictionary,
-            metadata,
+            prefix_dictionary: Arc::new(prefix_dictionary),
+            connection_cost_matrix: Arc::new(connection_cost_matrix),
+            character_definition: Arc::new(character_definition),
+            unknown_dictionary: Arc::new(unknown_dictionary),
+            metadata: Arc::new(metadata),
         };
         Ok(Self::from_dictionary(dictionary))
     }
@@ -161,7 +161,21 @@ impl LinderaProvider {
     }
 }
 
-/// Split a loaded lindera [`Dictionary`] back into the 8 component byte arrays, in
+/// Raw prefix-dictionary blobs (`dict.trie`, `dict.valsidx`) for lindera's embedded IPADIC.
+///
+/// Lindera 7 keeps these two raw byte slices private inside [`PrefixDictionary`] (there are no
+/// accessors for the trie or value index), so the packaging path takes them separately. With
+/// `embed-ipadic` enabled, the crate's build script points `TZLINT_IPADIC_RAW_DIR` at the files
+/// `lindera-ipadic` exported for its embedded dictionary.
+#[cfg(feature = "embed-ipadic")]
+pub fn embedded_ipadic_prefix_blobs() -> (&'static [u8], &'static [u8]) {
+    (
+        include_bytes!(concat!(env!("TZLINT_IPADIC_RAW_DIR"), "/dict.trie")),
+        include_bytes!(concat!(env!("TZLINT_IPADIC_RAW_DIR"), "/dict.valsidx")),
+    )
+}
+
+/// Split a loaded lindera [`Dictionary`] back into the 9 component byte arrays, in
 /// [`container::Member`] order — the inverse of the assembly in
 /// [`from_dictionary_bytes`](LinderaProvider::from_dictionary_bytes).
 ///
@@ -169,12 +183,14 @@ impl LinderaProvider {
 /// distributable container blob (then zstd-compress + hash-pin it). Dev/maintainer-only (behind the
 /// `package` feature); the runtime provider never re-serializes a dictionary.
 ///
-/// `dict.vals`/`dict.wordsidx`/`dict.words` round-trip verbatim and `dict.da` is re-`serialize()`d
-/// byte-faithfully by daachorse. The two rkyv archives (`char_def.bin`/`unk.bin`) and
-/// `metadata.json` are re-serialized to value-equal bytes, and the connection matrix — which lindera
-/// keeps only as a parsed `i16` grid — is re-encoded into the "new" `matrix.mtx` format. A
-/// load → extract → load round-trip is therefore **value-exact** (proven by the `embed-ipadic`
-/// round-trip test), even where the bytes are not identical to the original files.
+/// `prefix_trie`/`prefix_vals_idx` are the raw `dict.trie`/`dict.valsidx` bytes supplied by the
+/// caller (for embedded IPADIC see [`embedded_ipadic_prefix_blobs`]) because lindera 7 does not
+/// expose them from a loaded `PrefixDictionary`. `dict.vals`/`dict.wordsidx`/`dict.words`
+/// round-trip verbatim. The two rkyv archives (`char_def.bin`/`unk.bin`) and `metadata.json` are
+/// re-serialized to value-equal bytes, and the connection matrix — which lindera keeps only as a
+/// parsed `i16` grid — is re-encoded into the "new" `matrix.mtx` format. A load → extract → load
+/// round-trip is therefore **value-exact** (proven by the `embed-ipadic` round-trip test), even
+/// where the bytes are not identical to the original files.
 ///
 /// # Errors
 ///
@@ -182,24 +198,28 @@ impl LinderaProvider {
 #[cfg(feature = "package")]
 pub fn extract_components(
     dict: &Dictionary,
+    prefix_trie: &[u8],
+    prefix_vals_idx: &[u8],
 ) -> Result<[Vec<u8>; container::MEMBER_COUNT], MorphologyError> {
-    let metadata = serde_json::to_vec(&dict.metadata)
+    let metadata = serde_json::to_vec(dict.metadata.as_ref())
         .map_err(|e| MorphologyError::Backend(format!("packaging metadata.json: {e}")))?;
-    let da = dict.prefix_dictionary.da.serialize();
-    let vals = (*dict.prefix_dictionary.vals_data).to_vec();
-    let words_idx = (*dict.prefix_dictionary.words_idx_data).to_vec();
-    let words = (*dict.prefix_dictionary.words_data).to_vec();
-    let matrix = encode_connection_matrix(&dict.connection_cost_matrix);
-    let char_def = rkyv::to_bytes::<rkyv::rancor::Error>(&dict.character_definition)
+    let trie = prefix_trie.to_vec();
+    let vals_idx = prefix_vals_idx.to_vec();
+    let vals = dict.prefix_dictionary.vals_data.to_vec();
+    let words_idx = dict.prefix_dictionary.words_idx_data().to_vec();
+    let words = dict.prefix_dictionary.words_data().to_vec();
+    let matrix = encode_connection_matrix(dict.connection_cost_matrix.as_ref());
+    let char_def = rkyv::to_bytes::<rkyv::rancor::Error>(dict.character_definition.as_ref())
         .map_err(|e| MorphologyError::Backend(format!("packaging char_def.bin: {e}")))?
         .to_vec();
-    let unk = rkyv::to_bytes::<rkyv::rancor::Error>(&dict.unknown_dictionary)
+    let unk = rkyv::to_bytes::<rkyv::rancor::Error>(dict.unknown_dictionary.as_ref())
         .map_err(|e| MorphologyError::Backend(format!("packaging unk.bin: {e}")))?
         .to_vec();
 
     let mut out: [Vec<u8>; container::MEMBER_COUNT] = std::array::from_fn(|_| Vec::new());
     out[container::Member::Metadata as usize] = metadata;
-    out[container::Member::PrefixDa as usize] = da;
+    out[container::Member::PrefixTrie as usize] = trie;
+    out[container::Member::PrefixValsIdx as usize] = vals_idx;
     out[container::Member::PrefixVals as usize] = vals;
     out[container::Member::PrefixWordsIdx as usize] = words_idx;
     out[container::Member::PrefixWords as usize] = words;
@@ -215,12 +235,13 @@ pub fn extract_components(
 /// [`from_dictionary_bytes`](LinderaProvider::from_dictionary_bytes) requires.
 #[cfg(feature = "package")]
 fn encode_connection_matrix(matrix: &ConnectionCostMatrix) -> Vec<u8> {
-    let mut out = Vec::with_capacity(6 + matrix.costs_data.len() * 2);
+    let costs = matrix.costs();
+    let mut out = Vec::with_capacity(6 + costs.len() * 2);
     out.extend_from_slice(&(-1i16).to_le_bytes());
     out.extend_from_slice(&(matrix.forward_size as i16).to_le_bytes());
     out.extend_from_slice(&(matrix.backward_size as i16).to_le_bytes());
-    for &cost in &matrix.costs_data {
-        out.extend_from_slice(&cost.to_le_bytes());
+    for cost in costs {
+        out.extend_from_slice(&cost.get().to_le_bytes());
     }
     out
 }
@@ -405,7 +426,8 @@ mod tests {
     #[test]
     fn from_dictionary_bytes_round_trips_embedded_ipadic_and_tokenizes_identically() {
         let dict = load_dictionary("embedded://ipadic").expect("embedded IPADIC loads");
-        let components = extract_components(&dict).expect("extract components");
+        let (trie, vals_idx) = embedded_ipadic_prefix_blobs();
+        let components = extract_components(&dict, trie, vals_idx).expect("extract components");
         let refs: [&[u8]; container::MEMBER_COUNT] =
             std::array::from_fn(|i| components[i].as_slice());
         let blob = container::encode(&refs).expect("encode container");
@@ -445,7 +467,8 @@ mod tests {
     #[test]
     fn from_dictionary_bytes_rejects_a_corrupt_real_matrix_without_panicking() {
         let dict = load_dictionary("embedded://ipadic").expect("embedded IPADIC loads");
-        let mut components = extract_components(&dict).expect("extract components");
+        let (trie, vals_idx) = embedded_ipadic_prefix_blobs();
+        let mut components = extract_components(&dict, trie, vals_idx).expect("extract components");
         components[container::Member::ConnectionMatrix as usize].pop(); // → odd length
         let refs: [&[u8]; container::MEMBER_COUNT] =
             std::array::from_fn(|i| components[i].as_slice());

@@ -18,7 +18,8 @@ updates:
       prefix: "chore(deps)"
     groups:
       # `lindera` and `lindera-dictionary` are co-versioned (the meta-crate pulls the dictionary
-      # crate at its own exact version), and `tzlint_morphology_native` depends on BOTH directly.
+      # crate at its own exact version), and `tzlint_morphology_native` depends on BOTH directly
+      # (plus `lindera-ipadic` as an `embed-ipadic` build-dependency).
       # A split bump leaves two `lindera-dictionary` versions in the graph and fails to compile
       # (`expected Dictionary, found a different Dictionary`), so they must move together — majors
       # included. Listed before `cargo-minor-and-patch` so it wins the match for every update type.
