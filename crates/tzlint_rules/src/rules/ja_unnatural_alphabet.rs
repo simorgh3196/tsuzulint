@@ -166,7 +166,7 @@ fn is_allowed(ch: char, next: char) -> bool {
         // [a-zA-Z]言語 — any single letter before 言 is fine (C言語, R言語, …)
         return true;
     }
-    if matches!(lower, 'x' | 'y' | 'z') && matches!(next, '座' | '軸') {
+    if matches!(lower, 'x'..='z') && matches!(next, '座' | '軸') {
         return true;
     }
 
