@@ -105,8 +105,24 @@ const MAX_NESTING_DEPTH: usize = 1000;
 /// the limit, so it is false-positive free in practice.
 fn estimate_max_nesting_depth(source: &str) -> usize {
     let mut max = 0usize;
+    let mut open_fence: Option<(u8, usize)> = None;
     for line in source.lines() {
         let bytes = line.as_bytes();
+        // Track fenced code blocks: indented code inside a fence is literal content, not block
+        // nesting, so it must not trip the depth limit.
+        if let Some((fence_char, fence_len)) = open_fence {
+            if let Some((close_char, close_len)) = fence_run(bytes)
+                && close_char == fence_char
+                && close_len >= fence_len
+            {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some((fence_char, fence_len)) = fence_run(bytes) {
+            open_fence = Some((fence_char, fence_len));
+            continue;
+        }
         let mut i = 0usize;
         // Leading indentation = ancestor container depth (>= 2 columns per list level).
         let mut indent_cols = 0usize;
@@ -157,6 +173,24 @@ fn estimate_max_nesting_depth(source: &str) -> usize {
         }
     }
     max
+}
+
+/// If `line` begins (after up to three leading spaces) with a run of at least three backticks or
+/// tildes, return the fence character and run length.
+fn fence_run(line: &[u8]) -> Option<(u8, usize)> {
+    let mut i = 0usize;
+    while i < line.len() && i < 3 && line[i] == b' ' {
+        i += 1;
+    }
+    let ch = *line.get(i)?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let mut len = 0usize;
+    while line.get(i + len) == Some(&ch) {
+        len += 1;
+    }
+    if len >= 3 { Some((ch, len)) } else { None }
 }
 
 /// Map an mdast node to its frozen [`NodeKind`].
@@ -478,6 +512,21 @@ mod tests {
         ] {
             assert!(parse(&bomb).is_err(), "deep nesting should be a ParseError");
         }
+    }
+
+    #[test]
+    fn deeply_indented_code_inside_fenced_blocks_is_not_rejected() {
+        let code = format!("{}code\n", " ".repeat(3000));
+        for fence in ["```", "~~~~"] {
+            let src = format!("{fence}\n{code}{fence}\n");
+            assert!(parse(&src).is_ok(), "fenced code must parse for {fence}");
+        }
+        // A fence opened with four backticks is not closed by three backticks.
+        let src = format!("````\n```\n{code}````\n");
+        assert!(parse(&src).is_ok());
+        // After the fence closes, genuinely deep nesting is still rejected.
+        let pathological = format!("```\n{code}```\n{}", "> ".repeat(5000));
+        assert!(parse(&pathological).is_err());
     }
 
     #[test]

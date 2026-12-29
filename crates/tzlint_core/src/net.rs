@@ -21,7 +21,7 @@
 //!
 //! [`provision_dictionary_from_url`]: crate::dict::provision_dictionary_from_url
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use url::{Host as UrlHost, Url};
 
@@ -99,14 +99,24 @@ pub fn validate_dictionary_url(raw: &str) -> Result<Url, UrlPolicyError> {
 /// host, so it must match the same rule (otherwise it is a trivial bypass).
 fn is_blocked_domain(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let normalized = lower.strip_suffix('.').unwrap_or(&lower);
+    let normalized = lower.trim_end_matches('.');
     normalized == "localhost" || normalized.ends_with(".localhost")
 }
 
+/// Whether an IP address is in a range that must not be fetched. Re-checks both IPv4 and IPv6
+/// (including transition forms that embed an IPv4 address).
+#[must_use]
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(addr) => ipv4_is_blocked(addr),
+        IpAddr::V6(addr) => ipv6_is_blocked(addr),
+    }
+}
+
 /// Whether an IPv4 literal is in a range that must not be fetched (loopback / private / link-local /
-/// CGNAT-shared / unspecified / broadcast / documentation / multicast / reserved).
+/// CGNAT-shared / unspecified / broadcast / documentation / benchmarking / multicast / reserved).
 fn ipv4_is_blocked(addr: Ipv4Addr) -> bool {
-    let [a, b, _, _] = addr.octets();
+    let [a, b, c, _] = addr.octets();
     addr.is_loopback()        // 127.0.0.0/8
         || addr.is_private()  // 10/8, 172.16/12, 192.168/16
         || addr.is_link_local() // 169.254.0.0/16
@@ -116,6 +126,9 @@ fn ipv4_is_blocked(addr: Ipv4Addr) -> bool {
         || addr.is_multicast()     // 224.0.0.0/4
         || a == 0                  // 0.0.0.0/8 ("this network")
         || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 (CGNAT shared)
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 (benchmarking)
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 (IETF protocol assignments)
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 (6to4 relay anycast)
         || a >= 240 // 240.0.0.0/4 (reserved, includes the 255/8 broadcast block)
 }
 
@@ -131,6 +144,20 @@ fn extract_ipv4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
         return Some(v4);
     }
     let segments = addr.segments();
+    // IPv4-translated addresses: ::ffff:0:a.b.c.d
+    if segments[0] == 0
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0xffff
+        && segments[5] == 0
+    {
+        let a = (segments[6] >> 8) as u8;
+        let b = (segments[6] & 0xff) as u8;
+        let c = (segments[7] >> 8) as u8;
+        let d = (segments[7] & 0xff) as u8;
+        return Some(Ipv4Addr::new(a, b, c, d));
+    }
     // NAT64 (RFC 6052) Well-Known Prefix: 64:ff9b::/96
     if segments[0] == 0x0064
         && segments[1] == 0xff9b
@@ -177,6 +204,8 @@ fn ipv6_is_blocked(addr: Ipv6Addr) -> bool {
         || addr.is_multicast()   // ff00::/8
         || (segments[0] & 0xfe00) == 0xfc00 // fc00::/7  (unique local)
         || (segments[0] & 0xffc0) == 0xfe80 // fe80::/10 (link-local)
+        || (segments[0] & 0xffc0) == 0xfec0 // fec0::/10 (deprecated site-local)
+        || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001) // 64:ff9b:1::/48 (local-use NAT64)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8) // 2001:db8::/32 (documentation)
         || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0) // 0100::/64 (discard-only)
         || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0) // 2001:2::/48 (benchmarking)
@@ -237,6 +266,8 @@ mod tests {
             validate_dictionary_url("https://api.localhost/d.zst"),
             Err(UrlPolicyError::BlockedHost(_))
         ));
+        assert!(is_blocked_domain("localhost.."));
+        assert!(is_blocked_domain("api.localhost.."));
     }
 
     #[test]
@@ -248,6 +279,7 @@ mod tests {
             "https://localhost./d.zst",
             "https://LOCALHOST./d.zst",
             "https://api.localhost./d.zst",
+            "https://localhost../d.zst",
         ] {
             assert!(
                 matches!(
@@ -274,6 +306,10 @@ mod tests {
             "240.0.0.1",       // reserved
             "255.255.255.255", // broadcast
             "224.0.0.1",       // multicast
+            "198.18.0.1",      // benchmarking 198.18.0.0/15
+            "198.19.255.254",  // benchmarking 198.18.0.0/15 upper half
+            "192.0.0.1",       // IETF protocol assignments 192.0.0.0/24
+            "192.88.99.1",     // 6to4 relay anycast 192.88.99.0/24
             "127.0.0.1.",      // trailing dot — the parser normalizes it to the Ipv4 literal
             "2130706433",      // 127.0.0.1 in integer form — normalized to the Ipv4 literal
             "0x7f.0.0.1",      // 127.0.0.1 with a hex octet — normalized to the Ipv4 literal
@@ -296,10 +332,14 @@ mod tests {
             "[::]",                                      // unspecified
             "[fc00::1]",                                 // unique local
             "[fe80::1]",                                 // link-local
+            "[fec0::1]",                                 // deprecated site-local
+            "[64:ff9b:1::1]",                            // local-use NAT64
             "[ff02::1]",                                 // multicast
             "[::ffff:127.0.0.1]",                        // IPv4-mapped loopback
             "[::ffff:10.0.0.1]",                         // IPv4-mapped private
             "[::127.0.0.1]",                             // IPv4-compatible loopback
+            "[::ffff:0:127.0.0.1]",                      // IPv4-translated loopback
+            "[::ffff:0:10.0.0.1]",                       // IPv4-translated private
             "[64:ff9b::127.0.0.1]",                      // NAT64 loopback
             "[64:ff9b::10.0.0.1]",                       // NAT64 private
             "[2002:7f00:0001::]",                        // 6to4 loopback (127.0.0.1)
@@ -324,6 +364,16 @@ mod tests {
     #[test]
     fn accepts_a_public_ipv6_literal() {
         validate_dictionary_url("https://[2001:4860:4860::8888]/d.zst").unwrap();
+    }
+
+    #[test]
+    fn is_blocked_ip_matches_both_families() {
+        assert!(is_blocked_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        assert!(is_blocked_ip(IpAddr::V6("fec0::1".parse().unwrap())));
+        assert!(!is_blocked_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!is_blocked_ip(IpAddr::V6(
+            "2001:4860:4860::8888".parse().unwrap()
+        )));
     }
 
     #[test]

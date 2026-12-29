@@ -44,10 +44,10 @@ pub use dict::{
     DictError, decompress_dictionary, provision_dictionary, provision_dictionary_from_url,
 };
 pub use engine::Engine;
-pub use fix::{FixPass, MAX_FIX_PASSES, apply_fixes, fix};
+pub use fix::{FixPass, MAX_FIX_PASSES, apply_fixes, fix, try_fix};
 pub use io::{DirEntry, EntryKind, Host, IoError};
 pub use morphology::{DictId, MorphologyRegistry};
-pub use net::{UrlPolicyError, validate_dictionary_url};
+pub use net::{UrlPolicyError, is_blocked_ip, validate_dictionary_url};
 pub use parse::{ParseError, parse};
 pub use position::LineIndex;
 pub use prh::{PrhDictionary, PrhError, PrhPattern, PrhRule, parse_prh};

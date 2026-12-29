@@ -9,7 +9,7 @@ use crate::ParseError;
 
 /// A format-specific parser. Adding a new format = implement this trait and register it in
 /// [`Registry::with_builtins`].
-pub trait Processor {
+pub trait Processor: Send + Sync {
     /// Handled file extensions, dot-less and lowercase (e.g. `["csv"]`, `["md", "markdown"]`).
     fn extensions(&self) -> &[&str];
 
@@ -297,13 +297,41 @@ pub fn lint_document(
     match parsed {
         Parsed::Ast(ast) => {
             let region_rules = rules.for_tag(&RegionTag::whole());
+            let before = diagnostics.len();
             lint_ast_into(&ast, &region_rules, morphology, &mut diagnostics)?;
+            // `parse` strips a leading BOM and reports spans relative to the stripped text; shift
+            // diagnostics (and fixes) back into original-source coordinates.
+            let bom_len =
+                (source.len() - source.strip_prefix('\u{feff}').unwrap_or(source).len()) as u32;
+            if bom_len > 0 {
+                shift_diagnostics(&mut diagnostics[before..], bom_len);
+            }
         }
         Parsed::Regions(regions) => {
             for region in &regions {
                 let region_rules = rules.for_tag(&region.tag);
-                for ast in build_region_asts(core::slice::from_ref(region), source)? {
+                for slice in &region.slices {
+                    // Stream cell-by-cell: each cell becomes a tiny self-contained AST whose text is
+                    // only that cell (never a clone of the whole source). Diagnostics are shifted
+                    // into original-file coordinates right after linting the cell.
+                    let text = source
+                        .get(slice.start as usize..slice.end as usize)
+                        .unwrap_or("");
+                    let (ast, bom_len) = match region.parse_mode {
+                        ParseMode::Markdown => {
+                            let bom_len = (text.len()
+                                - text.strip_prefix('\u{feff}').unwrap_or(text).len())
+                                as u32;
+                            (crate::parse(text)?, bom_len)
+                        }
+                        ParseMode::PlainText => (plaintext_cell_ast(text), 0),
+                    };
+                    let before = diagnostics.len();
                     lint_ast_into(&ast, &region_rules, morphology, &mut diagnostics)?;
+                    let shift = slice.start.saturating_add(bom_len);
+                    if shift > 0 {
+                        shift_diagnostics(&mut diagnostics[before..], shift);
+                    }
                 }
             }
         }
@@ -368,58 +396,26 @@ fn lint_ast_into(
     Ok(())
 }
 
-/// Build one independent mini-[`Ast`] per slice of every region. Each mini-AST's `text` is the
-/// whole `source` and its node spans are **absolute** byte offsets into it, so diagnostics from
-/// linting it are already in the original file's coordinates (no later shifting).
-///
-/// A slice that fails to parse (Markdown only) propagates its [`ParseError`]; the caller turns
-/// it into a single diagnostic for the document.
-pub(crate) fn build_region_asts(regions: &[Region], source: &str) -> Result<Vec<Ast>, ParseError> {
-    let mut asts = Vec::new();
-    for region in regions {
-        // `region.tag` is intentionally unused at this stage; later plans consume it for
-        // per-region rule selection.
-        for slice in &region.slices {
-            let start = slice.start;
-            let end = slice.end;
-            // An out-of-range slice (a processor-contract violation) degrades to empty text rather
-            // than panicking.
-            let text = source.get(start as usize..end as usize).unwrap_or("");
-            let ast = match region.parse_mode {
-                ParseMode::Markdown => markdown_slice_ast(text, start, source)?,
-                ParseMode::PlainText => plaintext_slice_ast(start, end, source),
-            };
-            asts.push(ast);
+/// Shift every diagnostic's span (and every fix span) by `shift` bytes into source coordinates.
+fn shift_diagnostics(diagnostics: &mut [Diagnostic], shift: u32) {
+    for diagnostic in diagnostics {
+        diagnostic.span = Span::new(
+            diagnostic.span.start.saturating_add(shift),
+            diagnostic.span.end.saturating_add(shift),
+        );
+        for fix in &mut diagnostic.fixes {
+            fix.span = Span::new(
+                fix.span.start.saturating_add(shift),
+                fix.span.end.saturating_add(shift),
+            );
         }
     }
-    Ok(asts)
 }
 
-/// Parse `text` (a slice of `source` starting at byte `start`) as Markdown, then shift every
-/// node span so they are absolute into `source`, and set the AST's text to the whole `source`.
-///
-/// `crate::parse` strips a single leading BOM (`U+FEFF`) and returns spans relative to the
-/// **stripped** text, so the shift includes that BOM's byte length. Without it, a cell whose
-/// content begins with a BOM would have every span shifted 3 bytes too early — landing inside the
-/// multibyte BOM, which mis-reports `line:column` and makes `apply_fixes`' char-boundary guard
-/// silently drop fixes on that node. (The scanner only strips a BOM at file offset 0, so a BOM in
-/// a quoted or non-first cell reaches here intact.)
-fn markdown_slice_ast(text: &str, start: u32, source: &str) -> Result<Ast, ParseError> {
-    // Bytes `crate::parse` strips from the front before assigning spans (0 or the BOM length).
-    let bom_len = (text.len() - text.strip_prefix('\u{feff}').unwrap_or(text).len()) as u32;
-    let shift = start + bom_len;
-    let mut ast = crate::parse(text)?;
-    for node in &mut ast.nodes {
-        node.span = Span::new(node.span.start + shift, node.span.end + shift);
-    }
-    ast.text = source.to_string();
-    Ok(ast)
-}
-
-/// A fixed Root → Paragraph → Text spine spanning `[start, end)`, with the AST's text set to the
-/// whole `source` (so spans are absolute).
-fn plaintext_slice_ast(start: u32, end: u32, source: &str) -> Ast {
-    let span = Span::new(start, end);
+/// A fixed Root → Paragraph → Text spine spanning the whole cell text `0..text.len()`, with the
+/// AST's text set to only that cell.
+fn plaintext_cell_ast(text: &str) -> Ast {
+    let span = Span::new(0, text.len() as u32);
     let nodes = vec![
         Node {
             kind: NodeKind::ROOT,
@@ -445,7 +441,7 @@ fn plaintext_slice_ast(start: u32, end: u32, source: &str) -> Ast {
     ];
     Ast {
         nodes,
-        text: source.to_string(),
+        text: text.to_string(),
         root: NodeId(0),
     }
 }
@@ -572,75 +568,117 @@ mod tests {
 
     use tzlint_ast::{NodeKind, Span};
 
-    fn region(slices: &[(u32, u32)], mode: ParseMode) -> Region {
-        Region {
-            slices: slices.iter().map(|(s, e)| Span::new(*s, *e)).collect(),
-            tag: RegionTag::whole(),
-            parse_mode: mode,
+    fn csv_config(parse_mode: ParseMode) -> ProcessorConfig {
+        ProcessorConfig {
+            delimited: Some(DelimitedConfig {
+                delimiter: b',',
+                has_header: true,
+                columns: vec![ColumnTarget {
+                    selector: ColumnSelector::Name("body".into()),
+                    parse_mode,
+                }],
+            }),
+        }
+    }
+
+    fn lint_csv(source: &str, rule: Box<dyn Rule>, parse_mode: ParseMode) -> Vec<Diagnostic> {
+        lint_document(
+            Some("csv"),
+            source,
+            &Registry::with_builtins(),
+            &csv_config(parse_mode),
+            &RegionRules::base_only(vec![rule]),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn plaintext_csv_cell_lints_with_absolute_span() {
+        let source = "id,body\n1,hello\n";
+        let diags = lint_csv(source, Box::new(FlagText::new()), ParseMode::PlainText);
+        assert_eq!(diag_spans(&diags), vec![(10, 15)]);
+    }
+
+    struct FlagStrong(RuleMeta);
+    impl FlagStrong {
+        fn new() -> Self {
+            FlagStrong(RuleMeta::new(
+                "flag-strong",
+                Severity::Warning,
+                vec![NodeKind::STRONG],
+            ))
+        }
+    }
+    impl Rule for FlagStrong {
+        fn meta(&self) -> &RuleMeta {
+            &self.0
+        }
+        fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
+            cx.report(node.span(), "strong");
         }
     }
 
     #[test]
-    fn plaintext_slice_builds_absolute_root_paragraph_text() {
-        let source = "id,body\n1,hello\n";
-        // "hello" is at bytes 10..15.
-        let asts = build_region_asts(&[region(&[(10, 15)], ParseMode::PlainText)], source).unwrap();
-        assert_eq!(asts.len(), 1);
-        let ast = &asts[0];
-        // text is the whole source; spans are absolute into it.
-        assert_eq!(ast.text, source);
-        assert_eq!(ast.nodes[ast.root.0 as usize].kind, NodeKind::ROOT);
-        let text_node = ast.nodes.iter().find(|n| n.kind == NodeKind::TEXT).unwrap();
-        assert_eq!(text_node.span, Span::new(10, 15));
-        assert_eq!(
-            &ast.text[text_node.span.start as usize..text_node.span.end as usize],
-            "hello"
-        );
-    }
-
-    #[test]
-    fn markdown_slice_shifts_spans_to_absolute() {
+    fn markdown_csv_cell_shifts_spans_to_absolute() {
         let source = "id,body\n1,**bold**\n";
-        // "**bold**" is at bytes 10..18.
-        let asts = build_region_asts(&[region(&[(10, 18)], ParseMode::Markdown)], source).unwrap();
-        let ast = &asts[0];
-        assert_eq!(ast.text, source);
-        // The STRONG node's span must be absolute into the whole source.
-        let strong = ast
-            .nodes
-            .iter()
-            .find(|n| n.kind == NodeKind::STRONG)
-            .unwrap();
+        let diags = lint_csv(source, Box::new(FlagStrong::new()), ParseMode::Markdown);
+        assert_eq!(diag_spans(&diags), vec![(10, 18)]);
+        let span = diags[0].span;
         assert_eq!(
-            &ast.text[strong.span.start as usize..strong.span.end as usize],
-            "**bold**"
+            source.get(span.start as usize..span.end as usize),
+            Some("**bold**")
         );
-        assert_eq!(strong.span, Span::new(10, 18));
     }
 
     #[test]
-    fn markdown_slice_with_leading_bom_rebases_onto_visible_text() {
+    fn markdown_csv_cell_with_leading_bom_rebases_onto_visible_text() {
         // A Markdown cell whose content starts with a BOM (U+FEFF, 3 bytes): `crate::parse`
         // strips it, so the rebase must skip those bytes. The TEXT span must cover the visible
-        // "X" and be a valid char-boundary slice (regression for the 3-byte-too-early shift that
-        // landed inside the BOM and silently dropped autofixes).
+        // "X" and be a valid char-boundary slice.
         let source = "id,body\n1,\u{feff}X\n"; // body cell "\u{feff}X" is bytes 10..14
-        let asts = build_region_asts(&[region(&[(10, 14)], ParseMode::Markdown)], source).unwrap();
-        let ast = &asts[0];
-        let text_node = ast.nodes.iter().find(|n| n.kind == NodeKind::TEXT).unwrap();
-        assert_eq!(text_node.span, Span::new(13, 14));
+        let diags = lint_csv(source, Box::new(FlagText::new()), ParseMode::Markdown);
+        assert_eq!(diag_spans(&diags), vec![(13, 14)]);
         assert_eq!(
-            source.get(text_node.span.start as usize..text_node.span.end as usize),
+            source.get(diags[0].span.start as usize..diags[0].span.end as usize),
             Some("X"),
         );
     }
 
     #[test]
-    fn one_mini_ast_per_slice() {
-        let source = "a\nbb\nccc\n";
-        let asts =
-            build_region_asts(&[region(&[(0, 1), (2, 4)], ParseMode::PlainText)], source).unwrap();
-        assert_eq!(asts.len(), 2); // independent mini-document per slice
+    fn multirow_csv_cells_have_exact_file_absolute_spans() {
+        let source = "id,body\n1,x\n2,y\n";
+        let diags = lint_csv(source, Box::new(FlagText::new()), ParseMode::PlainText);
+        assert_eq!(diag_spans(&diags), vec![(10, 11), (14, 15)]);
+        assert_eq!(
+            &source[diags[0].span.start as usize..diags[0].span.end as usize],
+            "x"
+        );
+        assert_eq!(
+            &source[diags[1].span.start as usize..diags[1].span.end as usize],
+            "y"
+        );
+    }
+
+    #[test]
+    fn lint_document_markdown_shifts_spans_past_a_leading_bom() {
+        let source = "\u{feff}hello";
+        let reg = Registry::with_builtins();
+        let rr = RegionRules::base_only(vec![Box::new(FlagText::new())]);
+        let diags = lint_document(
+            Some("md"),
+            source,
+            &reg,
+            &ProcessorConfig::default(),
+            &rr,
+            None,
+        )
+        .unwrap();
+        assert_eq!(diag_spans(&diags), vec![(3, 8)]);
+        assert_eq!(
+            source.get(diags[0].span.start as usize..diags[0].span.end as usize),
+            Some("hello")
+        );
     }
 
     use tzlint_pdk::{Context, Diagnostic, NodeRef, Rule, RuleMeta, Severity};
