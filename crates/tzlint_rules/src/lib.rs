@@ -26,20 +26,23 @@ use rules::{
     code_block_style, code_fence_style, commands_show_output, descriptive_link_text,
     emphasis_style, fenced_code_language, first_heading_h1, first_line_h1, heading_increment,
     heading_start_left, heading_style, headings_space, hr_style, ja_no_abusage, ja_no_mixed_period,
-    ja_no_redundant_expression, ja_no_successive_word, ja_no_weak_phrase, ja_prh,
-    ja_unnatural_alphabet, line_length, link_fragments, link_image_reference_definitions,
-    link_image_style, list_indent, list_marker_space, max_comma, max_kanji_continuous_len, max_ten,
-    no_alt_text, no_bare_urls, no_blanks_blockquote, no_double_negative_ja, no_doubled_conjunction,
-    no_doubled_conjunctive_particle_ga, no_doubled_joshi, no_dropping_the_ra, no_duplicate_heading,
-    no_emphasis_as_heading, no_empty_links, no_exclamation_question_mark, no_hankaku_kana,
-    no_hard_tabs, no_inline_html, no_invalid_control_character, no_missing_space_at_heading,
-    no_missing_space_closed_heading, no_mix_dearu_desumasu, no_mixed_zenkaku_hankaku_alphabet,
-    no_multiple_blanks, no_multiple_space_at_heading, no_multiple_space_blockquote,
-    no_multiple_space_closed_heading, no_nfd, no_reversed_links, no_space_in_code,
-    no_space_in_emphasis, no_space_in_links, no_todo, no_trailing_punctuation, no_trailing_spaces,
-    no_unmatched_pair, no_zero_width_spaces, ol_prefix, proper_names, reference_links_images,
-    required_headings, sentence_length, single_h1, single_trailing_newline, strong_style,
-    table_column_count, table_column_style, table_pipe_style, ul_indent, ul_start_left, ul_style,
+    ja_no_redundant_expression, ja_no_space_around_parentheses, ja_no_space_between_full_width,
+    ja_no_successive_word, ja_no_weak_phrase, ja_prh, ja_space_after_exclamation,
+    ja_space_after_question, ja_space_around_code, ja_space_around_link,
+    ja_space_between_half_and_full_width, ja_unnatural_alphabet, line_length, link_fragments,
+    link_image_reference_definitions, link_image_style, list_indent, list_marker_space, max_comma,
+    max_kanji_continuous_len, max_ten, no_alt_text, no_bare_urls, no_blanks_blockquote,
+    no_double_negative_ja, no_doubled_conjunction, no_doubled_conjunctive_particle_ga,
+    no_doubled_joshi, no_dropping_the_ra, no_duplicate_heading, no_emphasis_as_heading,
+    no_empty_links, no_exclamation_question_mark, no_hankaku_kana, no_hard_tabs, no_inline_html,
+    no_invalid_control_character, no_missing_space_at_heading, no_missing_space_closed_heading,
+    no_mix_dearu_desumasu, no_mixed_zenkaku_hankaku_alphabet, no_multiple_blanks,
+    no_multiple_space_at_heading, no_multiple_space_blockquote, no_multiple_space_closed_heading,
+    no_nfd, no_reversed_links, no_space_in_code, no_space_in_emphasis, no_space_in_links, no_todo,
+    no_trailing_punctuation, no_trailing_spaces, no_unmatched_pair, no_zero_width_spaces,
+    ol_prefix, proper_names, reference_links_images, required_headings, sentence_length, single_h1,
+    single_trailing_newline, strong_style, table_column_count, table_column_style,
+    table_pipe_style, ul_indent, ul_start_left, ul_style,
 };
 pub use rules::{
     arabic_kanji_numbers::ArabicKanjiNumbers, blanks_around_fences::BlanksAroundFences,
@@ -51,10 +54,16 @@ pub use rules::{
     heading_increment::HeadingIncrement, heading_start_left::HeadingStartLeft,
     heading_style::HeadingStyle, headings_space::HeadingsSpace, hr_style::HrStyle,
     ja_no_abusage::JaNoAbusage, ja_no_mixed_period::JaNoMixedPeriod,
-    ja_no_redundant_expression::JaNoRedundantExpression, ja_no_successive_word::JaNoSuccessiveWord,
-    ja_no_weak_phrase::JaNoWeakPhrase, ja_prh::JaPrh, ja_unnatural_alphabet::JaUnnaturalAlphabet,
-    line_length::LineLength, link_fragments::LinkFragments,
-    link_image_reference_definitions::LinkImageReferenceDefinitions,
+    ja_no_redundant_expression::JaNoRedundantExpression,
+    ja_no_space_around_parentheses::JaNoSpaceAroundParentheses,
+    ja_no_space_between_full_width::JaNoSpaceBetweenFullWidth,
+    ja_no_successive_word::JaNoSuccessiveWord, ja_no_weak_phrase::JaNoWeakPhrase, ja_prh::JaPrh,
+    ja_space_after_exclamation::JaSpaceAfterExclamation,
+    ja_space_after_question::JaSpaceAfterQuestion, ja_space_around_code::JaSpaceAroundCode,
+    ja_space_around_link::JaSpaceAroundLink,
+    ja_space_between_half_and_full_width::JaSpaceBetweenHalfAndFullWidth,
+    ja_unnatural_alphabet::JaUnnaturalAlphabet, line_length::LineLength,
+    link_fragments::LinkFragments, link_image_reference_definitions::LinkImageReferenceDefinitions,
     link_image_style::LinkImageStyle, list_indent::ListIndent, list_marker_space::ListMarkerSpace,
     max_comma::MaxComma, max_kanji_continuous_len::MaxKanjiContinuousLen, max_ten::MaxTen,
     no_alt_text::NoAltText, no_bare_urls::NoBareUrls, no_blanks_blockquote::NoBlanksBlockquote,
@@ -114,6 +123,13 @@ pub const RULE_IDS: &[&str] = &[
     ja_no_successive_word::ID,
     ja_no_weak_phrase::ID,
     ja_no_abusage::ID,
+    ja_no_space_around_parentheses::ID,
+    ja_no_space_between_full_width::ID,
+    ja_space_after_exclamation::ID,
+    ja_space_after_question::ID,
+    ja_space_around_code::ID,
+    ja_space_around_link::ID,
+    ja_space_between_half_and_full_width::ID,
     heading_increment::ID,
     no_trailing_spaces::ID,
     no_hard_tabs::ID,
@@ -173,12 +189,23 @@ pub const RULE_IDS: &[&str] = &[
 
 /// Rules that are disabled by default and require explicit enabling in config.
 ///
-/// Mirrors markdownlint's default configuration for migration compatibility: only the
-/// **deprecated** rules are off by default (`first-heading-h1`/MD002 and
-/// `ul-start-left`/MD006, which markdownlint struck through and kept only for
-/// backward-compatibility). Every other markdownlint rule is on by default, matching
-/// `markdownlint`'s `default: true`.
-pub const DEFAULT_OFF_RULE_IDS: &[&str] = &[first_heading_h1::ID, ul_start_left::ID];
+/// Mirrors markdownlint's default configuration for migration compatibility: the **deprecated**
+/// markdownlint rules are off by default (`first-heading-h1`/MD002 and `ul-start-left`/MD006,
+/// which markdownlint struck through and kept only for backward-compatibility). Every other
+/// markdownlint rule is on by default, matching `markdownlint`'s `default: true`. The opt-in
+/// Japanese spacing rules are also off by default so enabling them never changes existing
+/// documents' diagnostics unexpectedly.
+pub const DEFAULT_OFF_RULE_IDS: &[&str] = &[
+    first_heading_h1::ID,
+    ul_start_left::ID,
+    ja_no_space_around_parentheses::ID,
+    ja_no_space_between_full_width::ID,
+    ja_space_after_exclamation::ID,
+    ja_space_after_question::ID,
+    ja_space_around_code::ID,
+    ja_space_around_link::ID,
+    ja_space_between_half_and_full_width::ID,
+];
 
 /// Whether a rule is disabled by default unless explicitly configured in user config.
 pub fn is_default_off(id: &str) -> bool {
@@ -255,6 +282,13 @@ pub fn resolve_rule_id(id: &str) -> &str {
         "md058" | "blanks-around-tables" => blanks_around_tables::ID,
         "md059" | "descriptive-link-text" => descriptive_link_text::ID,
         "md060" | "table-column-style" => table_column_style::ID,
+        "ja-space-between-half-and-full-width" => ja_space_between_half_and_full_width::ID,
+        "ja-space-around-code" => ja_space_around_code::ID,
+        "ja-space-around-link" => ja_space_around_link::ID,
+        "ja-space-after-exclamation" => ja_space_after_exclamation::ID,
+        "ja-space-after-question" => ja_space_after_question::ID,
+        "ja-no-space-between-full-width" => ja_no_space_between_full_width::ID,
+        "ja-no-space-around-parentheses" => ja_no_space_around_parentheses::ID,
         _ => id,
     }
 }
@@ -296,6 +330,15 @@ pub fn build_rule(id: &str, options: &Value, severity: Option<Severity>) -> Opti
         ja_no_successive_word::ID => Box::new(JaNoSuccessiveWord::from_options(options)),
         ja_no_weak_phrase::ID => Box::new(JaNoWeakPhrase::new()),
         ja_no_abusage::ID => Box::new(JaNoAbusage::new()),
+        ja_no_space_around_parentheses::ID => Box::new(JaNoSpaceAroundParentheses::new()),
+        ja_no_space_between_full_width::ID => Box::new(JaNoSpaceBetweenFullWidth::new()),
+        ja_space_after_exclamation::ID => Box::new(JaSpaceAfterExclamation::new()),
+        ja_space_after_question::ID => Box::new(JaSpaceAfterQuestion::new()),
+        ja_space_around_code::ID => Box::new(JaSpaceAroundCode::from_options(options)),
+        ja_space_around_link::ID => Box::new(JaSpaceAroundLink::from_options(options)),
+        ja_space_between_half_and_full_width::ID => {
+            Box::new(JaSpaceBetweenHalfAndFullWidth::from_options(options))
+        }
         heading_increment::ID => Box::new(HeadingIncrement::new()),
         no_trailing_spaces::ID => Box::new(NoTrailingSpaces::new()),
         no_hard_tabs::ID => Box::new(NoHardTabs::new()),
@@ -444,21 +487,28 @@ mod tests {
             "max-ten",
             "no-hankaku-kana",
             "ja-no-mixed-period",
-            "no-doubled-joshi",                   // JA via its morphology pin
-            "no-mix-dearu-desumasu",              // JA via its morphology pin
-            "no-doubled-conjunctive-particle-ga", // JA via its morphology pin
-            "ja-no-redundant-expression",         // JA via its morphology pin
-            "no-dropping-the-ra",                 // JA via its morphology pin
-            "no-double-negative-ja",              // JA via its morphology pin
-            "ja-prh",                             // JA-only (surface terminology rule)
-            "max-comma",                          // JA-only (surface, sibling of max-ten)
-            "no-unmatched-pair",                  // JA-only (surface bracket matching)
-            "ja-unnatural-alphabet",              // JA-only (surface)
-            "arabic-kanji-numbers",               // JA-only (surface, JTF 2.2.2)
-            "no-doubled-conjunction",             // JA via its morphology pin
-            "ja-no-successive-word",              // JA via its morphology pin
-            "ja-no-weak-phrase",                  // JA-only (surface weak-phrase dictionary)
-            "ja-no-abusage",                      // JA-only (surface misuse dictionary)
+            "no-doubled-joshi",                     // JA via its morphology pin
+            "no-mix-dearu-desumasu",                // JA via its morphology pin
+            "no-doubled-conjunctive-particle-ga",   // JA via its morphology pin
+            "ja-no-redundant-expression",           // JA via its morphology pin
+            "no-dropping-the-ra",                   // JA via its morphology pin
+            "no-double-negative-ja",                // JA via its morphology pin
+            "ja-prh",                               // JA-only (surface terminology rule)
+            "max-comma",                            // JA-only (surface, sibling of max-ten)
+            "no-unmatched-pair",                    // JA-only (surface bracket matching)
+            "ja-unnatural-alphabet",                // JA-only (surface)
+            "arabic-kanji-numbers",                 // JA-only (surface, JTF 2.2.2)
+            "no-doubled-conjunction",               // JA via its morphology pin
+            "ja-no-successive-word",                // JA via its morphology pin
+            "ja-no-weak-phrase",                    // JA-only (surface weak-phrase dictionary)
+            "ja-no-abusage",                        // JA-only (surface misuse dictionary)
+            "ja-space-between-half-and-full-width", // JA-only (opt-in spacing)
+            "ja-space-around-code",                 // JA-only (opt-in spacing)
+            "ja-space-around-link",                 // JA-only (opt-in spacing)
+            "ja-space-after-exclamation",           // JA-only (opt-in spacing)
+            "ja-space-after-question",              // JA-only (opt-in spacing)
+            "ja-no-space-between-full-width",       // JA-only (opt-in spacing)
+            "ja-no-space-around-parentheses",       // JA-only (opt-in spacing)
         ];
 
         for id in RULE_IDS {
@@ -652,6 +702,79 @@ mod tests {
             RequiredHeadings::default().meta().id.as_str(),
             "required-headings"
         );
+        assert_eq!(
+            JaSpaceBetweenHalfAndFullWidth::default().meta().id.as_str(),
+            "ja-space-between-half-and-full-width"
+        );
+        assert_eq!(
+            JaSpaceAroundCode::default().meta().id.as_str(),
+            "ja-space-around-code"
+        );
+        assert_eq!(
+            JaSpaceAroundLink::default().meta().id.as_str(),
+            "ja-space-around-link"
+        );
+        assert_eq!(
+            JaSpaceAfterExclamation::default().meta().id.as_str(),
+            "ja-space-after-exclamation"
+        );
+        assert_eq!(
+            JaSpaceAfterQuestion::default().meta().id.as_str(),
+            "ja-space-after-question"
+        );
+        assert_eq!(
+            JaNoSpaceBetweenFullWidth::default().meta().id.as_str(),
+            "ja-no-space-between-full-width"
+        );
+        assert_eq!(
+            JaNoSpaceAroundParentheses::default().meta().id.as_str(),
+            "ja-no-space-around-parentheses"
+        );
+    }
+
+    #[test]
+    fn build_rule_routes_ja_spacing_options() {
+        use crate::test_support::diagnose;
+
+        let always = build_rule(
+            "ja-space-between-half-and-full-width",
+            &serde_json::json!({ "space": "always" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(diagnose(always.as_ref(), "JTF標準\n").len(), 1);
+
+        let code = build_rule(
+            "ja-space-around-code",
+            &serde_json::json!({ "before": true, "after": true }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(diagnose(code.as_ref(), "これは`code`おかしい\n").len(), 2);
+
+        let link = build_rule(
+            "ja-space-around-link",
+            &serde_json::json!({ "before": true, "after": true }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(diagnose(link.as_ref(), "これは[x](u)おかしい\n").len(), 2);
+    }
+
+    #[test]
+    fn ja_spacing_rules_are_default_off() {
+        for id in [
+            "ja-space-between-half-and-full-width",
+            "ja-space-around-code",
+            "ja-space-around-link",
+            "ja-space-after-exclamation",
+            "ja-space-after-question",
+            "ja-no-space-between-full-width",
+            "ja-no-space-around-parentheses",
+        ] {
+            assert!(is_default_off(id), "{id} must be opt-in (default off)");
+            assert!(build_rule(id, &Value::Null, None).is_some());
+        }
     }
 
     #[test]

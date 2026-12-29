@@ -21,9 +21,12 @@
   `morphology` (see below). Keys in the dynamic `rules` map that are not built-in rule ids are not an error but
   are **warned** by the CLI (`note: config references unknown rule '…'`), so a typo is surfaced
   rather than silently ignored.
-- **Activation model (opt-out):** every built-in rule is **on by default**. A bare
-  `tzlint lint` runs the full built-in set; a `rules` entry set to `false` disables that rule.
-  So configuration *narrows* the default set rather than opting rules in.
+- **Activation model (opt-out):** every built-in rule is **on by default**, except the
+  deprecated markdownlint rules (`first-heading-h1`/MD002, `ul-start-left`/MD006) and the opt-in
+  Japanese spacing rules (`ja-space-*` / `ja-no-space-*`), which are **off** unless enabled. A bare
+  `tzlint lint` runs the default-enabled set; a `rules` entry set to `false` disables that rule and
+  `true` (or an options object) can enable a default-off one. So configuration *narrows* the default
+  set, or opts into a default-off rule.
 - **Rules:** map of `rule-id` → `false` (off) | `true` (on, defaults) | `{ severity?, options? }`.
   `severity` is one of `error` | `warning` | `info` | `hint` (overrides the rule's default);
   `options` is arbitrary JSON routed into the rule (each rule reads the keys it understands and
@@ -52,9 +55,9 @@
 
   The `ja-*` presets imply `language: ja` (your own `language` overrides it), so their Japanese
   rules run out of the box. Because activation is opt-out, a preset does **not** restrict *which*
-  rules run — every built-in rule is already on, so a preset effectively supplies **options and
-  severities** for the rules it names. To run a narrower set, disable the unwanted rules
-  explicitly. The morphology-backed style rules `ja-technical-writing` enables are no-ops until a
+  rules run — every default-enabled built-in rule is already on, so a preset effectively supplies
+  **options and severities** for the rules it names (default-off rules stay off unless you enable
+  them). To run a narrower set, disable the unwanted rules explicitly. The morphology-backed style rules `ja-technical-writing` enables are no-ops until a
   [`morphology`](#morphology--dictionary-for-morphology-dependent-rules) dictionary is configured
   (the engine skips them), so a preset never *silently requires* one.
 - **Language:** `language` (e.g. `ja`) and `message-language` (the diagnostic locale,
@@ -96,12 +99,14 @@
 
 ## Built-in rules
 
-Every built-in rule is **on by default** (opt-out); disable one with `rule-id: false`. The rules
-are grouped by scoping (see *Language* above): **language-neutral** rules always run, while the
-**Japanese** rules run only when the document language is Japanese. The morphology-backed group is
-inert until a [`morphology`](#morphology--dictionary-for-morphology-dependent-rules) dictionary is
-configured (the engine skips those rules otherwise). Use `tzlint rules list` for the resolved
-on/off + severity and `tzlint rules explain <id>` for one rule's effective options.
+Every built-in rule is **on by default** (opt-out), except the deprecated markdownlint rules and
+the opt-in Japanese spacing rules; disable one with `rule-id: false`, and enable a default-off one
+with `rule-id: true` or an options object. The rules are grouped by scoping (see *Language* above):
+**language-neutral** rules always run, while the **Japanese** rules run only when the document
+language is Japanese. The morphology-backed group is inert until a
+[`morphology`](#morphology--dictionary-for-morphology-dependent-rules) dictionary is configured
+(the engine skips those rules otherwise). Use `tzlint rules list` for the resolved on/off +
+severity and `tzlint rules explain <id>` for one rule's effective options.
 
 This catalog lists **all** built-in rules, which is not the same as preset membership: `no-todo` is
 a standalone rule (not in `ja-technical-writing`, and not an upstream textlint-preset rule), `ja-prh`
@@ -136,6 +141,16 @@ tsuzulint-original that *is* bundled into the preset. See
 | `ja-no-weak-phrase` | weak / hedging expressions (the 「かも」 family) |
 | `ja-no-abusage` | common Japanese misuses (誤用) |
 | `ja-prh` | 表記ゆれ / terminology from term lists + `.prh.yml` (autofix; see below) |
+| `ja-space-between-half-and-full-width` | spacing between ASCII alphanumerics and full-width Japanese (`space`: `"never"` default / `"always"`; `exceptPunctuation` default `true`; autofix; opt-in) |
+| `ja-space-around-code` | spacing around inline code (`before`/`after`, default `false`; autofix; opt-in) |
+| `ja-space-around-link` | spacing around inline links (`before`/`after`, default `false`; autofix; opt-in) |
+| `ja-space-after-exclamation` | full-width space after `！` when prose continues (autofix; opt-in) |
+| `ja-space-after-question` | full-width space after `？` when prose continues (autofix; opt-in) |
+| `ja-no-space-between-full-width` | no half-width space between two full-width Japanese characters (autofix; opt-in) |
+| `ja-no-space-around-parentheses` | no spaces around/inside full-width parentheses `（` `）` (autofix; opt-in) |
+
+The seven Japanese spacing rules are disabled by default; enable them explicitly, for example
+`"ja-space-around-code": { "options": { "before": true, "after": true } }`.
 
 ### Japanese — morphology-backed (need a dictionary)
 
