@@ -12,9 +12,9 @@ use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use crate::md_util::{
-    LineMap, collect_definitions, definition_destination, encode_uri_component,
-    github_heading_fragment, html_tags, is_line_fragment, nodes_in_document_order, nodes_of_kind,
-    parse_inline_link, parse_reference,
+    LineMap, collect_definitions_cx, definition_destination, encode_uri_component,
+    github_heading_fragment, html_tags, is_line_fragment, nodes_in_document_order,
+    nodes_of_kind_cx, parse_inline_link, parse_reference,
 };
 
 /// The rule id.
@@ -220,9 +220,8 @@ impl Rule for LinkFragments {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let text = root.text();
-        let map = LineMap::new(text);
-        let definitions = collect_definitions(root, &map);
+        let map = LineMap::from_context(root, cx);
+        let definitions = collect_definitions_cx(root, &map, cx);
 
         // Registered fragments (keys), in registration order for the case-insensitive lookup.
         // `used` holds every registered key so generated slugs can avoid collisions with
@@ -231,7 +230,7 @@ impl Rule for LinkFragments {
         let mut used: std::collections::HashSet<String> = keys.iter().cloned().collect();
 
         // Heading fragments (GitHub slug, with `-n` suffixes for duplicates).
-        for heading in nodes_of_kind(root, NodeKind::HEADING) {
+        for heading in nodes_of_kind_cx(root, NodeKind::HEADING, cx) {
             let fragment = format!(
                 "#{}",
                 github_heading_fragment(&heading_display_text(heading))
@@ -250,7 +249,7 @@ impl Rule for LinkFragments {
             }
         }
         // HTML id/name anchors.
-        for html in nodes_of_kind(root, NodeKind::HTML) {
+        for html in nodes_of_kind_cx(root, NodeKind::HTML, cx) {
             for anchor in html_anchor_fragments(html.text()) {
                 register_key(&mut keys, &mut used, anchor);
             }
@@ -259,12 +258,12 @@ impl Rule for LinkFragments {
         // Destinations to check: inline links, reference links (resolved via definitions)
         // and reference definitions themselves.
         let mut destinations: Vec<(tzlint_ast::Span, String)> = Vec::new();
-        for link in nodes_of_kind(root, NodeKind::LINK) {
+        for link in nodes_of_kind_cx(root, NodeKind::LINK, cx) {
             if let Some((_label, dest)) = parse_inline_link(link.text()) {
                 destinations.push((link.span(), dest));
             }
         }
-        for node in nodes_of_kind(root, NodeKind::LINK_REFERENCE) {
+        for node in nodes_of_kind_cx(root, NodeKind::LINK_REFERENCE, cx) {
             if let Some((label, _kind)) = parse_reference(node.text()) {
                 let key = crate::md_util::normalize_label(&label);
                 if let Some(dest) = definitions
@@ -276,7 +275,7 @@ impl Rule for LinkFragments {
                 }
             }
         }
-        for def in nodes_of_kind(root, NodeKind::DEFINITION) {
+        for def in nodes_of_kind_cx(root, NodeKind::DEFINITION, cx) {
             if let Some(dest) = definition_destination(def.text()) {
                 destinations.push((def.span(), dest));
             }

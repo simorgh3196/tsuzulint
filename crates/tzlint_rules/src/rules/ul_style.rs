@@ -4,7 +4,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{first_non_ws, nodes_in_document_order};
+use crate::md_util::{first_non_ws, nodes_in_document_order_cx};
 
 /// The rule id.
 pub const ID: &str = "ul-style";
@@ -73,11 +73,10 @@ impl Rule for UlStyle {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let nodes = nodes_in_document_order(root);
         let mut expected_style = self.style.clone();
         // Per-nesting-level expected style for the `sublist` option, keyed by nesting depth.
         let mut nesting_styles: Vec<Option<String>> = Vec::new();
-        for list in nodes.iter().filter(|n| n.kind() == NodeKind::LIST) {
+        for list in nodes_in_document_order_cx(root, cx).filter(|n| n.kind() == NodeKind::LIST) {
             let Some(first_item) = list.first_child() else {
                 continue;
             };

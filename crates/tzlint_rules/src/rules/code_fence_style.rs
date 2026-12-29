@@ -4,7 +4,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::nodes_of_kind;
+use crate::md_util::nodes_of_kind_cx;
 
 /// The rule id.
 pub const ID: &str = "code-fence-style";
@@ -59,7 +59,7 @@ impl Rule for CodeFenceStyle {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let mut expected = self.style.clone();
-        for code in nodes_of_kind(root, NodeKind::CODE) {
+        for code in nodes_of_kind_cx(root, NodeKind::CODE, cx) {
             let Some(actual) = fence_style(code.text()) else {
                 continue; // indented code block
             };

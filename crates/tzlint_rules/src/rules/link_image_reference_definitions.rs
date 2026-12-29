@@ -7,7 +7,8 @@
 //! defined more than once reports every definition after the first as a duplicate.
 
 use crate::md_util::{
-    LineMap, collect_definitions, find_references, nodes_of_kind, normalize_label, parse_reference,
+    LineMap, collect_definitions_cx, find_references, nodes_of_kind_cx, normalize_label,
+    parse_reference,
 };
 use serde_json::Value;
 use tzlint_ast::NodeKind;
@@ -66,22 +67,24 @@ impl Rule for LinkImageReferenceDefinitions {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
-        let map = LineMap::new(text);
-        let definitions = collect_definitions(root, &map);
+        let map = LineMap::from_context(root, cx);
+        let definitions = collect_definitions_cx(root, &map, cx);
 
         // Used labels: resolved references (LINK_REFERENCE/IMAGE_REFERENCE) plus any
         // reference syntax that survived as text (i.e. undefined ones).
         let mut used: Vec<String> = Vec::new();
-        for node in nodes_of_kind(root, NodeKind::LINK_REFERENCE)
-            .chain(nodes_of_kind(root, NodeKind::IMAGE_REFERENCE))
-        {
+        for node in nodes_of_kind_cx(root, NodeKind::LINK_REFERENCE, cx).chain(nodes_of_kind_cx(
+            root,
+            NodeKind::IMAGE_REFERENCE,
+            cx,
+        )) {
             if let Some(label) = reference_label(node)
                 && !used.contains(&label)
             {
                 used.push(label);
             }
         }
-        for node in nodes_of_kind(root, NodeKind::TEXT) {
+        for node in nodes_of_kind_cx(root, NodeKind::TEXT, cx) {
             // TEXT spans exclude a preceding escape backslash (the span of `\[ref]`'s text
             // is `[ref]`), so widen the scan window over the document to include any
             // backslash run immediately before the node; `find_references` then sees the

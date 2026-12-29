@@ -4,7 +4,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{heading_level, heading_style, nodes_of_kind};
+use crate::md_util::{heading_level, heading_style, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "heading-style";
@@ -48,7 +48,7 @@ impl Rule for HeadingStyle {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let mut style = self.style.clone();
-        for heading in nodes_of_kind(root, NodeKind::HEADING) {
+        for heading in nodes_of_kind_cx(root, NodeKind::HEADING, cx) {
             let text = heading.text();
             let Some(actual) = heading_style(text) else {
                 continue;

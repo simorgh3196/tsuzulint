@@ -23,4 +23,4 @@ pub use diagnostic::{Diagnostic, Fix, RuleId, Severity};
 pub use meta::{Applicability, Requirements, RuleMeta};
 pub use morphology::{MorphologyError, MorphologyProvider, WhitespaceProvider};
 pub use node::{Children, NodeRef};
-pub use rule::{Context, Rule};
+pub use rule::{Context, DocIndex, Rule};

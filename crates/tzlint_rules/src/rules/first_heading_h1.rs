@@ -3,7 +3,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{heading_level, nodes_of_kind};
+use crate::md_util::{heading_level, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "first-heading-h1";
@@ -34,7 +34,7 @@ impl Rule for FirstHeadingH1 {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let first = nodes_of_kind(root, NodeKind::HEADING).next();
+        let first = nodes_of_kind_cx(root, NodeKind::HEADING, cx).next();
         if let Some(heading) = first
             && let Some(level) = heading_level(heading.text())
             && level != 1

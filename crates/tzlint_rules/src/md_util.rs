@@ -8,14 +8,16 @@
 // commits; the temporarily-unused ones are silenced until the last batch makes everything live.
 #![allow(dead_code)]
 
-use tzlint_ast::NodeKind;
-use tzlint_pdk::NodeRef;
+use std::borrow::Cow;
+
+use tzlint_ast::{ArchivedAst, NodeId, NodeKind};
+use tzlint_pdk::{Context, NodeRef};
 
 /// A precomputed map from byte offsets to 0-based line indices over a source text.
 pub struct LineMap<'a> {
     text: &'a str,
     /// Byte offset of the start of each line.
-    starts: Vec<usize>,
+    starts: Cow<'a, [usize]>,
 }
 
 impl<'a> LineMap<'a> {
@@ -27,7 +29,25 @@ impl<'a> LineMap<'a> {
                 starts.push(i + 1);
             }
         }
-        LineMap { text, starts }
+        LineMap {
+            text,
+            starts: Cow::Owned(starts),
+        }
+    }
+
+    /// Build the map for `root`, borrowing the engine's precomputed line starts when `root`
+    /// covers the whole document and a [`DocIndex`](tzlint_pdk::DocIndex) was attached.
+    pub fn from_context(root: NodeRef<'a>, cx: &Context<'a>) -> Self {
+        let text = root.text();
+        let covers_document =
+            root.span().start == 0 && root.span().end as usize == root.ast().text().len();
+        if covers_document && let Some(index) = cx.doc_index() {
+            return LineMap {
+                text,
+                starts: Cow::Borrowed(index.line_starts()),
+            };
+        }
+        LineMap::new(text)
     }
 
     /// Number of lines (always at least 1).
@@ -536,15 +556,29 @@ pub fn parse_inline_link(text: &str) -> Option<(String, String)> {
 /// line_index)` tuples; labels are case-folded (CommonMark labels are case-insensitive).
 pub fn collect_definitions<'ast>(root: NodeRef<'ast>, map: &LineMap<'_>) -> Vec<DefinitionInfo> {
     nodes_of_kind(root, NodeKind::DEFINITION)
-        .map(|node| {
-            let text = node.text();
-            DefinitionInfo {
-                label: normalize_label(definition_label(text).unwrap_or_default().as_str()),
-                destination: definition_destination(text).unwrap_or_default(),
-                line: map.line_of(node.span().start),
-            }
-        })
+        .map(|node| definition_info(node, map))
         .collect()
+}
+
+/// Like [`collect_definitions`], but uses the shared [`DocIndex`](tzlint_pdk::DocIndex) from `cx`
+/// when present (zero tree re-walk).
+pub fn collect_definitions_cx<'ast>(
+    root: NodeRef<'ast>,
+    map: &LineMap<'_>,
+    cx: &Context<'ast>,
+) -> Vec<DefinitionInfo> {
+    nodes_of_kind_cx(root, NodeKind::DEFINITION, cx)
+        .map(|node| definition_info(node, map))
+        .collect()
+}
+
+fn definition_info(node: NodeRef<'_>, map: &LineMap<'_>) -> DefinitionInfo {
+    let text = node.text();
+    DefinitionInfo {
+        label: normalize_label(definition_label(text).unwrap_or_default().as_str()),
+        destination: definition_destination(text).unwrap_or_default(),
+        line: map.line_of(node.span().start),
+    }
 }
 
 /// The first HTML tag name in an HTML node's text, or `None`. `close` is true for `</tag>` forms;
@@ -787,17 +821,24 @@ pub const ASCII_PUNCTUATION: &str = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 /// mirroring the engine's `visited` guard.
 pub fn nodes_in_document_order<'ast>(root: NodeRef<'ast>) -> Vec<NodeRef<'ast>> {
     let mut out = Vec::new();
-    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut seen = vec![false; root.ast().len()];
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if !seen.insert(node.id().0) {
+        let idx = node.id().0 as usize;
+        if let Some(slot) = seen.get_mut(idx) {
+            if *slot {
+                continue;
+            }
+            *slot = true;
+        } else {
             continue;
         }
         out.push(node);
-        let children: Vec<_> = node.children().collect();
-        for child in children.into_iter().rev() {
+        let start = stack.len();
+        for child in node.children() {
             stack.push(child);
         }
+        stack[start..].reverse();
     }
     out
 }
@@ -819,12 +860,14 @@ pub fn ancestors<'ast>(node: NodeRef<'ast>) -> Vec<NodeRef<'ast>> {
 
 /// Whether `node` has an ancestor of kind `kind`. Cycle-safe.
 pub fn has_ancestor(node: NodeRef<'_>, kind: NodeKind) -> bool {
-    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let limit = node.ast().len();
+    let mut steps = 0usize;
     let mut cur = node.parent();
     while let Some(parent) = cur {
-        if !seen.insert(parent.id().0) {
+        if steps >= limit {
             break;
         }
+        steps += 1;
         if parent.kind() == kind {
             return true;
         }
@@ -856,6 +899,91 @@ pub fn nodes_of_kind<'ast>(
     nodes_in_document_order(root)
         .into_iter()
         .filter(move |n| n.kind() == kind)
+}
+
+/// Whether `root` is the document root (the starting point of the engine's shared pre-order).
+fn is_document_root(root: NodeRef<'_>) -> bool {
+    root.id() == root.ast().root()
+}
+
+/// Iterator over document-order nodes, either borrowing the shared pre-order or owning a fresh
+/// traversal result.
+enum DocumentOrderIter<'ast> {
+    Indexed {
+        ast: &'ast ArchivedAst,
+        ids: &'ast [NodeId],
+        pos: usize,
+    },
+    Owned {
+        nodes: std::vec::IntoIter<NodeRef<'ast>>,
+    },
+}
+
+impl<'ast> Iterator for DocumentOrderIter<'ast> {
+    type Item = NodeRef<'ast>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            DocumentOrderIter::Indexed { ast, ids, pos } => {
+                while let Some(&id) = ids.get(*pos) {
+                    *pos += 1;
+                    if let Some(node) = NodeRef::at(ast, id) {
+                        return Some(node);
+                    }
+                }
+                None
+            }
+            DocumentOrderIter::Owned { nodes } => nodes.next(),
+        }
+    }
+}
+
+/// [`nodes_in_document_order`] backed by the engine's shared [`DocIndex`](tzlint_pdk::DocIndex)
+/// when `root` is the document root and the context carries one (zero tree re-walk, zero
+/// allocation); otherwise falls back to a fresh traversal.
+pub fn nodes_in_document_order_cx<'ast>(
+    root: NodeRef<'ast>,
+    cx: &Context<'ast>,
+) -> impl Iterator<Item = NodeRef<'ast>> + 'ast {
+    if is_document_root(root)
+        && let Some(index) = cx.doc_index()
+    {
+        DocumentOrderIter::Indexed {
+            ast: root.ast(),
+            ids: index.preorder(),
+            pos: 0,
+        }
+    } else {
+        DocumentOrderIter::Owned {
+            nodes: nodes_in_document_order(root).into_iter(),
+        }
+    }
+}
+
+/// [`code_lines`] backed by the engine's shared [`DocIndex`](tzlint_pdk::DocIndex) when `root` is
+/// the document root and the context carries one (zero allocation, zero tree re-walk); otherwise
+/// falls back to computing the bitmap.
+pub fn code_lines_cx<'ast>(
+    root: NodeRef<'ast>,
+    map: &LineMap<'_>,
+    cx: &Context<'ast>,
+) -> Cow<'ast, [bool]> {
+    if is_document_root(root)
+        && let Some(index) = cx.doc_index()
+    {
+        return Cow::Borrowed(index.code_lines());
+    }
+    Cow::Owned(code_lines(root, map))
+}
+
+/// The nodes of kind `kind` under `root`, in document order, using the shared [`DocIndex`]
+/// (tzlint_pdk::DocIndex) from `cx` when present.
+pub fn nodes_of_kind_cx<'ast>(
+    root: NodeRef<'ast>,
+    kind: NodeKind,
+    cx: &Context<'ast>,
+) -> impl Iterator<Item = NodeRef<'ast>> + 'ast {
+    nodes_in_document_order_cx(root, cx).filter(move |n| n.kind() == kind)
 }
 
 #[cfg(test)]
