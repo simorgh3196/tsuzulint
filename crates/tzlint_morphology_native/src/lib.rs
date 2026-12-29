@@ -262,6 +262,18 @@ impl MorphologyProvider for LinderaProvider {
         base_offset: u32,
         node: NodeId,
     ) -> Result<MorphologyV1, MorphologyError> {
+        let mut builder = MorphologyBuilder::new();
+        self.analyze_into(text, base_offset, node, &mut builder)?;
+        Ok(builder.finish())
+    }
+
+    fn analyze_into(
+        &self,
+        text: &str,
+        base_offset: u32,
+        node: NodeId,
+        builder: &mut MorphologyBuilder,
+    ) -> Result<(), MorphologyError> {
         // Guard the absolute-offset arithmetic up front (mirrors `WhitespaceProvider`): surfaces are
         // `u32` `Span`s into `Ast::text`, so a node whose text would push past `u32::MAX` is an
         // error, never a panic or an inverted span.
@@ -279,7 +291,6 @@ impl MorphologyProvider for LinderaProvider {
             .tokenize(text)
             .map_err(|e| MorphologyError::Backend(e.to_string()))?;
 
-        let mut builder = MorphologyBuilder::new();
         for token in tokens.iter_mut() {
             // lindera byte offsets are relative to `text`; lift them to document coordinates. The
             // up-front guard proved `base_offset + text.len()` fits, and every token range is within
@@ -307,10 +318,22 @@ impl MorphologyProvider for LinderaProvider {
             };
 
             let details = token.details();
-            let features: Vec<(FeatureKey, &str)> = FEATURE_COLUMNS
-                .iter()
-                .filter_map(|&(index, key)| column(&details, index).map(|value| (key, value)))
-                .collect();
+            // Stack-allocated feature buffer: IPADIC contributes at most 7 features, so this
+            // avoids any per-token heap allocation.
+            let mut features = [(FeatureKey::POS, ""); 8];
+            let mut fcount = 0usize;
+            for &(index, key) in FEATURE_COLUMNS {
+                if let Some(value) = column(&details, index)
+                    && let Some(slot) = features.get_mut(fcount)
+                {
+                    *slot = (key, value);
+                    fcount += 1;
+                }
+            }
+            let feature_slice = match features.get(..fcount) {
+                Some(slice) => slice,
+                None => &[],
+            };
 
             builder.push_token(
                 TokenAttrs {
@@ -322,10 +345,10 @@ impl MorphologyProvider for LinderaProvider {
                 },
                 column(&details, COLUMN_READING),
                 column(&details, COLUMN_BASE_FORM),
-                &features,
+                feature_slice,
             );
         }
-        Ok(builder.finish())
+        Ok(())
     }
 }
 
@@ -653,6 +676,18 @@ mod tests {
             "details[4] -> CONJUGATION_TYPE"
         );
         assert_eq!(conj_form, Some("基本形"), "details[5] -> CONJUGATION_FORM");
+    }
+
+    #[cfg(feature = "embed-ipadic")]
+    #[test]
+    fn analyze_into_matches_analyze() {
+        let provider = ja();
+        let direct = provider.analyze("東京", 0, NodeId(3)).unwrap();
+        let mut builder = MorphologyBuilder::new();
+        provider
+            .analyze_into("東京", 0, NodeId(3), &mut builder)
+            .unwrap();
+        assert_eq!(builder.finish(), direct);
     }
 
     #[cfg(feature = "embed-ipadic")]

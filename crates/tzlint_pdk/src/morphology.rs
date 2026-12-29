@@ -11,6 +11,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use tzlint_ast::morphology::{Lang, MorphologyBuilder, MorphologyV1, Tagset, TokenAttrs};
 use tzlint_ast::{NodeId, Span};
@@ -61,6 +62,46 @@ pub trait MorphologyProvider: Send + Sync {
         base_offset: u32,
         node: NodeId,
     ) -> Result<MorphologyV1, MorphologyError>;
+
+    /// Tokenize `text` and append the resulting tokens directly into `builder`.
+    ///
+    /// The default implementation delegates to [`analyze`](Self::analyze) and re-interns the
+    /// returned table's tokens, preserving compatibility for existing providers. Providers that
+    /// can tokenize directly into the shared builder should override this to avoid intermediate
+    /// tables and per-token allocations.
+    fn analyze_into(
+        &self,
+        text: &str,
+        base_offset: u32,
+        node: NodeId,
+        builder: &mut MorphologyBuilder,
+    ) -> Result<(), MorphologyError> {
+        let table = self.analyze(text, base_offset, node)?;
+        let pool = table.strings.as_str();
+        for token in &table.tokens {
+            let start = (token.features_start as usize).min(table.features.len());
+            let end = start
+                .saturating_add(token.features_len as usize)
+                .min(table.features.len());
+            let features: Vec<_> = table.features[start..end]
+                .iter()
+                .filter_map(|feature| feature.value.get(pool).map(|value| (feature.key, value)))
+                .collect();
+            builder.push_token(
+                TokenAttrs {
+                    node: token.node,
+                    surface: token.surface,
+                    lang: token.lang,
+                    tagset: token.tagset,
+                    flags: token.flags,
+                },
+                token.reading.get(pool),
+                token.base_form.get(pool),
+                &features,
+            );
+        }
+        Ok(())
+    }
 }
 
 /// A dictionary-free provider that tokenizes on whitespace: each maximal run of non-whitespace
@@ -201,6 +242,16 @@ mod tests {
         let p = WhitespaceProvider::new(Lang::JA);
         let err = p.analyze("abcde", u32::MAX - 2, NodeId(0)).unwrap_err();
         assert!(matches!(err, MorphologyError::Backend(_)), "{err}");
+    }
+
+    #[test]
+    fn default_analyze_into_matches_analyze() {
+        let p = WhitespaceProvider::new(Lang::JA);
+        let direct = p.analyze("ab  cd", 5, NodeId(2)).unwrap();
+        let mut builder = MorphologyBuilder::new();
+        p.analyze_into("ab  cd", 5, NodeId(2), &mut builder)
+            .unwrap();
+        assert_eq!(builder.finish(), direct);
     }
 
     #[test]
