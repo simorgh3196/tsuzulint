@@ -14,7 +14,7 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use tzlint_pdk::{RuleId, Severity};
 
-use super::{Config, ConfigError, DictSource, MorphologyConfig};
+use super::{Config, ConfigError, DictSource, MorphologyConfig, PluginConfig};
 
 /// The on-disk config shape. Kebab-case keys, no unknown keys.
 #[derive(Debug, Deserialize)]
@@ -43,6 +43,10 @@ pub(super) struct RawConfig {
     /// inert. Resolved + validated into [`Config::morphology`](super::Config::morphology).
     #[serde(default)]
     morphology: Option<RawMorphology>,
+    /// Configured WebAssembly lint plugins. Each entry is either a bare path string or an object
+    /// `{ path, pin? }`. Resolved + validated into [`Config::plugins`](super::Config::plugins).
+    #[serde(default)]
+    plugins: Vec<RawPlugin>,
 }
 
 /// The on-disk shape of the `morphology` section. Exactly one of `path`/`url` must be set, and
@@ -83,11 +87,52 @@ impl RawMorphology {
 }
 
 /// Decode a 64-character hex string into a 32-byte pin, panic-free. A wrong length or a non-hex
-/// character is a [`ConfigError::InvalidDictPin`].
-fn decode_pin(hex: &str) -> Result<[u8; 32], ConfigError> {
+/// character is rejected with the caller's error variant.
+fn decode_pin_bytes(hex: &str) -> Result<[u8; 32], String> {
     blake3::Hash::from_hex(hex)
         .map(|hash| *hash.as_bytes())
-        .map_err(|_| ConfigError::InvalidDictPin(hex.to_string()))
+        .map_err(|_| hex.to_string())
+}
+
+/// Decode the morphology dictionary pin into a 32-byte digest.
+fn decode_pin(hex: &str) -> Result<[u8; 32], ConfigError> {
+    decode_pin_bytes(hex).map_err(ConfigError::InvalidDictPin)
+}
+
+/// One on-disk plugin entry: a bare path string or an object with a path and optional pin.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawPlugin {
+    /// `"./my-rule.wasm"`.
+    Path(String),
+    /// `{ "path": "./my-rule.wasm", "pin": "<64 hex>" }`.
+    Object(RawPluginObject),
+}
+
+/// The object form of a plugin entry; unknown keys are rejected.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPluginObject {
+    path: String,
+    #[serde(default)]
+    pin: Option<String>,
+}
+
+impl RawPlugin {
+    /// Validate the entry into a resolved [`PluginConfig`](super::PluginConfig).
+    fn resolve(self) -> Result<PluginConfig, ConfigError> {
+        let (path, pin) = match self {
+            RawPlugin::Path(path) => (path, None),
+            RawPlugin::Object(object) => (object.path, object.pin),
+        };
+        if path.trim().is_empty() {
+            return Err(ConfigError::EmptyPluginPath);
+        }
+        let pin = pin
+            .map(|hex| decode_pin_bytes(&hex).map_err(ConfigError::InvalidPluginPin))
+            .transpose()?;
+        Ok(PluginConfig { path, pin })
+    }
 }
 
 /// The on-disk shape of one `formats.<id>` section.
@@ -161,10 +206,16 @@ impl RawConfig {
             .into_iter()
             .map(|(id, setting)| (RuleId::from(id), setting))
             .collect();
+        let plugins = self
+            .plugins
+            .into_iter()
+            .map(RawPlugin::resolve)
+            .collect::<Result<Vec<_>, _>>()?;
         let user = Config {
             language: self.language,
             message_language: self.message_language,
             rules,
+            plugins,
             ..Default::default()
         };
 
@@ -639,6 +690,87 @@ mod tests {
             r#"{{ "morphology": {{ "path": "d.zst", "pin": "{PIN}", "compress": true }} }}"#
         ));
         assert!(err.is_err(), "unknown morphology key must be rejected");
+    }
+
+    #[test]
+    fn plugins_accept_bare_string_and_object_forms() {
+        let config = morphology(&format!(
+            r#"{{ "plugins": ["./a.wasm", {{ "path": "./b.wasm" }}, {{ "path": "./c.wasm", "pin": "{PIN}" }}] }}"#
+        ))
+        .unwrap();
+        assert_eq!(config.plugins.len(), 3);
+        assert_eq!(config.plugins[0].path, "./a.wasm");
+        assert_eq!(config.plugins[0].pin, None);
+        assert_eq!(config.plugins[1].path, "./b.wasm");
+        assert_eq!(config.plugins[1].pin, None);
+        assert_eq!(config.plugins[2].path, "./c.wasm");
+        let pin = config.plugins[2].pin.expect("pin present");
+        assert_eq!(pin[0], 0x01);
+        assert_eq!(pin[31], 0xef);
+    }
+
+    #[test]
+    fn plugins_reject_empty_or_whitespace_paths() {
+        for json in [
+            r#"{ "plugins": [""] }"#,
+            r#"{ "plugins": ["   "] }"#,
+            r#"{ "plugins": [{ "path": "" }] }"#,
+            r#"{ "plugins": [{ "path": " \t " }] }"#,
+        ] {
+            let err = morphology(json).unwrap_err();
+            assert!(matches!(err, ConfigError::EmptyPluginPath), "{json}: {err}");
+        }
+    }
+
+    #[test]
+    fn plugins_reject_an_ill_formed_pin() {
+        let short =
+            morphology(r#"{ "plugins": [{ "path": "a.wasm", "pin": "abc" }] }"#).unwrap_err();
+        assert!(matches!(short, ConfigError::InvalidPluginPin(_)), "{short}");
+        let bad = format!("g{}", &PIN[1..]);
+        let non_hex = morphology(&format!(
+            r#"{{ "plugins": [{{ "path": "a.wasm", "pin": "{bad}" }}] }}"#
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(non_hex, ConfigError::InvalidPluginPin(_)),
+            "{non_hex}"
+        );
+    }
+
+    #[test]
+    fn plugins_object_rejects_unknown_keys() {
+        let json =
+            format!(r#"{{ "plugins": [{{ "path": "a.wasm", "pin": "{PIN}", "hash": "x" }}] }}"#);
+        let err = super::super::Config::parse(&json, super::super::ConfigFormat::Json).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+    }
+
+    #[test]
+    fn plugins_reject_wrong_types() {
+        for json in [
+            r#"{ "plugins": 5 }"#,
+            r#"{ "plugins": [5] }"#,
+            r#"{ "plugins": [{ "pin": "0000000000000000000000000000000000000000000000000000000000000000" }] }"#,
+            r#"{ "plugins": [{ "path": 5 }] }"#,
+        ] {
+            let err = super::super::Config::parse(json, super::super::ConfigFormat::Json);
+            assert!(err.is_err(), "{json} should be rejected");
+        }
+    }
+
+    #[test]
+    fn plugin_config_errors_render_their_messages() {
+        assert!(
+            ConfigError::EmptyPluginPath
+                .to_string()
+                .contains("must not be empty")
+        );
+        assert!(
+            ConfigError::InvalidPluginPin("abc".to_string())
+                .to_string()
+                .contains("64 hexadecimal")
+        );
     }
 
     #[test]

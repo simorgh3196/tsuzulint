@@ -58,3 +58,14 @@ serde_json = { workspace = true }
 yaml_serde = { workspace = true }
 # The synchronous LSP server for `tzlint lsp` (stdio JSON-RPC, shared `lint_document` dispatch).
 tzlint_lsp = { path = "../tzlint_lsp", version = "0.1.0" }
+# Native-only WebAssembly plugin host (wasmtime). Only the CLI bridges `CompiledPlugin` to
+# `tzlint_core::PluginRule`; every wasm32-clean crate stays free of it.
+tzlint_plugin_host = { path = "../tzlint_plugin_host", version = "0.1.0" }
+# Content hashing for plugin BLAKE3 pins and cache version contributions (pure-Rust workspace dep).
+blake3 = { workspace = true }
+
+[dev-dependencies]
+# Test-only archive builders for authoring minimal real WASM plugin fixtures.
+tzlint_abi = { path = "../tzlint_abi", version = "0.1.0" }
+# Compile WAT text into real `.wasm` bytes for CLI/LSP plugin parity tests.
+wat = "1.264.0"

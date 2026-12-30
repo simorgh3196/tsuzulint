@@ -29,6 +29,7 @@ pub mod io;
 pub mod morphology;
 pub mod net;
 pub mod parse;
+pub mod plugin;
 pub mod position;
 pub mod prh;
 pub mod processor;
@@ -39,7 +40,8 @@ pub use cache::{
 };
 pub use config::{
     CONFIG_SCHEMA, ColumnConfig, Config, ConfigError, ConfigFormat, DictSource, DiscoveredConfig,
-    FormatConfig, MorphologyConfig, Preset, RuleSetting, ShadowedCandidate, discover, resolve,
+    FormatConfig, MorphologyConfig, PluginConfig, Preset, RuleSetting, ShadowedCandidate, discover,
+    resolve,
 };
 pub use coords::{FileOffset, LocalSpan};
 pub use dict::container::{ContainerError, DictContainer, Member};
@@ -52,6 +54,7 @@ pub use io::{DirEntry, EntryKind, Host, IoError};
 pub use morphology::{DictId, MorphologyRegistry};
 pub use net::{UrlPolicyError, is_blocked_ip, validate_dictionary_url};
 pub use parse::{ParseError, parse};
+pub use plugin::{MAX_PLUGIN_BYTES, PluginRule};
 pub use position::LineIndex;
 pub use prh::{
     PrhDictionary, PrhError, PrhIgnoreRule, PrhImport, PrhPattern, PrhRule, PrhSpec,

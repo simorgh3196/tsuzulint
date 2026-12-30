@@ -2,12 +2,15 @@
 //! turns source into either a full [`Ast`] (Markdown's path) or a list of lintable
 //! [`Region`]s. See `docs/design/input-format-processors.md`.
 
+use std::sync::Arc;
+
 use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span};
-use tzlint_pdk::{Diagnostic, Rule};
+use tzlint_pdk::{Diagnostic, Rule, RuleMeta};
 
 use crate::ParseError;
 use crate::coords::FileOffset;
 use crate::engine::{EnginePlan, EngineScratch};
+use crate::plugin::PluginRule;
 
 /// A format-specific parser. Adding a new format = implement this trait and register it in
 /// [`Registry::with_builtins`].
@@ -138,6 +141,8 @@ pub enum ColumnSelector {
 pub struct RegionRules {
     base: Vec<Box<dyn Rule>>,
     columns: Vec<ColumnRuleSet>,
+    /// Plugins dispatched once per linted AST (document or cell) alongside the native rules.
+    plugins: Vec<Arc<dyn PluginRule>>,
 }
 
 /// One column's rule set plus the index/name it matches against a [`RegionTag`].
@@ -156,7 +161,26 @@ impl RegionRules {
         RegionRules {
             base,
             columns: Vec::new(),
+            plugins: Vec::new(),
         }
+    }
+
+    /// Attach a set of plugins to run with every region (builder style).
+    #[must_use]
+    pub fn with_plugins(mut self, plugins: Vec<Arc<dyn PluginRule>>) -> Self {
+        self.plugins = plugins;
+        self
+    }
+
+    /// Add one plugin to run with every region.
+    pub fn push_plugin(&mut self, plugin: Arc<dyn PluginRule>) {
+        self.plugins.push(plugin);
+    }
+
+    /// The plugins attached to this rule set.
+    #[must_use]
+    pub fn plugins(&self) -> &[Arc<dyn PluginRule>] {
+        &self.plugins
     }
 
     /// Register the rule set for a column selected by 0-based `index` and/or header `name`.
@@ -220,7 +244,18 @@ impl RegionRules {
         for set in &self.columns {
             langs.extend(set.rules.iter().filter_map(|r| r.meta().required_lang()));
         }
+        langs.extend(
+            self.plugins
+                .iter()
+                .filter_map(|plugin| plugin.meta().required_lang()),
+        );
         langs
+    }
+
+    /// Alias for [`required_langs`](RegionRules::required_langs).
+    #[must_use]
+    pub fn required_morphology_langs(&self) -> Vec<tzlint_ast::morphology::Lang> {
+        self.required_langs()
     }
 }
 
@@ -307,7 +342,14 @@ pub fn lint_document(
             let plan = EnginePlan::new(&region_rules);
             let mut scratch = EngineScratch::default();
             let before = diagnostics.len();
-            lint_ast_into(&ast, &plan, morphology, &mut scratch, &mut diagnostics)?;
+            lint_ast_into(
+                &ast,
+                &plan,
+                rules.plugins(),
+                morphology,
+                &mut scratch,
+                &mut diagnostics,
+            )?;
             // `parse` strips a leading BOM and reports spans relative to the stripped text; shift
             // diagnostics (and fixes) back into original-source coordinates.
             if let Some(slice) = diagnostics.get_mut(before..) {
@@ -333,7 +375,14 @@ pub fn lint_document(
                         ParseMode::PlainText => (plaintext_cell_ast(text), FileOffset::ZERO),
                     };
                     let before = diagnostics.len();
-                    lint_ast_into(&ast, &plan, morphology, &mut scratch, &mut diagnostics)?;
+                    lint_ast_into(
+                        &ast,
+                        &plan,
+                        rules.plugins(),
+                        morphology,
+                        &mut scratch,
+                        &mut diagnostics,
+                    )?;
                     let offset = FileOffset::new(slice.start).advance(local_base);
                     if let Some(slice) = diagnostics.get_mut(before..) {
                         offset.rebase_diagnostics(slice);
@@ -364,6 +413,7 @@ pub fn lint_document(
 fn lint_ast_into(
     ast: &Ast,
     plan: &EnginePlan<'_>,
+    plugins: &[Arc<dyn PluginRule>],
     morphology: Option<&crate::MorphologyRegistry>,
     scratch: &mut EngineScratch,
     out: &mut Vec<Diagnostic>,
@@ -374,8 +424,19 @@ fn lint_ast_into(
     let archived = tzlint_ast::access(&bytes).map_err(|e| ParseError {
         message: format!("archive failed: {e}"),
     })?;
-    // Build the per-document morphology table (None when no provider is active for these rules).
+    // Build the per-document morphology table (None when no provider is active for these rules or
+    // plugins). Plugin metadata contributes its morphology requirement and node kinds, so a
+    // morphology-dependent plugin triggers tokenization even with no native rule asking for it.
     let table = match morphology {
+        Some(registry) if !plugins.is_empty() => {
+            let mut metas: Vec<&RuleMeta> = plan.rules().iter().map(|rule| rule.meta()).collect();
+            metas.extend(plugins.iter().map(|plugin| plugin.meta()));
+            registry
+                .build_table_for_metas(archived, &metas)
+                .map_err(|e| ParseError {
+                    message: format!("morphology failed: {e}"),
+                })?
+        }
         Some(registry) => registry
             .build_table(archived, plan.rules())
             .map_err(|e| ParseError {
@@ -392,7 +453,7 @@ fn lint_ast_into(
         ),
         None => None,
     };
-    let morphology = match &morph_bytes {
+    let morphology_table = match &morph_bytes {
         Some(bytes) => Some(
             tzlint_ast::morphology::access_morphology(bytes).map_err(|e| ParseError {
                 message: format!("morphology archive failed: {e}"),
@@ -400,7 +461,21 @@ fn lint_ast_into(
         ),
         None => None,
     };
-    plan.lint_into(archived, morphology, scratch, out);
+    plan.lint_into(archived, morphology_table, scratch, out);
+    // Hand each plugin the already-archived AST (and optional morphology archive) once for this
+    // document/cell — zero re-serialization. A morphology-requiring plugin is skipped when no
+    // morphology table was built, mirroring the native engine's capability gate.
+    for plugin in plugins {
+        if plugin.meta().needs_morphology() && morph_bytes.is_none() {
+            continue;
+        }
+        let diagnostics = plugin
+            .lint_archive(&bytes, morph_bytes.as_deref())
+            .map_err(|message| ParseError {
+                message: format!("plugin `{}` failed: {message}", plugin.meta().id),
+            })?;
+        out.extend(diagnostics);
+    }
     Ok(())
 }
 
@@ -1240,5 +1315,234 @@ mod tests {
             diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
             vec!["ヨミ|助詞"]
         );
+    }
+
+    struct MockPlugin {
+        meta: RuleMeta,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        saw_morphology: Arc<std::sync::atomic::AtomicBool>,
+        fingerprint: Vec<u8>,
+        diagnostics: Vec<Diagnostic>,
+        error: Option<String>,
+    }
+
+    impl PluginRule for MockPlugin {
+        fn meta(&self) -> &RuleMeta {
+            &self.meta
+        }
+
+        fn lint_archive(
+            &self,
+            _ast_archive: &[u8],
+            morphology_archive: Option<&[u8]>,
+        ) -> Result<Vec<Diagnostic>, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.saw_morphology.store(
+                morphology_archive.is_some(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if let Some(error) = &self.error {
+                return Err(error.clone());
+            }
+            Ok(self.diagnostics.clone())
+        }
+
+        fn fingerprint(&self) -> &[u8] {
+            &self.fingerprint
+        }
+    }
+
+    #[test]
+    fn plugin_runs_once_alongside_native_rules_in_stable_order() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plugin = MockPlugin {
+            meta: RuleMeta::new("acme/mock", Severity::Warning, vec![NodeKind::TEXT]),
+            calls: Arc::clone(&calls),
+            saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fingerprint: vec![1, 2, 3],
+            diagnostics: vec![
+                Diagnostic::new(
+                    "acme/mock",
+                    Severity::Info,
+                    tzlint_ast::Span::new(4, 5),
+                    "later",
+                ),
+                Diagnostic::new(
+                    "acme/mock",
+                    Severity::Info,
+                    tzlint_ast::Span::new(0, 1),
+                    "early",
+                ),
+            ],
+            error: None,
+        };
+        let rr = RegionRules::base_only(vec![Box::new(FlagText::new())])
+            .with_plugins(vec![Arc::new(plugin)]);
+        let diags = lint_document(
+            Some("md"),
+            "hello",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            None,
+        )
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let rules: Vec<&str> = diags.iter().map(|d| d.rule_id.as_str()).collect();
+        assert!(rules.contains(&"acme/mock"));
+        assert!(rules.contains(&"flag-text"));
+        let keys: Vec<_> = diags.iter().map(Diagnostic::sort_key).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(
+            keys, sorted,
+            "native + plugin diagnostics must share total order"
+        );
+    }
+
+    #[test]
+    fn plugin_runs_once_per_cell_for_delimited_regions() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plugin = MockPlugin {
+            meta: RuleMeta::new("acme/cell", Severity::Warning, vec![NodeKind::TEXT]),
+            calls: Arc::clone(&calls),
+            saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fingerprint: Vec::new(),
+            diagnostics: Vec::new(),
+            error: None,
+        };
+        let rr = RegionRules::base_only(vec![]).with_plugins(vec![Arc::new(plugin)]);
+        let diags = lint_document(
+            Some("csv"),
+            "id,body\n1,foo\n2,bar\n",
+            &Registry::with_builtins(),
+            &csv_config(ParseMode::PlainText),
+            &rr,
+            None,
+        )
+        .unwrap();
+        assert!(diags.is_empty());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn plugin_fixes_are_applied_by_core_fix() {
+        let plugin = MockPlugin {
+            meta: RuleMeta::new("acme/fix", Severity::Warning, vec![NodeKind::TEXT]),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fingerprint: Vec::new(),
+            diagnostics: vec![
+                Diagnostic::new(
+                    "acme/fix",
+                    Severity::Warning,
+                    tzlint_ast::Span::new(0, 3),
+                    "replace foo",
+                )
+                .with_fix(tzlint_pdk::Fix::replace(tzlint_ast::Span::new(0, 3), "bar")),
+            ],
+            error: None,
+        };
+        let rr = RegionRules::base_only(vec![]).with_plugins(vec![Arc::new(plugin)]);
+        let fixed = crate::fix(
+            Some("md"),
+            "foo\n",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            None,
+        );
+        assert_eq!(fixed, "bar\n");
+    }
+
+    #[test]
+    fn plugin_morphology_requirement_gates_dispatch_and_table_build() {
+        use crate::{DictId, MorphologyRegistry};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tzlint_ast::morphology::Lang;
+        use tzlint_pdk::WhitespaceProvider;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw = Arc::new(AtomicBool::new(false));
+        let plugin = MockPlugin {
+            meta: RuleMeta::new("acme/morph", Severity::Warning, vec![NodeKind::TEXT])
+                .with_morphology(Lang::JA),
+            calls: Arc::clone(&calls),
+            saw_morphology: Arc::clone(&saw),
+            fingerprint: Vec::new(),
+            diagnostics: Vec::new(),
+            error: None,
+        };
+        let rr = RegionRules::base_only(vec![]).with_plugins(vec![Arc::new(plugin)]);
+        assert!(rr.required_langs().contains(&Lang::JA));
+
+        // No registry / empty registry: a morphology-requiring plugin is skipped entirely.
+        let none = lint_document(
+            Some("md"),
+            "hi",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            None,
+        )
+        .unwrap();
+        assert!(none.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let empty = lint_document(
+            Some("md"),
+            "hi",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            Some(&MorphologyRegistry::new()),
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Active JA provider: the plugin metadata alone triggers tokenization and dispatch.
+        let mut registry = MorphologyRegistry::new();
+        registry.insert(
+            Box::new(WhitespaceProvider::new(Lang::JA)),
+            DictId::from_pin([7; 32]),
+        );
+        let _ = lint_document(
+            Some("md"),
+            "one two",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            Some(&registry),
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            saw.load(Ordering::SeqCst),
+            "morphology archive must be passed"
+        );
+    }
+
+    #[test]
+    fn plugin_error_surfaces_as_parse_error() {
+        let plugin = MockPlugin {
+            meta: RuleMeta::new("acme/boom", Severity::Warning, vec![NodeKind::TEXT]),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fingerprint: Vec::new(),
+            diagnostics: Vec::new(),
+            error: Some("kaput".to_string()),
+        };
+        let rr = RegionRules::base_only(vec![]).with_plugins(vec![Arc::new(plugin)]);
+        let err = lint_document(
+            Some("md"),
+            "hi",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("kaput"), "{}", err.message);
+        assert!(err.message.contains("acme/boom"), "{}", err.message);
     }
 }

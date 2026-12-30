@@ -44,6 +44,13 @@ pub fn any_effective_rules(config: &Config) -> bool {
     })
 }
 
+/// Like [`any_effective_rules`], also counting loaded plugins that are active for this run. A run
+/// with only plugin rules must not be mistaken for an all-disabled pipeline.
+#[must_use]
+pub fn any_effective_rules_with_plugins(config: &Config, active_plugins: usize) -> bool {
+    active_plugins > 0 || any_effective_rules(config)
+}
+
 /// The [`ProcessorConfig`] for a file with extension `ext` under `config`: the matching
 /// `formats.<ext>` section becomes the delimited extraction config, or empty for other formats.
 #[must_use]
@@ -196,6 +203,17 @@ pub fn unknown_rule_ids(config: &Config) -> Vec<String> {
         .map(|id| id.as_str())
         .filter(|id| !known.contains(tzlint_rules::resolve_rule_id(id)))
         .map(str::to_string)
+        .collect()
+}
+
+/// [`unknown_rule_ids`] excluding ids declared by configured plugins (active or disabled), so
+/// configuring a plugin rule does not produce a spurious "unknown rule" note.
+#[must_use]
+pub fn unknown_rule_ids_excluding(config: &Config, known_plugin_ids: &[String]) -> Vec<String> {
+    let known_plugins: BTreeSet<&str> = known_plugin_ids.iter().map(String::as_str).collect();
+    unknown_rule_ids(config)
+        .into_iter()
+        .filter(|id| !known_plugins.contains(id.as_str()))
         .collect()
 }
 

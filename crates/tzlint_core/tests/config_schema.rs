@@ -315,6 +315,69 @@ const CORPUS: &[(&str, &str, Mode)] = &[
         r#"{"morphology":{"path":"d.zst","pin":"0000000000000000000000000000000000000000000000000000000000000000","zstd":true}}"#,
         Mode::Reject,
     ),
+    // `plugins`: array of bare path strings or `{ path, pin? }` objects with a strict schema.
+    ("plugins empty", r#"{"plugins":[]}"#, Mode::Accept),
+    (
+        "plugins bare path string",
+        r#"{"plugins":["./rule.wasm"]}"#,
+        Mode::Accept,
+    ),
+    (
+        "plugins object path only",
+        r#"{"plugins":[{"path":"./rule.wasm"}]}"#,
+        Mode::Accept,
+    ),
+    (
+        "plugins object path with pin",
+        r#"{"plugins":[{"path":"./rule.wasm","pin":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
+        Mode::Accept,
+    ),
+    (
+        "plugins path empty string",
+        r#"{"plugins":[""]}"#,
+        Mode::Reject,
+    ),
+    (
+        "plugins path whitespace only",
+        r#"{"plugins":["   "]}"#,
+        Mode::Reject,
+    ),
+    (
+        "plugins object path empty",
+        r#"{"plugins":[{"path":""}]}"#,
+        Mode::Reject,
+    ),
+    (
+        "plugins object path whitespace only",
+        r#"{"plugins":[{"path":" \t "}]}"#,
+        Mode::Reject,
+    ),
+    (
+        "plugins pin too short",
+        r#"{"plugins":[{"path":"a.wasm","pin":"abc"}]}"#,
+        Mode::Reject,
+    ),
+    (
+        "plugins pin non-hex",
+        r#"{"plugins":[{"path":"a.wasm","pin":"g000000000000000000000000000000000000000000000000000000000000000"}]}"#,
+        Mode::Reject,
+    ),
+    (
+        "plugins object unknown key",
+        r#"{"plugins":[{"path":"a.wasm","hash":"x"}]}"#,
+        Mode::Reject,
+    ),
+    (
+        "plugins object missing path",
+        r#"{"plugins":[{"pin":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
+        Mode::Reject,
+    ),
+    (
+        "plugins wrong element type",
+        r#"{"plugins":[5]}"#,
+        Mode::Reject,
+    ),
+    ("plugins non-array", r#"{"plugins":5}"#, Mode::Reject),
 ];
 
 fn validator() -> Validator {

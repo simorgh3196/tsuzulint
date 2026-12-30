@@ -30,6 +30,9 @@
     },
     "morphology": {
       "$ref": "#/$defs/morphology"
+    },
+    "plugins": {
+      "$ref": "#/$defs/plugins"
     }
   },
   "$defs": {
@@ -62,6 +65,44 @@
           "description": "The language the dictionary serves. Only \"ja\" is supported today.",
           "type": "string",
           "enum": ["ja"]
+        }
+      }
+    },
+    "plugins": {
+      "description": "Optional WebAssembly lint plugins loaded by the native CLI/LSP. Each entry is either a bare path string or an object with a path and optional BLAKE3 pin.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/plugin"
+      }
+    },
+    "plugin": {
+      "description": "One plugin entry: a path to a compiled `.wasm` module, or an object `{ path, pin? }`.",
+      "oneOf": [
+        {
+          "description": "A non-empty path to the plugin `.wasm` file (relative to the config directory or absolute).",
+          "type": "string",
+          "pattern": "\\S"
+        },
+        {
+          "$ref": "#/$defs/pluginObject"
+        }
+      ]
+    },
+    "pluginObject": {
+      "description": "A plugin entry with an optional BLAKE3 pin over the module bytes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "description": "A non-empty path to the plugin `.wasm` file (relative to the config directory or absolute).",
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "pin": {
+          "description": "Optional BLAKE3 pin over the `.wasm` bytes, 64 hexadecimal characters.",
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
         }
       }
     },

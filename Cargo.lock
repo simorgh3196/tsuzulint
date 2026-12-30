@@ -2316,17 +2316,21 @@ dependencies = [
 name = "tzlint_cli"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "clap",
  "glob",
  "serde_json",
  "tzlint",
+ "tzlint_abi",
  "tzlint_ast",
  "tzlint_core",
  "tzlint_lsp",
  "tzlint_morphology_native",
  "tzlint_pdk",
+ "tzlint_plugin_host",
  "tzlint_rules",
  "ureq",
+ "wat",
  "yaml_serde",
 ]
 
