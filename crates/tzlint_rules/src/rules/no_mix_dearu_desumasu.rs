@@ -22,11 +22,10 @@ use tzlint_ast::morphology::{ArchivedMorphologyV1, ArchivedToken, FeatureKey, La
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::{MORPHOLOGY_SENTENCE_TERMINATORS, SentenceCursor};
+
 /// The rule id.
 pub const ID: &str = "no-mix-dearu-desumasu";
-
-/// Sentence terminators that end a sentence for style classification.
-const TERMINATORS: [char; 7] = ['。', '．', '.', '！', '？', '!', '?'];
 
 /// A Japanese sentence style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +151,7 @@ impl Rule for NoMixDearuDesumasu {
     }
 }
 
-/// Classify every sentence in one prose block (split on [`TERMINATORS`]) and append each
+/// Classify every sentence in one prose block (split on [`MORPHOLOGY_SENTENCE_TERMINATORS`]) and append each
 /// classifiable sentence's `(style, determining-token span)` to `out`.
 fn classify_block<'ast>(
     node: NodeRef<'ast>,
@@ -170,27 +169,13 @@ fn classify_block<'ast>(
     }
 
     // Single linear sweep: sentence index of a byte offset = terminators before it in the block.
-    let mut cursor = 0usize;
-    let mut sentence = 0usize;
-    let mut sentence_idx = |start: u32| -> usize {
-        let upto = (start.saturating_sub(base) as usize).min(text.len());
-        while cursor < upto {
-            let Some(ch) = text.get(cursor..).and_then(|s| s.chars().next()) else {
-                break;
-            };
-            if TERMINATORS.contains(&ch) {
-                sentence += 1;
-            }
-            cursor += ch.len_utf8();
-        }
-        sentence
-    };
+    let mut cursor = SentenceCursor::with_terminators(text, base, &MORPHOLOGY_SENTENCE_TERMINATORS);
 
     // Group source-ordered tokens by sentence, then classify each sentence's final predicate.
     let mut groups: BTreeMap<usize, Vec<&ArchivedToken>> = BTreeMap::new();
     for &t in &tokens {
         groups
-            .entry(sentence_idx(t.surface().start))
+            .entry(cursor.sentence_of(t.surface().start))
             .or_default()
             .push(t);
     }

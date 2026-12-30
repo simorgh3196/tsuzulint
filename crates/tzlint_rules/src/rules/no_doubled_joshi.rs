@@ -19,6 +19,8 @@ use tzlint_ast::morphology::{ArchivedMorphologyV1, ArchivedToken, FeatureKey, La
 use tzlint_ast::{ArchivedAst, NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::SentenceCursor;
+
 /// The rule id.
 pub const ID: &str = "no-doubled-joshi";
 
@@ -185,25 +187,12 @@ impl Rule for NoDoubledJoshi {
 
         // 4+5. Group by (sentence index, key). The BTreeMap is deterministic and each group's Vec is
         //      source-ordered because `merged` is sorted by start.
-        let mut cursor = 0usize;
-        let mut sentence = 0usize;
-        let mut sentence_idx = |start: u32| -> usize {
-            let upto = (start.saturating_sub(base) as usize).min(text.len());
-            while cursor < upto {
-                let Some(ch) = text.get(cursor..).and_then(|s| s.chars().next()) else {
-                    break;
-                };
-                if self.separator_characters.contains(&ch) {
-                    sentence += 1;
-                }
-                cursor += ch.len_utf8();
-            }
-            sentence
-        };
+        let mut cursor =
+            SentenceCursor::with_terminators(text, base, self.separator_characters.as_slice());
         let mut groups: BTreeMap<(usize, &str), Vec<usize>> = BTreeMap::new();
         for (i, particle) in merged.iter().enumerate() {
             groups
-                .entry((sentence_idx(particle.start), particle.key.as_str()))
+                .entry((cursor.sentence_of(particle.start), particle.key.as_str()))
                 .or_default()
                 .push(i);
         }
