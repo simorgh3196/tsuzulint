@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tzlint_abi::{
-    AST_CORE_MAJOR, IFACE_AST_CORE, IFACE_MORPHOLOGY, IFACE_RULE_OPTIONS, InterfaceRequirement,
-    LintResponseV1, MORPHOLOGY_MAJOR, PluginMetaV1, RULE_OPTIONS_MAJOR, WireApplicability,
-    WireDiagnostic, WireFix, WireSeverity, pack_ptr_len, to_archive_meta, to_archive_response,
+    AST_CORE_MAJOR, AST_CORE_MINOR, ActiveRuleConfig, IFACE_AST_CORE, IFACE_LINT_RESPONSE,
+    IFACE_MORPHOLOGY, IFACE_PLUGIN_META, IFACE_RUN_CONFIG, InterfaceDirectoryBuilder,
+    InterfaceRequirement, LINT_RESPONSE_MAJOR, LintResponseV1, MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR,
+    PLUGIN_META_MAJOR, PluginMetaV1, RUN_CONFIG_MAJOR, WireApplicability, WireDiagnostic, WireFix,
+    WireRuleMeta, WireSeverity, encode_meta_directory, encode_response_directory, pack_ptr_len,
 };
 use tzlint_ast::morphology::{Lang, MorphologyBuilder, to_archive_morphology};
 use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span};
@@ -64,10 +66,13 @@ impl GuestSpec {
     fn new(meta: &PluginMetaV1, response: &LintResponseV1) -> Self {
         Self {
             abi_version: tzlint_abi::ABI_VERSION,
-            meta_bytes: to_archive_meta(meta).unwrap().as_slice().to_vec(),
+            meta_bytes: encode_meta_directory(meta).unwrap().as_slice().to_vec(),
             meta_packed: None,
             meta_infinite_loop: false,
-            response_bytes: to_archive_response(response).unwrap().as_slice().to_vec(),
+            response_bytes: encode_response_directory(response)
+                .unwrap()
+                .as_slice()
+                .to_vec(),
             lint: LintBehavior::Embedded,
             alloc: AllocBehavior::Bump,
             expected_entries: None,
@@ -78,27 +83,47 @@ impl GuestSpec {
     }
 }
 
-fn canonical_meta() -> PluginMetaV1 {
-    PluginMetaV1 {
+fn canonical_rule() -> WireRuleMeta {
+    WireRuleMeta {
         rule_id: String::from("acme/no-foo"),
         description: String::from("No foo"),
         default_severity: WireSeverity::Warning,
+        default_enabled: true,
         requires_interfaces: vec![
             InterfaceRequirement {
                 name: String::from(IFACE_AST_CORE),
                 major: AST_CORE_MAJOR,
-                minor: 0,
+                minor: AST_CORE_MINOR,
             },
             InterfaceRequirement {
                 name: String::from(IFACE_MORPHOLOGY),
                 major: MORPHOLOGY_MAJOR,
-                minor: 0,
+                minor: MORPHOLOGY_MINOR,
             },
         ],
         node_kinds: vec![NodeKind::TEXT, NodeKind::PARAGRAPH],
         applicability: WireApplicability::Languages(vec![Lang::JA]),
-        plugin_version: String::from("1.2.3"),
     }
+}
+
+fn canonical_meta() -> PluginMetaV1 {
+    PluginMetaV1 {
+        plugin_version: String::from("1.2.3"),
+        rules: vec![canonical_rule()],
+    }
+}
+
+fn active_rules_foo() -> Vec<ActiveRuleConfig> {
+    vec![ActiveRuleConfig {
+        rule_id: String::from("acme/no-foo"),
+        severity: WireSeverity::Warning,
+        options_json: None,
+    }]
+}
+
+fn empty_morphology_archive() -> tzlint_abi::AlignedVec {
+    let morphology = MorphologyBuilder::new().finish();
+    to_archive_morphology(&morphology).unwrap()
 }
 
 fn canonical_response() -> LintResponseV1 {
@@ -169,14 +194,14 @@ fn expected_diagnostics() -> Vec<Diagnostic> {
         },
         Diagnostic {
             rule_id: RuleId::new("acme/no-foo"),
-            severity: Severity::Hint,
+            severity: Severity::Warning,
             message: String::from("bad"),
             span: Span::new(2, 5),
             fixes: Vec::new(),
         },
         Diagnostic {
             rule_id: RuleId::new("acme/no-foo"),
-            severity: Severity::Error,
+            severity: Severity::Warning,
             message: String::from("bad"),
             span: Span::new(2, 5),
             fixes: vec![Fix {
@@ -186,7 +211,7 @@ fn expected_diagnostics() -> Vec<Diagnostic> {
         },
         Diagnostic {
             rule_id: RuleId::new("acme/no-foo"),
-            severity: Severity::Info,
+            severity: Severity::Warning,
             message: String::from("later"),
             span: Span::new(8, 12),
             fixes: Vec::new(),
@@ -275,11 +300,11 @@ fn build_wat(spec: &GuestSpec) -> String {
     let option_fault = match spec.option_fault {
         None => String::new(),
         Some(OptionFault::Trap) => String::from(
-            "    (if (i32.gt_u (i32.load offset=8 (local.get $dir_ptr)) (i32.const 1))\n\
+            "    (if (i32.gt_u (i32.load offset=8 (local.get $dir_ptr)) (i32.const 2))\n\
              \x20     (then unreachable))\n",
         ),
         Some(OptionFault::InfiniteLoop) => String::from(
-            "    (if (i32.gt_u (i32.load offset=8 (local.get $dir_ptr)) (i32.const 1))\n\
+            "    (if (i32.gt_u (i32.load offset=8 (local.get $dir_ptr)) (i32.const 2))\n\
              \x20     (then (loop $spin (br $spin))))\n",
         ),
     };
@@ -395,23 +420,34 @@ fn happy_path_compiles_reads_metadata_and_lints() {
     let plugin = compiled(&spec).unwrap();
 
     let metadata = plugin.metadata();
-    assert_eq!(metadata.rule_id.as_str(), "acme/no-foo");
-    assert_eq!(metadata.description, "No foo");
-    assert_eq!(metadata.default_severity, Severity::Warning);
     assert_eq!(metadata.plugin_version, "1.2.3");
+    assert_eq!(metadata.rules.len(), 1);
+    let rule_metadata = metadata.rule("acme/no-foo").unwrap();
+    assert_eq!(rule_metadata.rule_id.as_str(), "acme/no-foo");
+    assert_eq!(rule_metadata.description, "No foo");
+    assert_eq!(rule_metadata.default_severity, Severity::Warning);
+    assert!(rule_metadata.default_enabled);
     assert_eq!(
-        metadata.node_kinds,
+        rule_metadata.node_kinds,
         vec![NodeKind::TEXT, NodeKind::PARAGRAPH]
     );
     assert_eq!(
-        metadata.applicability,
+        rule_metadata.applicability,
         Applicability::Languages(vec![Lang::JA])
     );
-    assert_eq!(metadata.requires_interfaces.len(), 2);
-    assert_eq!(metadata.requires_interfaces[0].name, IFACE_AST_CORE);
-    assert_eq!(metadata.requires_interfaces[1].name, IFACE_MORPHOLOGY);
+    assert_eq!(rule_metadata.requires_interfaces.len(), 2);
+    assert_eq!(
+        rule_metadata.requires_interfaces.first().unwrap().name,
+        IFACE_AST_CORE
+    );
+    assert_eq!(
+        rule_metadata.requires_interfaces.get(1).unwrap().name,
+        IFACE_MORPHOLOGY
+    );
+    assert!(rule_metadata.needs_morphology());
+    assert!(metadata.rule("missing").is_none());
 
-    let rule_meta = metadata.to_rule_meta();
+    let rule_meta = rule_metadata.to_rule_meta();
     assert!(rule_meta.needs_morphology());
     assert_eq!(rule_meta.required_lang(), Some(Lang::JA));
     assert_eq!(
@@ -427,12 +463,17 @@ fn happy_path_compiles_reads_metadata_and_lints() {
     let ast_archive = tzlint_ast::to_archive(&ast).unwrap();
     let morphology = MorphologyBuilder::new().finish();
     let morphology_archive = to_archive_morphology(&morphology).unwrap();
+    let active = vec![ActiveRuleConfig {
+        rule_id: String::from("acme/no-foo"),
+        severity: WireSeverity::Warning,
+        options_json: Some(String::from(r#"{"limit":3}"#)),
+    }];
 
     let diagnostics = plugin
         .lint(
             ast_archive.as_slice(),
             Some(morphology_archive.as_slice()),
-            Some(r#"{"limit":3}"#),
+            &active,
         )
         .unwrap();
     assert_eq!(diagnostics, expected_diagnostics());
@@ -441,20 +482,23 @@ fn happy_path_compiles_reads_metadata_and_lints() {
 #[test]
 fn request_directory_omits_absent_optional_interfaces() {
     let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
-    spec.expected_entries = Some(1);
+    spec.expected_entries = Some(2);
     let plugin = compiled(&spec).unwrap();
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
-    let diagnostics = plugin.lint(ast_archive.as_slice(), None, None).unwrap();
+    let diagnostics = plugin
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
+        .unwrap();
     assert_eq!(diagnostics, expected_diagnostics());
 }
 
 #[test]
 fn to_rule_meta_replays_language_scoping_and_morphology() {
     let base = canonical_meta();
-    let metadata = crate::PluginMetadata {
+    let rule_metadata = crate::PluginRuleMetadata {
         rule_id: RuleId::new("acme/scoped"),
         description: String::from("Scoped"),
         default_severity: Severity::Error,
+        default_enabled: true,
         requires_interfaces: vec![
             InterfaceRequirement {
                 name: String::from(IFACE_AST_CORE),
@@ -467,16 +511,15 @@ fn to_rule_meta_replays_language_scoping_and_morphology() {
                 minor: 0,
             },
             InterfaceRequirement {
-                name: String::from(IFACE_RULE_OPTIONS),
-                major: RULE_OPTIONS_MAJOR,
+                name: String::from(IFACE_RUN_CONFIG),
+                major: RUN_CONFIG_MAJOR,
                 minor: 0,
             },
         ],
-        node_kinds: base.node_kinds,
+        node_kinds: base.rules.first().unwrap().node_kinds.clone(),
         applicability: Applicability::Languages(vec![Lang::JA, Lang::KO]),
-        plugin_version: String::from("0.1.0"),
     };
-    let rule_meta = metadata.to_rule_meta();
+    let rule_meta = rule_metadata.to_rule_meta();
     assert!(rule_meta.needs_morphology());
     assert_eq!(rule_meta.required_lang(), Some(Lang::JA));
     assert_eq!(
@@ -487,10 +530,11 @@ fn to_rule_meta_replays_language_scoping_and_morphology() {
     assert!(rule_meta.applies_to(Some(Lang::KO)));
     assert!(!rule_meta.applies_to(None));
 
-    let language_only = crate::PluginMetadata {
+    let language_only = crate::PluginRuleMetadata {
         rule_id: RuleId::new("acme/lang"),
         description: String::from("Lang"),
         default_severity: Severity::Info,
+        default_enabled: false,
         requires_interfaces: vec![InterfaceRequirement {
             name: String::from(IFACE_AST_CORE),
             major: AST_CORE_MAJOR,
@@ -498,8 +542,8 @@ fn to_rule_meta_replays_language_scoping_and_morphology() {
         }],
         node_kinds: Vec::new(),
         applicability: Applicability::Languages(vec![Lang::ZH]),
-        plugin_version: String::from("0.1.0"),
     };
+    assert!(!language_only.needs_morphology());
     let rule_meta = language_only.to_rule_meta();
     assert!(!rule_meta.needs_morphology());
     assert_eq!(rule_meta.required_lang(), None);
@@ -611,7 +655,7 @@ fn wrong_abi_version_is_rejected() {
 #[test]
 fn unknown_or_incompatible_interface_requirements_are_rejected() {
     let mut unknown = canonical_meta();
-    unknown.requires_interfaces = vec![InterfaceRequirement {
+    unknown.rules.get_mut(0).unwrap().requires_interfaces = vec![InterfaceRequirement {
         name: String::from("future-interface"),
         major: 1,
         minor: 0,
@@ -630,10 +674,10 @@ fn unknown_or_incompatible_interface_requirements_are_rejected() {
     }
 
     let mut wrong_major = canonical_meta();
-    wrong_major.requires_interfaces = vec![InterfaceRequirement {
+    wrong_major.rules.get_mut(0).unwrap().requires_interfaces = vec![InterfaceRequirement {
         name: String::from(IFACE_MORPHOLOGY),
         major: MORPHOLOGY_MAJOR + 1,
-        minor: 3,
+        minor: 0,
     }];
     let error = compiled(&GuestSpec::new(&wrong_major, &canonical_response()))
         .err()
@@ -643,47 +687,108 @@ fn unknown_or_incompatible_interface_requirements_are_rejected() {
             name, major, minor, ..
         } => {
             assert_eq!(name, IFACE_MORPHOLOGY);
-            assert_eq!((major, minor), (MORPHOLOGY_MAJOR + 1, 3));
+            assert_eq!((major, minor), (MORPHOLOGY_MAJOR + 1, 0));
         }
         other => panic!("expected IncompatibleInterface, got {other:?}"),
     }
 
-    // A newer minor on a supported major is forward-compatible and accepted.
-    let mut newer_minor = canonical_meta();
-    newer_minor.requires_interfaces = vec![
+    // A newer minor than the host supports is rejected with a distinct reason.
+    for (name, major, minor) in [
+        (IFACE_AST_CORE, AST_CORE_MAJOR, AST_CORE_MINOR + 1),
+        (IFACE_MORPHOLOGY, MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR + 1),
+        (IFACE_RUN_CONFIG, RUN_CONFIG_MAJOR, 4),
+    ] {
+        let mut newer_minor = canonical_meta();
+        let rule = newer_minor.rules.get_mut(0).unwrap();
+        rule.requires_interfaces = vec![
+            InterfaceRequirement {
+                name: String::from(IFACE_AST_CORE),
+                major: AST_CORE_MAJOR,
+                minor: 0,
+            },
+            InterfaceRequirement {
+                name: String::from(name),
+                major,
+                minor,
+            },
+        ];
+        if name != IFACE_MORPHOLOGY {
+            // Keep morphology scoped to a language so only the minor check triggers.
+            rule.applicability = WireApplicability::Languages(vec![Lang::JA]);
+        }
+        let error = compiled(&GuestSpec::new(&newer_minor, &canonical_response()))
+            .err()
+            .unwrap();
+        match error {
+            PluginHostError::IncompatibleInterface {
+                name: reported_name,
+                major: reported_major,
+                minor: reported_minor,
+                reason,
+            } => {
+                assert_eq!(reported_name, name);
+                assert_eq!((reported_major, reported_minor), (major, minor));
+                assert_eq!(reason, "unsupported minor version");
+            }
+            other => panic!("expected IncompatibleInterface, got {other:?}"),
+        }
+    }
+
+    // The exact supported major/minor pair is accepted.
+    let mut at_minor = canonical_meta();
+    at_minor.rules.get_mut(0).unwrap().requires_interfaces = vec![
         InterfaceRequirement {
             name: String::from(IFACE_AST_CORE),
             major: AST_CORE_MAJOR,
-            minor: 9,
+            minor: AST_CORE_MINOR,
         },
         InterfaceRequirement {
-            name: String::from(IFACE_RULE_OPTIONS),
-            major: RULE_OPTIONS_MAJOR,
-            minor: 4,
+            name: String::from(IFACE_MORPHOLOGY),
+            major: MORPHOLOGY_MAJOR,
+            minor: MORPHOLOGY_MINOR,
+        },
+        InterfaceRequirement {
+            name: String::from(IFACE_RUN_CONFIG),
+            major: RUN_CONFIG_MAJOR,
+            minor: 0,
         },
     ];
-    assert!(compiled(&GuestSpec::new(&newer_minor, &canonical_response())).is_ok());
+    assert!(compiled(&GuestSpec::new(&at_minor, &canonical_response())).is_ok());
 }
 
 #[test]
 fn corrupted_metadata_archive_is_a_boundary_error() {
     let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
-    spec.meta_bytes = vec![0xFF; 16];
+    let mut builder = InterfaceDirectoryBuilder::new();
+    builder
+        .add(IFACE_PLUGIN_META, PLUGIN_META_MAJOR, 0, &[0xFF; 16])
+        .unwrap();
+    spec.meta_bytes = builder.finish_aligned().unwrap().as_slice().to_vec();
     let error = compiled(&spec).err().unwrap();
     assert!(
         matches!(error, PluginHostError::Boundary(_)),
         "got {error:?}"
     );
+
+    // A malformed outer TZLD directory is a directory error.
+    let mut bad_dir = GuestSpec::new(&canonical_meta(), &canonical_response());
+    bad_dir.meta_bytes = vec![0xFF; 16];
+    let error = compiled(&bad_dir).err().unwrap();
+    assert!(matches!(error, PluginHostError::Dir(_)), "got {error:?}");
 }
 
 #[test]
 fn corrupted_response_archive_is_a_boundary_error() {
     let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
-    spec.response_bytes = vec![0xFF; 16];
+    let mut builder = InterfaceDirectoryBuilder::new();
+    builder
+        .add(IFACE_LINT_RESPONSE, LINT_RESPONSE_MAJOR, 0, &[0xFF; 16])
+        .unwrap();
+    spec.response_bytes = builder.finish_aligned().unwrap().as_slice().to_vec();
     let plugin = compiled(&spec).unwrap();
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     assert!(
@@ -701,7 +806,7 @@ fn plugin_reported_error_is_surfaced() {
     let plugin = compiled(&GuestSpec::new(&canonical_meta(), &response)).unwrap();
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     match error {
@@ -717,7 +822,7 @@ fn guest_trap_in_lint_is_reported() {
     let plugin = compiled(&spec).unwrap();
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     assert!(
@@ -733,7 +838,7 @@ fn guest_alloc_failure_and_unaligned_alloc_are_rejected() {
     let plugin = compiled(&null_alloc).unwrap();
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     match error {
@@ -745,7 +850,7 @@ fn guest_alloc_failure_and_unaligned_alloc_are_rejected() {
     unaligned.alloc = AllocBehavior::Return(HEAP_START + 1);
     let plugin = compiled(&unaligned).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     match error {
@@ -773,7 +878,7 @@ fn invalid_guest_response_slices_are_rejected() {
     };
     let plugin = compiled(&out_of_bounds).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     match error {
@@ -793,7 +898,7 @@ fn invalid_guest_response_slices_are_rejected() {
     null_response.lint = LintBehavior::Packed { ptr: 0, len: 0 };
     let plugin = compiled(&null_response).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     assert!(
@@ -813,7 +918,7 @@ fn oversized_response_and_metadata_payloads_are_rejected() {
     };
     let plugin = compiled(&response_spec).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     match error {
@@ -871,7 +976,7 @@ fn fuel_exhaustion_in_lint_is_reported() {
     assert_eq!(plugin.limits().max_fuel, 10_000);
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     match error {
@@ -914,7 +1019,7 @@ fn epoch_timeout_interrupts_infinite_lint_loop() {
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
     let started = Instant::now();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     let elapsed = started.elapsed();
@@ -965,7 +1070,7 @@ fn dynamic_memory_grow_is_capped() {
     let plugin = CompiledPlugin::from_bytes_with_limits(wat.as_bytes(), limits).unwrap();
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     assert!(
@@ -1011,20 +1116,24 @@ fn wasi_imports_are_rejected_by_empty_linker() {
 #[test]
 fn deterministic_state_reset_across_repeated_calls() {
     let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
-    spec.expected_entries = Some(1);
+    spec.expected_entries = Some(2);
     spec.stateful_global = true;
     let wat = build_wat(&spec);
     let plugin = CompiledPlugin::from_bytes(wat.as_bytes()).unwrap();
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
 
     for call in 0..10 {
-        let diagnostics = plugin.lint(ast_archive.as_slice(), None, None).unwrap();
+        let diagnostics = plugin
+            .lint(ast_archive.as_slice(), None, &active_rules_foo())
+            .unwrap();
         assert_eq!(diagnostics, expected_diagnostics(), "plugin call {call}");
     }
 
     let mut worker = plugin.new_worker();
     for call in 0..10 {
-        let diagnostics = worker.lint(ast_archive.as_slice(), None, None).unwrap();
+        let diagnostics = worker
+            .lint(ast_archive.as_slice(), None, &active_rules_foo())
+            .unwrap();
         assert_eq!(diagnostics, expected_diagnostics(), "worker call {call}");
     }
 }
@@ -1032,6 +1141,7 @@ fn deterministic_state_reset_across_repeated_calls() {
 #[test]
 fn fault_recovery_after_guest_trap_and_fuel_exhaustion() {
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let morphology_archive = empty_morphology_archive();
 
     let mut trap_spec = GuestSpec::new(&canonical_meta(), &canonical_response());
     trap_spec.stateful_global = true;
@@ -1039,7 +1149,11 @@ fn fault_recovery_after_guest_trap_and_fuel_exhaustion() {
     let trap_wat = build_wat(&trap_spec);
     let trap_plugin = CompiledPlugin::from_bytes(trap_wat.as_bytes()).unwrap();
     let trap_error = trap_plugin
-        .lint(ast_archive.as_slice(), None, Some(r#"{"limit":3}"#))
+        .lint(
+            ast_archive.as_slice(),
+            Some(morphology_archive.as_slice()),
+            &active_rules_foo(),
+        )
         .err()
         .unwrap();
     assert!(
@@ -1047,7 +1161,7 @@ fn fault_recovery_after_guest_trap_and_fuel_exhaustion() {
         "got {trap_error:?}"
     );
     let recovered = trap_plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .unwrap();
     assert_eq!(recovered, expected_diagnostics());
 
@@ -1063,25 +1177,37 @@ fn fault_recovery_after_guest_trap_and_fuel_exhaustion() {
     let fuel_plugin = CompiledPlugin::from_bytes_with_limits(fuel_wat.as_bytes(), limits).unwrap();
     let mut worker = fuel_plugin.new_worker();
     let fuel_error = worker
-        .lint(ast_archive.as_slice(), None, Some(r#"{"limit":3}"#))
+        .lint(
+            ast_archive.as_slice(),
+            Some(morphology_archive.as_slice()),
+            &active_rules_foo(),
+        )
         .err()
         .unwrap();
     match fuel_error {
         PluginHostError::FuelExhausted { limit } => assert_eq!(limit, 1_000_000),
         other => panic!("expected FuelExhausted, got {other:?}"),
     }
-    let recovered = worker.lint(ast_archive.as_slice(), None, None).unwrap();
+    let recovered = worker
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
+        .unwrap();
     assert_eq!(recovered, expected_diagnostics());
 
     let repeat_error = worker
-        .lint(ast_archive.as_slice(), None, Some(r#"{"limit":3}"#))
+        .lint(
+            ast_archive.as_slice(),
+            Some(morphology_archive.as_slice()),
+            &active_rules_foo(),
+        )
         .err()
         .unwrap();
     assert!(
         matches!(repeat_error, PluginHostError::FuelExhausted { .. }),
         "got {repeat_error:?}"
     );
-    let recovered_again = worker.lint(ast_archive.as_slice(), None, None).unwrap();
+    let recovered_again = worker
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
+        .unwrap();
     assert_eq!(recovered_again, expected_diagnostics());
 }
 
@@ -1092,7 +1218,7 @@ fn compiled_plugin_is_send_sync_and_reused_concurrently() {
     assert_send_sync::<PluginWorker>();
 
     let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
-    spec.expected_entries = Some(1);
+    spec.expected_entries = Some(2);
     spec.stateful_global = true;
     let wat = build_wat(&spec);
     let plugin = Arc::new(CompiledPlugin::from_bytes(wat.as_bytes()).unwrap());
@@ -1107,7 +1233,11 @@ fn compiled_plugin_is_send_sync_and_reused_concurrently() {
             let mut worker = PluginWorker::new(Arc::clone(&plugin));
             let mut outputs = Vec::new();
             for _ in 0..10 {
-                outputs.push(worker.lint(ast_bytes.as_slice(), None, None).unwrap());
+                outputs.push(
+                    worker
+                        .lint(ast_bytes.as_slice(), None, &active_rules_foo())
+                        .unwrap(),
+                );
             }
             outputs
         }));
@@ -1127,7 +1257,7 @@ fn compiled_plugin_is_send_sync_and_reused_concurrently() {
 #[test]
 fn pooling_and_on_demand_modes_have_identical_behavior() {
     let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
-    spec.expected_entries = Some(1);
+    spec.expected_entries = Some(2);
     spec.stateful_global = true;
     let wat = build_wat(&spec);
     let limits = SandboxLimits::default();
@@ -1147,8 +1277,12 @@ fn pooling_and_on_demand_modes_have_identical_behavior() {
     assert_eq!(pooling.metadata(), on_demand.metadata());
 
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
-    let pooling_diagnostics = pooling.lint(ast_archive.as_slice(), None, None).unwrap();
-    let on_demand_diagnostics = on_demand.lint(ast_archive.as_slice(), None, None).unwrap();
+    let pooling_diagnostics = pooling
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
+        .unwrap();
+    let on_demand_diagnostics = on_demand
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
+        .unwrap();
     assert_eq!(pooling_diagnostics, expected_diagnostics());
     assert_eq!(pooling_diagnostics, on_demand_diagnostics);
 }
@@ -1156,7 +1290,7 @@ fn pooling_and_on_demand_modes_have_identical_behavior() {
 #[test]
 fn morphology_requires_explicit_language_applicability() {
     let mut universal = canonical_meta();
-    universal.applicability = WireApplicability::Universal;
+    universal.rules.get_mut(0).unwrap().applicability = WireApplicability::Universal;
     let error = compiled(&GuestSpec::new(&universal, &canonical_response()))
         .err()
         .unwrap();
@@ -1178,7 +1312,8 @@ fn morphology_requires_explicit_language_applicability() {
     }
 
     let mut empty_languages = canonical_meta();
-    empty_languages.applicability = WireApplicability::Languages(Vec::new());
+    empty_languages.rules.get_mut(0).unwrap().applicability =
+        WireApplicability::Languages(Vec::new());
     let error = compiled(&GuestSpec::new(&empty_languages, &canonical_response()))
         .err()
         .unwrap();
@@ -1196,7 +1331,7 @@ fn invalid_diagnostic_rule_id_is_rejected() {
     spoofed.diagnostics[0].rule_id = String::from("acme/spoofed");
     let plugin = compiled(&GuestSpec::new(&canonical_meta(), &spoofed)).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     assert!(
@@ -1208,7 +1343,7 @@ fn invalid_diagnostic_rule_id_is_rejected() {
     empty.diagnostics[0].rule_id = String::new();
     let plugin = compiled(&GuestSpec::new(&canonical_meta(), &empty)).unwrap();
     let error = plugin
-        .lint(ast_archive.as_slice(), None, None)
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
         .err()
         .unwrap();
     assert!(
@@ -1259,7 +1394,7 @@ fn invalid_diagnostic_and_fix_spans_are_rejected() {
         let response = response_with(diagnostic);
         let plugin = compiled(&GuestSpec::new(&canonical_meta(), &response)).unwrap();
         let error = plugin
-            .lint(ast_archive.as_slice(), None, None)
+            .lint(ast_archive.as_slice(), None, &active_rules_foo())
             .err()
             .unwrap();
         assert!(
@@ -1283,7 +1418,7 @@ fn invalid_diagnostic_and_fix_spans_are_rejected() {
         let response = response_with(diagnostic);
         let plugin = compiled(&GuestSpec::new(&canonical_meta(), &response)).unwrap();
         let error = plugin
-            .lint(utf8_archive.as_slice(), None, None)
+            .lint(utf8_archive.as_slice(), None, &active_rules_foo())
             .err()
             .unwrap();
         assert!(
@@ -1296,7 +1431,7 @@ fn invalid_diagnostic_and_fix_spans_are_rejected() {
 #[test]
 fn pooling_semaphore_serializes_concurrency_beyond_pool_slots() {
     let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
-    spec.expected_entries = Some(1);
+    spec.expected_entries = Some(2);
     spec.stateful_global = true;
     let wat = build_wat(&spec);
     let plugin = Arc::new(
@@ -1318,7 +1453,9 @@ fn pooling_semaphore_serializes_concurrency_beyond_pool_slots() {
         let ast_bytes = Arc::clone(&ast_bytes);
         handles.push(std::thread::spawn(move || {
             for _ in 0..5 {
-                let diagnostics = plugin.lint(ast_bytes.as_slice(), None, None).unwrap();
+                let diagnostics = plugin
+                    .lint(ast_bytes.as_slice(), None, &active_rules_foo())
+                    .unwrap();
                 assert_eq!(diagnostics, expected_diagnostics());
             }
         }));
@@ -1345,13 +1482,19 @@ fn shared_epoch_ticker_isolates_timed_out_call_from_healthy_calls() {
     let plugin = Arc::new(CompiledPlugin::from_bytes_with_limits(wat.as_bytes(), limits).unwrap());
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
     let ast_bytes: Arc<Vec<u8>> = Arc::new(ast_archive.as_slice().to_vec());
+    let morphology_archive = Arc::new(empty_morphology_archive().as_slice().to_vec());
     let infinite_done = Arc::new(AtomicBool::new(false));
 
     let infinite_plugin = Arc::clone(&plugin);
     let infinite_ast = Arc::clone(&ast_bytes);
+    let infinite_morphology = Arc::clone(&morphology_archive);
     let infinite_done_flag = Arc::clone(&infinite_done);
     let infinite_handle = std::thread::spawn(move || {
-        let result = infinite_plugin.lint(infinite_ast.as_slice(), None, Some("{}"));
+        let result = infinite_plugin.lint(
+            infinite_ast.as_slice(),
+            Some(infinite_morphology.as_slice()),
+            &active_rules_foo(),
+        );
         infinite_done_flag.store(true, Ordering::SeqCst);
         result
     });
@@ -1366,7 +1509,7 @@ fn shared_epoch_ticker_isolates_timed_out_call_from_healthy_calls() {
             let mut completed = 0usize;
             while !done.load(Ordering::SeqCst) || completed < 3 {
                 let diagnostics = plugin
-                    .lint(ast.as_slice(), None, None)
+                    .lint(ast.as_slice(), None, &active_rules_foo())
                     .expect("healthy concurrent lint must not be interrupted");
                 assert_eq!(diagnostics, expected_diagnostics());
                 completed += 1;
@@ -1395,7 +1538,9 @@ fn sequential_timed_calls_reuse_shared_ticker_and_leave_no_thread() {
     let plugin = CompiledPlugin::from_bytes_with_limits(wat.as_bytes(), limits).unwrap();
     let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
     for _ in 0..10 {
-        let diagnostics = plugin.lint(ast_archive.as_slice(), None, None).unwrap();
+        let diagnostics = plugin
+            .lint(ast_archive.as_slice(), None, &active_rules_foo())
+            .unwrap();
         assert_eq!(diagnostics, expected_diagnostics());
     }
     let state = plugin.inner.epoch_ticker.state.lock().unwrap();
@@ -1404,15 +1549,218 @@ fn sequential_timed_calls_reuse_shared_ticker_and_leave_no_thread() {
 }
 
 #[test]
-fn metadata_rejects_control_characters_in_rule_id() {
-    let mut meta = canonical_meta();
-    meta.rule_id = String::from("acme/bad\x1b[31m");
-    let spec = GuestSpec::new(&meta, &canonical_response());
-    let wat = build_wat(&spec);
-    match CompiledPlugin::from_bytes(wat.as_bytes()).err() {
-        Some(PluginHostError::InvalidDiagnostic(message)) => {
+fn metadata_rejects_invalid_rule_ids_and_empty_or_duplicate_packs() {
+    let mut control = canonical_meta();
+    control.rules.get_mut(0).unwrap().rule_id = String::from("acme/bad\x1b[31m");
+    match compiled(&GuestSpec::new(&control, &canonical_response())).err() {
+        Some(PluginHostError::InvalidMetadata(message)) => {
             assert!(message.contains("control characters"), "{message}");
         }
-        other => panic!("expected InvalidDiagnostic, got {other:?}"),
+        other => panic!("expected InvalidMetadata, got {other:?}"),
     }
+
+    let mut empty_id = canonical_meta();
+    empty_id.rules.get_mut(0).unwrap().rule_id = String::from("   ");
+    assert!(matches!(
+        compiled(&GuestSpec::new(&empty_id, &canonical_response())).err(),
+        Some(PluginHostError::InvalidMetadata(_))
+    ));
+
+    let empty_pack = PluginMetaV1 {
+        plugin_version: String::from("1.0.0"),
+        rules: Vec::new(),
+    };
+    assert!(matches!(
+        compiled(&GuestSpec::new(&empty_pack, &canonical_response())).err(),
+        Some(PluginHostError::InvalidMetadata(_))
+    ));
+
+    let mut duplicate = canonical_meta();
+    duplicate.rules.push(canonical_rule());
+    match compiled(&GuestSpec::new(&duplicate, &canonical_response())).err() {
+        Some(PluginHostError::InvalidMetadata(message)) => {
+            assert!(message.contains("duplicate"), "{message}");
+        }
+        other => panic!("expected InvalidMetadata, got {other:?}"),
+    }
+}
+
+#[test]
+fn multi_rule_pack_metadata_accepts_mixed_universal_and_morphology_rules() {
+    let mut meta = canonical_meta();
+    meta.rules.insert(
+        0,
+        WireRuleMeta {
+            rule_id: String::from("acme/universal"),
+            description: String::from("Universal"),
+            default_severity: WireSeverity::Info,
+            default_enabled: false,
+            requires_interfaces: vec![InterfaceRequirement {
+                name: String::from(IFACE_AST_CORE),
+                major: AST_CORE_MAJOR,
+                minor: AST_CORE_MINOR,
+            }],
+            node_kinds: vec![NodeKind::TEXT],
+            applicability: WireApplicability::Universal,
+        },
+    );
+    let plugin = compiled(&GuestSpec::new(&meta, &canonical_response())).unwrap();
+    let metadata = plugin.metadata();
+    assert_eq!(metadata.plugin_version, "1.2.3");
+    assert_eq!(metadata.rules.len(), 2);
+    let universal = metadata.rule("acme/universal").unwrap();
+    assert!(!universal.default_enabled);
+    assert!(!universal.needs_morphology());
+    assert_eq!(universal.applicability, Applicability::Neutral);
+    let scoped = metadata.rule("acme/no-foo").unwrap();
+    assert!(scoped.default_enabled);
+    assert!(scoped.needs_morphology());
+    assert_eq!(
+        scoped.applicability,
+        Applicability::Languages(vec![Lang::JA])
+    );
+}
+
+#[test]
+fn disabled_in_pack_rule_diagnostic_is_rejected() {
+    let mut meta = canonical_meta();
+    meta.rules.push(WireRuleMeta {
+        rule_id: String::from("acme/disabled"),
+        description: String::from("Disabled"),
+        default_severity: WireSeverity::Warning,
+        default_enabled: false,
+        requires_interfaces: vec![InterfaceRequirement {
+            name: String::from(IFACE_AST_CORE),
+            major: AST_CORE_MAJOR,
+            minor: AST_CORE_MINOR,
+        }],
+        node_kinds: vec![NodeKind::TEXT],
+        applicability: WireApplicability::Universal,
+    });
+    let mut response = canonical_response();
+    response.diagnostics.get_mut(0).unwrap().rule_id = String::from("acme/disabled");
+    let plugin = compiled(&GuestSpec::new(&meta, &response)).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, PluginHostError::InvalidDiagnostic(_)),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn forward_compatible_extra_directory_entries_are_ignored() {
+    let meta = canonical_meta();
+    let response = canonical_response();
+    let mut builder = InterfaceDirectoryBuilder::new();
+    builder
+        .add(
+            IFACE_PLUGIN_META,
+            PLUGIN_META_MAJOR,
+            0,
+            tzlint_abi::to_archive_meta(&meta).unwrap().as_slice(),
+        )
+        .unwrap()
+        .add("future-meta", 9, 9, b"future-meta-payload")
+        .unwrap();
+    let meta_dir = builder.finish_aligned().unwrap();
+
+    let mut builder = InterfaceDirectoryBuilder::new();
+    builder
+        .add(
+            IFACE_LINT_RESPONSE,
+            LINT_RESPONSE_MAJOR,
+            0,
+            tzlint_abi::to_archive_response(&response)
+                .unwrap()
+                .as_slice(),
+        )
+        .unwrap()
+        .add("future-resp", 9, 9, b"future-resp-payload")
+        .unwrap();
+    let response_dir = builder.finish_aligned().unwrap();
+
+    let mut spec = GuestSpec::new(&meta, &response);
+    spec.meta_bytes = meta_dir.as_slice().to_vec();
+    spec.response_bytes = response_dir.as_slice().to_vec();
+    let plugin = compiled(&spec).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let diagnostics = plugin
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
+        .unwrap();
+    assert_eq!(diagnostics, expected_diagnostics());
+}
+
+#[test]
+fn host_morphology_gate_omits_morphology_for_non_morphology_active_rules() {
+    let mut meta = canonical_meta();
+    let rule = meta.rules.get_mut(0).unwrap();
+    rule.requires_interfaces = vec![InterfaceRequirement {
+        name: String::from(IFACE_AST_CORE),
+        major: AST_CORE_MAJOR,
+        minor: AST_CORE_MINOR,
+    }];
+    rule.applicability = WireApplicability::Universal;
+    let mut spec = GuestSpec::new(&meta, &canonical_response());
+    // Must be exactly ast-core + run-config: no morphology interface even though a
+    // morphology archive is passed and the guest would trap on a third entry.
+    spec.expected_entries = Some(2);
+    let plugin = compiled(&spec).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let morphology_archive = empty_morphology_archive();
+    let diagnostics = plugin
+        .lint(
+            ast_archive.as_slice(),
+            Some(morphology_archive.as_slice()),
+            &active_rules_foo(),
+        )
+        .unwrap();
+    assert_eq!(diagnostics, expected_diagnostics());
+}
+
+#[test]
+fn empty_active_rules_and_unknown_active_rules_short_circuit() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.lint = LintBehavior::Trap;
+    let plugin = compiled(&spec).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    // Empty active rules never instantiate the guest, so the trap never fires.
+    let diagnostics = plugin.lint(ast_archive.as_slice(), None, &[]).unwrap();
+    assert!(diagnostics.is_empty());
+
+    // An active rule id not present in the pack fails before calling the guest as well.
+    let unknown = vec![ActiveRuleConfig {
+        rule_id: String::from("acme/unknown"),
+        severity: WireSeverity::Error,
+        options_json: None,
+    }];
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, &unknown)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, PluginHostError::InvalidDiagnostic(_)),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn active_rule_severity_overrides_guest_diagnostic_severity() {
+    let plugin = compiled(&GuestSpec::new(&canonical_meta(), &canonical_response())).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let active = vec![ActiveRuleConfig {
+        rule_id: String::from("acme/no-foo"),
+        severity: WireSeverity::Error,
+        options_json: None,
+    }];
+    let diagnostics = plugin.lint(ast_archive.as_slice(), None, &active).unwrap();
+    assert_eq!(diagnostics.len(), 4);
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity == Severity::Error)
+    );
 }

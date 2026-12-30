@@ -27,9 +27,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use tzlint_abi::{
-    AST_CORE_MAJOR, AlignedVec, DIR_ENTRY_SIZE, DIR_HEADER_SIZE, IFACE_AST_CORE,
-    InterfaceRequirement, PluginMetaV1, WireApplicability, WireSeverity, pack_ptr_len,
-    to_archive_meta, to_archive_response,
+    AST_CORE_MAJOR, AST_CORE_MINOR, ActiveRuleConfig, AlignedVec, DIR_ENTRY_SIZE, DIR_HEADER_SIZE,
+    IFACE_AST_CORE, InterfaceRequirement, PluginMetaV1, WireApplicability, WireRuleMeta,
+    WireSeverity, encode_meta_directory, encode_response_directory, pack_ptr_len,
 };
 use tzlint_ast::{ArchivedAst, Ast, Node, NodeId, NodeKind, OptionNodeId, Span, to_archive};
 use tzlint_pdk::guest::diagnostics_to_wire;
@@ -418,19 +418,22 @@ fn wat_data(bytes: &[u8]) -> String {
 
 fn build_meta_archive() -> Result<AlignedVec, String> {
     let meta = PluginMetaV1 {
-        rule_id: String::from(RULE_ID),
-        description: String::from("Benchmark heading span rule"),
-        default_severity: WireSeverity::Warning,
-        requires_interfaces: vec![InterfaceRequirement {
-            name: String::from(IFACE_AST_CORE),
-            major: AST_CORE_MAJOR,
-            minor: 0,
-        }],
-        node_kinds: vec![NodeKind::HEADING],
-        applicability: WireApplicability::Universal,
         plugin_version: String::from("0.1.0"),
+        rules: vec![WireRuleMeta {
+            rule_id: String::from(RULE_ID),
+            description: String::from("Benchmark heading span rule"),
+            default_severity: WireSeverity::Warning,
+            default_enabled: true,
+            requires_interfaces: vec![InterfaceRequirement {
+                name: String::from(IFACE_AST_CORE),
+                major: AST_CORE_MAJOR,
+                minor: AST_CORE_MINOR,
+            }],
+            node_kinds: vec![NodeKind::HEADING],
+            applicability: WireApplicability::Universal,
+        }],
     };
-    to_archive_meta(&meta).map_err(|error| format!("meta archive: {error}"))
+    encode_meta_directory(&meta).map_err(|error| format!("meta archive: {error}"))
 }
 
 struct GuestSpec<'a> {
@@ -457,9 +460,11 @@ fn build_guest_wat(spec: &GuestSpec<'_>) -> Result<String, String> {
     let heap_start_u32 =
         u32::try_from(heap_start).map_err(|_| String::from("heap start exceeds u32"))?;
 
-    let directory_bytes = DIR_HEADER_SIZE
-        .checked_add(DIR_ENTRY_SIZE)
+    let directory_bytes = DIR_ENTRY_SIZE
+        .checked_mul(2)
+        .and_then(|entries| DIR_HEADER_SIZE.checked_add(entries))
         .and_then(|size| size.checked_add(spec.fixture.archive.len()))
+        .and_then(|size| size.checked_add(512))
         .ok_or_else(|| String::from("directory size overflow"))?;
     let needed = heap_start
         .checked_add(directory_bytes)
@@ -509,12 +514,12 @@ fn build_guest_wat(spec: &GuestSpec<'_>) -> Result<String, String> {
          \x20   (local $state i32)\n\
          \x20   (if\n\
          \x20     (i32.or\n\
-         \x20       (i32.lt_u (local.get $dir_len) (i32.const 48))\n\
+         \x20       (i32.lt_u (local.get $dir_len) (i32.const 80))\n\
          \x20       (i32.or\n\
          \x20         (i32.ne (i32.load (local.get $dir_ptr)) (i32.const 0x444c5a54))\n\
          \x20         (i32.or\n\
          \x20           (i32.ne (i32.load offset=4 (local.get $dir_ptr)) (i32.const 1))\n\
-         \x20           (i32.ne (i32.load offset=8 (local.get $dir_ptr)) (i32.const 1)))))\n\
+         \x20           (i32.ne (i32.load offset=8 (local.get $dir_ptr)) (i32.const 2)))))\n\
          \x20     (then unreachable))\n\
          \x20   (local.set $entry_ptr (i32.add (local.get $dir_ptr) (i32.const 16)))\n\
          \x20   (if (i64.ne (i64.load (local.get $entry_ptr)) (i64.const 0x65726f632d747361))\n\
@@ -629,8 +634,8 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
 
     let meta_bytes = build_meta_archive()?;
     let response = diagnostics_to_wire(native_diagnostics.clone());
-    let response_bytes =
-        to_archive_response(&response).map_err(|error| format!("response archive: {error}"))?;
+    let response_bytes = encode_response_directory(&response)
+        .map_err(|error| format!("response archive: {error}"))?;
     let expected_nodes =
         u32::try_from(fixture.nodes).map_err(|_| String::from("fixture node count exceeds u32"))?;
     let wat = build_guest_wat(&GuestSpec {
@@ -659,20 +664,25 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
         ));
     }
     let mut worker: PluginWorker = pooling.new_worker();
+    let active_rules = [ActiveRuleConfig {
+        rule_id: String::from(RULE_ID),
+        severity: WireSeverity::Warning,
+        options_json: None,
+    }];
 
     let archive_bytes = fixture.archive.as_slice();
     let cold_check = CompiledPlugin::from_bytes(wat.as_bytes())
         .map_err(|error| format!("cold compile check: {error}"))?
-        .lint(archive_bytes, None, None)
+        .lint(archive_bytes, None, &active_rules)
         .map_err(|error| format!("cold lint check: {error}"))?;
     let on_demand_check = on_demand
-        .lint(archive_bytes, None, None)
+        .lint(archive_bytes, None, &active_rules)
         .map_err(|error| format!("on-demand lint check: {error}"))?;
     let pooled_check = pooling
-        .lint(archive_bytes, None, None)
+        .lint(archive_bytes, None, &active_rules)
         .map_err(|error| format!("pooled lint check: {error}"))?;
     let worker_check = worker
-        .lint(archive_bytes, None, None)
+        .lint(archive_bytes, None, &active_rules)
         .map_err(|error| format!("worker lint check: {error}"))?;
 
     for (label, diagnostics) in [
@@ -699,13 +709,18 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
     let cold_stats = measure_us(COLD_WARMUP, COLD_ITERATIONS, "cold compile", || {
         let plugin = CompiledPlugin::from_bytes(wat.as_bytes())
             .map_err(|error| format!("cold compile: {error}"))?;
-        black_box(plugin.metadata().rule_id.as_str());
+        black_box(
+            plugin
+                .metadata()
+                .rule(RULE_ID)
+                .map(|rule| rule.rule_id.as_str()),
+        );
         Ok(())
     })?;
 
     let on_demand_stats = measure_us(LINT_WARMUP, LINT_ITERATIONS, "on-demand", || {
         let diagnostics = on_demand
-            .lint(archive_bytes, None, None)
+            .lint(archive_bytes, None, &active_rules)
             .map_err(|error| format!("on-demand lint: {error}"))?;
         black_box(diagnostics.len());
         Ok(())
@@ -713,7 +728,7 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
 
     let pooled_stats = measure_us(LINT_WARMUP, LINT_ITERATIONS, "pooled", || {
         let diagnostics = pooling
-            .lint(archive_bytes, None, None)
+            .lint(archive_bytes, None, &active_rules)
             .map_err(|error| format!("pooled lint: {error}"))?;
         black_box(diagnostics.len());
         Ok(())
@@ -721,7 +736,7 @@ fn run_fixture(fixture: &Fixture) -> Result<(), String> {
 
     let worker_stats = measure_us(LINT_WARMUP, LINT_ITERATIONS, "worker", || {
         let diagnostics = worker
-            .lint(archive_bytes, None, None)
+            .lint(archive_bytes, None, &active_rules)
             .map_err(|error| format!("worker lint: {error}"))?;
         black_box(diagnostics.len());
         Ok(())

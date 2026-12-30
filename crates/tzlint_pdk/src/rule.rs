@@ -96,6 +96,7 @@ pub struct Context<'ast> {
     ast: &'ast ArchivedAst,
     morphology: Option<&'ast ArchivedMorphologyV1>,
     doc_index: Option<&'ast DocIndex>,
+    rule_options_json: Option<&'ast str>,
     rule_id: RuleId,
     severity: Severity,
     diagnostics: Vec<Diagnostic>,
@@ -110,6 +111,7 @@ impl<'ast> Context<'ast> {
             ast,
             morphology: None,
             doc_index: None,
+            rule_options_json: None,
             rule_id,
             severity,
             diagnostics: Vec::new(),
@@ -134,6 +136,20 @@ impl<'ast> Context<'ast> {
     pub fn with_doc_index(mut self, index: &'ast DocIndex) -> Self {
         self.doc_index = Some(index);
         self
+    }
+
+    /// Attach the configured rule-options JSON text for this rule (consumed builder-style by the
+    /// guest runner). Rules that did not receive options see
+    /// [`rule_options_json`](Self::rule_options_json) as `None`.
+    #[must_use]
+    pub fn with_rule_options_json(mut self, options_json: &'ast str) -> Self {
+        self.rule_options_json = Some(options_json);
+        self
+    }
+
+    /// The configured rule-options JSON text for this rule, when the host supplied options.
+    pub fn rule_options_json(&self) -> Option<&'ast str> {
+        self.rule_options_json
     }
 
     /// The shared document index for this file, when the engine attached one.
@@ -243,7 +259,17 @@ mod tests {
         let cx = Context::new(ast, "r".into(), Severity::Warning);
         assert!(cx.morphology().is_none());
         assert!(cx.doc_index().is_none());
+        assert!(cx.rule_options_json().is_none());
         assert_eq!(cx.tokens_of(NodeId(0)).count(), 0);
+    }
+
+    #[test]
+    fn context_with_rule_options_json_exposes_the_configured_text() {
+        let bytes = tzlint_ast::to_archive(&sample_ast()).unwrap();
+        let ast = tzlint_ast::access(&bytes).unwrap();
+        let cx = Context::new(ast, "r".into(), Severity::Warning)
+            .with_rule_options_json(r#"{"word":"TODO"}"#);
+        assert_eq!(cx.rule_options_json(), Some(r#"{"word":"TODO"}"#));
     }
 
     #[test]

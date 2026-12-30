@@ -1,8 +1,9 @@
 # Conformance plugin fixture
 
 First-party Rust guest plugin used by `crates/tzlint_plugin_host/tests/conformance.rs`.
-It implements `conformance/no-forbidden-word`, reports each `FIXME` in a `TEXT` node as a
-warning with an absolute byte span, and suggests replacing it with `FIXED`.
+It is a two-rule pack: `conformance/no-forbidden-word` (options-aware, reports each
+`FIXME` by default and suggests replacing it with `FIXED`) and `conformance/no-triple-bang`
+(disabled by default, reports `!!!` and suggests replacing it with `!`).
 
 This crate is excluded from the workspace so it can be built directly for
 `wasm32-unknown-unknown` without pulling the workspace's native dependencies into the guest.

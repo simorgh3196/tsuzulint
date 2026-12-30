@@ -26,8 +26,12 @@ pub const DIR_NAME_LEN: usize = 16;
 pub const IFACE_AST_CORE: &str = "ast-core";
 /// Well-known interface name for the `MorphologyV1` payload.
 pub const IFACE_MORPHOLOGY: &str = "morphology";
-/// Well-known interface name for plugin rule-options payloads.
-pub const IFACE_RULE_OPTIONS: &str = "rule-options";
+/// Well-known interface name for the active-rule run configuration payload.
+pub const IFACE_RUN_CONFIG: &str = "run-config";
+/// Well-known interface name for the plugin metadata payload.
+pub const IFACE_PLUGIN_META: &str = "plugin-meta";
+/// Well-known interface name for the lint response payload.
+pub const IFACE_LINT_RESPONSE: &str = "lint-response";
 
 // Compile-time guards for the fixed on-disk layout constants.
 const _: () = {
@@ -464,7 +468,7 @@ mod tests {
             .unwrap()
             .add(IFACE_MORPHOLOGY, 1, 2, b"morphology-payload")
             .unwrap()
-            .add(IFACE_RULE_OPTIONS, 0, 1, &[])
+            .add(IFACE_RUN_CONFIG, 0, 1, &[])
             .unwrap();
         builder.finish().unwrap()
     }
@@ -489,7 +493,7 @@ mod tests {
         let (_, payload) = view.find(IFACE_MORPHOLOGY).unwrap();
         assert_eq!(payload, b"morphology-payload");
 
-        let (_, payload) = view.find(IFACE_RULE_OPTIONS).unwrap();
+        let (_, payload) = view.find(IFACE_RUN_CONFIG).unwrap();
         assert!(payload.is_empty());
         assert!(view.find("missing").is_none());
     }
@@ -669,8 +673,8 @@ mod tests {
             // entry 1: "morphology" 1.2 off=128 len=18
             109, 111, 114, 112, 104, 111, 108, 111, 103, 121, 0, 0, 0, 0, 0, 0,
             1, 0, 2, 0, 128, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0,
-            // entry 2: "rule-options" 0.1 off=160 len=0
-            114, 117, 108, 101, 45, 111, 112, 116, 105, 111, 110, 115, 0, 0, 0, 0,
+            // entry 2: "run-config" 0.1 off=160 len=0
+            114, 117, 110, 45, 99, 111, 110, 102, 105, 103, 0, 0, 0, 0, 0, 0,
             0, 0, 1, 0, 160, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             // payload 0 at 112: "AST" + 13 zero padding bytes
             65, 83, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,

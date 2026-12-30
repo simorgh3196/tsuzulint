@@ -12,20 +12,40 @@
 
 use core::fmt;
 
+use rkyv::util::AlignedVec;
+
 use tzlint_ast::ArchivedAst;
 use tzlint_ast::morphology::ArchivedMorphologyV1;
 
 use crate::dir::{
-    DirError, IFACE_AST_CORE, IFACE_MORPHOLOGY, IFACE_RULE_OPTIONS, InterfaceDirView,
+    DirError, IFACE_AST_CORE, IFACE_LINT_RESPONSE, IFACE_MORPHOLOGY, IFACE_PLUGIN_META,
+    IFACE_RUN_CONFIG, InterfaceDirView, InterfaceDirectoryBuilder,
 };
-use crate::wire::{AbiError, ArchivedLintResponseV1, ArchivedPluginMetaV1};
+use crate::wire::{
+    AbiError, ArchivedLintResponseV1, ArchivedPluginMetaV1, ArchivedRunConfigV1, LintResponseV1,
+    PluginMetaV1,
+};
 
 /// Major version of the frozen `AstCoreV1` interface.
 pub const AST_CORE_MAJOR: u16 = 1;
+/// Minor version of the frozen `AstCoreV1` interface.
+pub const AST_CORE_MINOR: u16 = 0;
 /// Major version of the `MorphologyV1` interface.
 pub const MORPHOLOGY_MAJOR: u16 = 1;
-/// Major version of the rule-options JSON interface.
-pub const RULE_OPTIONS_MAJOR: u16 = 1;
+/// Minor version of the `MorphologyV1` interface.
+pub const MORPHOLOGY_MINOR: u16 = 0;
+/// Major version of the run-configuration interface.
+pub const RUN_CONFIG_MAJOR: u16 = 1;
+/// Minor version of the run-configuration interface.
+pub const RUN_CONFIG_MINOR: u16 = 0;
+/// Major version of the plugin-metadata interface.
+pub const PLUGIN_META_MAJOR: u16 = 1;
+/// Minor version of the plugin-metadata interface.
+pub const PLUGIN_META_MINOR: u16 = 0;
+/// Major version of the lint-response interface.
+pub const LINT_RESPONSE_MAJOR: u16 = 1;
+/// Minor version of the lint-response interface.
+pub const LINT_RESPONSE_MINOR: u16 = 0;
 
 /// Errors produced by the checked plugin-boundary readers.
 #[derive(Debug)]
@@ -149,9 +169,52 @@ pub fn read_untrusted_meta(bytes: &[u8]) -> Result<&ArchivedPluginMetaV1, Bounda
     crate::wire::access_meta(bytes).map_err(BoundaryError::Abi)
 }
 
+/// Checked read of a run configuration from untrusted bytes.
+pub fn read_untrusted_run_config(bytes: &[u8]) -> Result<&ArchivedRunConfigV1, BoundaryError> {
+    crate::wire::access_run_config(bytes).map_err(BoundaryError::Abi)
+}
+
 /// Checked read of a lint response from untrusted bytes.
 pub fn read_untrusted_response(bytes: &[u8]) -> Result<&ArchivedLintResponseV1, BoundaryError> {
     crate::wire::access_response(bytes).map_err(BoundaryError::Abi)
+}
+
+/// Encode plugin metadata into a symmetric `"TZLD"` interface directory carrying the
+/// `plugin-meta` interface.
+///
+/// # Errors
+///
+/// Returns [`BoundaryError`] if the metadata archive cannot be serialized or the directory
+/// cannot be constructed.
+pub fn encode_meta_directory(meta: &PluginMetaV1) -> Result<AlignedVec, BoundaryError> {
+    let payload = crate::wire::to_archive_meta(meta)?;
+    let mut builder = InterfaceDirectoryBuilder::new();
+    builder.add(
+        IFACE_PLUGIN_META,
+        PLUGIN_META_MAJOR,
+        PLUGIN_META_MINOR,
+        payload.as_slice(),
+    )?;
+    Ok(builder.finish_aligned()?)
+}
+
+/// Encode a lint response into a symmetric `"TZLD"` interface directory carrying the
+/// `lint-response` interface.
+///
+/// # Errors
+///
+/// Returns [`BoundaryError`] if the response archive cannot be serialized or the directory
+/// cannot be constructed.
+pub fn encode_response_directory(response: &LintResponseV1) -> Result<AlignedVec, BoundaryError> {
+    let payload = crate::wire::to_archive_response(response)?;
+    let mut builder = InterfaceDirectoryBuilder::new();
+    builder.add(
+        IFACE_LINT_RESPONSE,
+        LINT_RESPONSE_MAJOR,
+        LINT_RESPONSE_MINOR,
+        payload.as_slice(),
+    )?;
+    Ok(builder.finish_aligned()?)
 }
 
 /// Checked read of an `AstCoreV1` archive from untrusted bytes.
@@ -193,20 +256,46 @@ impl<'a> InterfaceDirView<'a> {
         read_untrusted_morphology(payload).map(Some)
     }
 
-    /// Read the optional `rule-options` payload as validated UTF-8 JSON text.
-    pub fn rule_options_json(&self) -> Result<Option<&'a str>, BoundaryError> {
-        let Some((entry, payload)) = self.find(IFACE_RULE_OPTIONS) else {
+    /// Read the optional `run-config` payload with checked validation.
+    pub fn run_config_checked(&self) -> Result<Option<&'a ArchivedRunConfigV1>, BoundaryError> {
+        let Some((entry, payload)) = self.find(IFACE_RUN_CONFIG) else {
             return Ok(None);
         };
         check_major(
-            IFACE_RULE_OPTIONS,
+            IFACE_RUN_CONFIG,
             entry.ver_major,
             entry.ver_minor,
-            RULE_OPTIONS_MAJOR,
+            RUN_CONFIG_MAJOR,
         )?;
-        core::str::from_utf8(payload)
-            .map(Some)
-            .map_err(|_| BoundaryError::InvalidUtf8)
+        read_untrusted_run_config(payload).map(Some)
+    }
+
+    /// Read the required `plugin-meta` payload with checked validation.
+    pub fn plugin_meta_checked(&self) -> Result<&'a ArchivedPluginMetaV1, BoundaryError> {
+        let (entry, payload) = self
+            .find(IFACE_PLUGIN_META)
+            .ok_or(BoundaryError::MissingInterface(IFACE_PLUGIN_META))?;
+        check_major(
+            IFACE_PLUGIN_META,
+            entry.ver_major,
+            entry.ver_minor,
+            PLUGIN_META_MAJOR,
+        )?;
+        read_untrusted_meta(payload)
+    }
+
+    /// Read the required `lint-response` payload with checked validation.
+    pub fn lint_response_checked(&self) -> Result<&'a ArchivedLintResponseV1, BoundaryError> {
+        let (entry, payload) = self
+            .find(IFACE_LINT_RESPONSE)
+            .ok_or(BoundaryError::MissingInterface(IFACE_LINT_RESPONSE))?;
+        check_major(
+            IFACE_LINT_RESPONSE,
+            entry.ver_major,
+            entry.ver_minor,
+            LINT_RESPONSE_MAJOR,
+        )?;
+        read_untrusted_response(payload)
     }
 
     /// Read the host-written `ast-core` payload without re-running bytecheck.
@@ -429,34 +518,150 @@ mod tests {
     }
 
     #[test]
-    fn rule_options_json_validates_utf8_and_versions() {
-        let valid = directory_with(IFACE_RULE_OPTIONS, 1, 3, br#"{"x":1}"#);
-        let view = InterfaceDirView::parse(valid.as_slice()).unwrap();
-        assert_eq!(view.rule_options_json().unwrap(), Some(r#"{"x":1}"#));
+    fn run_config_checked_validates_archive_and_versions() {
+        use crate::wire::{ActiveRuleConfig, RunConfigV1, WireSeverity, to_archive_run_config};
 
-        let invalid = directory_with(IFACE_RULE_OPTIONS, 1, 0, &[0xFF, 0xFE]);
+        let config = RunConfigV1 {
+            active_rules: vec![ActiveRuleConfig {
+                rule_id: String::from("acme/no-foo"),
+                severity: WireSeverity::Warning,
+                options_json: Some(String::from(r#"{"x":1}"#)),
+            }],
+        };
+        let payload = to_archive_run_config(&config).unwrap();
+        let valid = directory_with(IFACE_RUN_CONFIG, RUN_CONFIG_MAJOR, 0, payload.as_slice());
+        let view = InterfaceDirView::parse(valid.as_slice()).unwrap();
+        let archived = view.run_config_checked().unwrap().unwrap();
+        assert_eq!(archived.active_rules.len(), 1);
+        assert_eq!(
+            archived.active_rules.first().unwrap().rule_id.as_ref(),
+            "acme/no-foo"
+        );
+
+        let invalid = directory_with(IFACE_RUN_CONFIG, RUN_CONFIG_MAJOR, 0, &[0xFF, 0xFE]);
         let view = InterfaceDirView::parse(invalid.as_slice()).unwrap();
         assert!(matches!(
-            expect_err(view.rule_options_json()),
-            BoundaryError::InvalidUtf8
+            expect_err(view.run_config_checked()),
+            BoundaryError::Abi(_)
         ));
 
-        let incompatible = directory_with(IFACE_RULE_OPTIONS, 2, 5, b"{}");
+        let incompatible = directory_with(IFACE_RUN_CONFIG, 2, 5, payload.as_slice());
         let view = InterfaceDirView::parse(incompatible.as_slice()).unwrap();
-        match expect_err(view.rule_options_json()) {
+        match expect_err(view.run_config_checked()) {
             BoundaryError::IncompatibleInterfaceVersion {
                 name,
                 expected_major,
                 found_major,
                 found_minor,
             } => {
-                assert_eq!(name, IFACE_RULE_OPTIONS);
-                assert_eq!(expected_major, RULE_OPTIONS_MAJOR);
+                assert_eq!(name, IFACE_RUN_CONFIG);
+                assert_eq!(expected_major, RUN_CONFIG_MAJOR);
                 assert_eq!(found_major, 2);
                 assert_eq!(found_minor, 5);
             }
             other => panic!("expected IncompatibleInterfaceVersion, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn symmetric_meta_and_response_directories_roundtrip_and_ignore_unknown_entries() {
+        use crate::wire::{
+            LintResponseV1, PluginMetaV1, WireRuleMeta, WireSeverity, to_archive_meta,
+            to_archive_response,
+        };
+
+        let rule = WireRuleMeta {
+            rule_id: String::from("acme/no-foo"),
+            description: String::from("No foo"),
+            default_severity: WireSeverity::Warning,
+            default_enabled: true,
+            requires_interfaces: vec![crate::InterfaceRequirement {
+                name: String::from(IFACE_AST_CORE),
+                major: AST_CORE_MAJOR,
+                minor: AST_CORE_MINOR,
+            }],
+            node_kinds: vec![NodeKind::TEXT],
+            applicability: crate::WireApplicability::Universal,
+        };
+        let meta = PluginMetaV1 {
+            plugin_version: String::from("0.1.0"),
+            rules: vec![rule],
+        };
+        let meta_dir = encode_meta_directory(&meta).unwrap();
+        let view = InterfaceDirView::parse(meta_dir.as_slice()).unwrap();
+        assert_eq!(view.header().magic, crate::DIR_MAGIC);
+        let archived_meta = view.plugin_meta_checked().unwrap();
+        assert_eq!(archived_meta.plugin_version.as_ref(), "0.1.0");
+        assert_eq!(archived_meta.rules.len(), 1);
+
+        let response = LintResponseV1 {
+            diagnostics: Vec::new(),
+            error: Some(String::from("partial")),
+        };
+        let response_dir = encode_response_directory(&response).unwrap();
+        let view = InterfaceDirView::parse(response_dir.as_slice()).unwrap();
+        let archived_response = view.lint_response_checked().unwrap();
+        assert_eq!(
+            archived_response.error.as_ref().unwrap().as_str(),
+            "partial"
+        );
+
+        // A forward-compatible extra directory entry is ignored by the named readers.
+        let meta_payload = to_archive_meta(&meta).unwrap();
+        let mut builder = InterfaceDirectoryBuilder::new();
+        builder
+            .add(
+                IFACE_PLUGIN_META,
+                PLUGIN_META_MAJOR,
+                PLUGIN_META_MINOR,
+                meta_payload.as_slice(),
+            )
+            .unwrap()
+            .add("future-entry", 9, 9, b"junk")
+            .unwrap();
+        let dir = builder.finish_aligned().unwrap();
+        let view = InterfaceDirView::parse(dir.as_slice()).unwrap();
+        assert_eq!(view.plugin_meta_checked().unwrap().rules.len(), 1);
+
+        let response_payload = to_archive_response(&response).unwrap();
+        let mut builder = InterfaceDirectoryBuilder::new();
+        builder
+            .add(
+                IFACE_LINT_RESPONSE,
+                LINT_RESPONSE_MAJOR,
+                LINT_RESPONSE_MINOR,
+                response_payload.as_slice(),
+            )
+            .unwrap()
+            .add("future-entry", 9, 9, b"junk")
+            .unwrap();
+        let dir = builder.finish_aligned().unwrap();
+        let view = InterfaceDirView::parse(dir.as_slice()).unwrap();
+        assert!(view.lint_response_checked().unwrap().diagnostics.is_empty());
+
+        // Wrong major versions are rejected for both named interfaces.
+        let bad_meta = directory_with(IFACE_PLUGIN_META, 2, 1, meta_payload.as_slice());
+        let view = InterfaceDirView::parse(bad_meta.as_slice()).unwrap();
+        assert!(matches!(
+            expect_err(view.plugin_meta_checked()),
+            BoundaryError::IncompatibleInterfaceVersion {
+                name: IFACE_PLUGIN_META,
+                expected_major: PLUGIN_META_MAJOR,
+                found_major: 2,
+                found_minor: 1,
+            }
+        ));
+        let bad_response = directory_with(IFACE_LINT_RESPONSE, 2, 1, response_payload.as_slice());
+        let view = InterfaceDirView::parse(bad_response.as_slice()).unwrap();
+        assert!(matches!(
+            expect_err(view.lint_response_checked()),
+            BoundaryError::IncompatibleInterfaceVersion {
+                name: IFACE_LINT_RESPONSE,
+                expected_major: LINT_RESPONSE_MAJOR,
+                found_major: 2,
+                found_minor: 1,
+            }
+        ));
     }
 
     #[test]
@@ -468,7 +673,15 @@ mod tests {
             BoundaryError::MissingInterface(IFACE_AST_CORE)
         ));
         assert!(view.morphology_checked().unwrap().is_none());
-        assert!(view.rule_options_json().unwrap().is_none());
+        assert!(view.run_config_checked().unwrap().is_none());
+        assert!(matches!(
+            expect_err(view.plugin_meta_checked()),
+            BoundaryError::MissingInterface(IFACE_PLUGIN_META)
+        ));
+        assert!(matches!(
+            expect_err(view.lint_response_checked()),
+            BoundaryError::MissingInterface(IFACE_LINT_RESPONSE)
+        ));
 
         let ast_bytes = to_archive(&canonical_ast()).unwrap();
         let incompatible = directory_with(IFACE_AST_CORE, 2, 1, ast_bytes.as_slice());

@@ -12,9 +12,11 @@ use std::sync::Arc;
 
 use tzlint_abi::wire::ArchivedWireSeverity;
 use tzlint_abi::{
-    ABI_VERSION, AST_CORE_MAJOR, AlignedVec, IFACE_AST_CORE, InterfaceDirectoryBuilder,
-    InterfaceRequirement, PluginMetaV1, WireApplicability, WireSeverity, pack_ptr_len,
-    read_untrusted_meta, read_untrusted_response, to_archive_meta, unpack_ptr_len,
+    ABI_VERSION, AST_CORE_MAJOR, AST_CORE_MINOR, ActiveRuleConfig, AlignedVec, IFACE_AST_CORE,
+    IFACE_LINT_RESPONSE, IFACE_RUN_CONFIG, InterfaceDirView, InterfaceDirectoryBuilder,
+    InterfaceRequirement, LINT_RESPONSE_MAJOR, PluginMetaV1, RUN_CONFIG_MAJOR, RunConfigV1,
+    WireApplicability, WireRuleMeta, WireSeverity, encode_meta_directory, pack_ptr_len,
+    to_archive_run_config, unpack_ptr_len,
 };
 use tzlint_ast::{NodeKind, Span};
 use tzlint_core::{
@@ -31,6 +33,8 @@ const CONFORMANCE_WASM: &[u8] = include_bytes!("fixtures/conformance_plugin.wasm
 const RULE_ID: &str = "conformance/no-forbidden-word";
 const RULE_DESCRIPTION: &str = "Reports `FIXME` occurrences with a `FIXED` replacement.";
 const MESSAGE: &str = "forbidden word `FIXME`; use `FIXED`";
+const TRIPLE_BANG_RULE_ID: &str = "conformance/no-triple-bang";
+const TRIPLE_BANG_DESCRIPTION: &str = "Reports `!!!` occurrences with a `!` replacement.";
 
 /// Canonical Markdown document for metadata, diagnostics, and golden wire vectors.
 const DOCUMENT: &str = "# Heading\n\nFirst FIXME and second FIXME.\n";
@@ -47,12 +51,65 @@ fn archived_document(source: &str) -> AlignedVec {
     tzlint_ast::to_archive(&ast).expect("fixture AST must archive")
 }
 
-fn canonical_request(source: &str) -> AlignedVec {
+fn forbidden_word_config(options_json: Option<&str>) -> ActiveRuleConfig {
+    ActiveRuleConfig {
+        rule_id: String::from(RULE_ID),
+        severity: WireSeverity::Warning,
+        options_json: options_json.map(String::from),
+    }
+}
+
+fn active_forbidden_word() -> Vec<ActiveRuleConfig> {
+    vec![forbidden_word_config(None)]
+}
+
+fn triple_bang_config() -> ActiveRuleConfig {
+    ActiveRuleConfig {
+        rule_id: String::from(TRIPLE_BANG_RULE_ID),
+        severity: WireSeverity::Warning,
+        options_json: None,
+    }
+}
+
+fn ast_only_request(source: &str) -> AlignedVec {
     let archive = archived_document(source);
     let mut builder = InterfaceDirectoryBuilder::new();
     builder
-        .add(IFACE_AST_CORE, AST_CORE_MAJOR, 0, archive.as_slice())
+        .add(
+            IFACE_AST_CORE,
+            AST_CORE_MAJOR,
+            AST_CORE_MINOR,
+            archive.as_slice(),
+        )
         .expect("ast-core interface must be addable");
+    builder
+        .finish_aligned()
+        .expect("ast-only request directory must build")
+}
+
+fn canonical_request(source: &str) -> AlignedVec {
+    let archive = archived_document(source);
+    let config = RunConfigV1 {
+        active_rules: active_forbidden_word(),
+    };
+    let config_bytes = to_archive_run_config(&config).expect("run config must archive");
+    let mut builder = InterfaceDirectoryBuilder::new();
+    builder
+        .add(
+            IFACE_AST_CORE,
+            AST_CORE_MAJOR,
+            AST_CORE_MINOR,
+            archive.as_slice(),
+        )
+        .expect("ast-core interface must be addable");
+    builder
+        .add(
+            IFACE_RUN_CONFIG,
+            RUN_CONFIG_MAJOR,
+            0,
+            config_bytes.as_slice(),
+        )
+        .expect("run-config interface must be addable");
     builder
         .finish_aligned()
         .expect("canonical request directory must build")
@@ -116,9 +173,14 @@ struct ConformancePluginRule {
 
 impl ConformancePluginRule {
     fn new(plugin: &CompiledPlugin) -> Self {
+        let meta = plugin
+            .metadata()
+            .rule(RULE_ID)
+            .expect("conformance pack must declare the forbidden-word rule")
+            .to_rule_meta();
         Self {
             plugin: plugin.clone(),
-            meta: plugin.metadata().to_rule_meta(),
+            meta,
         }
     }
 }
@@ -134,7 +196,7 @@ impl PluginRule for ConformancePluginRule {
         morphology_archive: Option<&[u8]>,
     ) -> Result<Vec<Diagnostic>, String> {
         self.plugin
-            .lint(ast_archive, morphology_archive, None)
+            .lint(ast_archive, morphology_archive, &active_forbidden_word())
             .map_err(|error| error.to_string())
     }
 }
@@ -144,19 +206,43 @@ fn version_and_metadata_conformance() {
     let plugin = CompiledPlugin::from_bytes(CONFORMANCE_WASM).unwrap();
     let metadata = plugin.metadata();
 
-    assert_eq!(metadata.rule_id.as_str(), RULE_ID);
-    assert_eq!(metadata.description, RULE_DESCRIPTION);
-    assert_eq!(metadata.default_severity, Severity::Warning);
-    assert_eq!(metadata.node_kinds, vec![NodeKind::TEXT]);
     assert_eq!(metadata.plugin_version, "0.1.0");
-    assert_eq!(metadata.applicability, Applicability::Neutral);
+    assert_eq!(metadata.rules.len(), 2);
+    let rule = metadata.rule(RULE_ID).unwrap();
+    assert_eq!(rule.rule_id.as_str(), RULE_ID);
+    assert_eq!(rule.description, RULE_DESCRIPTION);
+    assert_eq!(rule.default_severity, Severity::Warning);
+    assert!(rule.default_enabled);
+    assert_eq!(rule.node_kinds, vec![NodeKind::TEXT]);
+    assert_eq!(rule.applicability, Applicability::Neutral);
+    assert!(!rule.needs_morphology());
     assert_eq!(
-        metadata.requires_interfaces,
+        rule.requires_interfaces,
         vec![InterfaceRequirement {
             name: String::from(IFACE_AST_CORE),
             major: AST_CORE_MAJOR,
-            minor: 0,
+            minor: AST_CORE_MINOR,
         }]
+    );
+
+    let triple = metadata.rule(TRIPLE_BANG_RULE_ID).unwrap();
+    assert_eq!(triple.description, TRIPLE_BANG_DESCRIPTION);
+    assert_eq!(triple.default_severity, Severity::Warning);
+    assert!(!triple.default_enabled);
+    assert_eq!(triple.node_kinds, vec![NodeKind::TEXT]);
+    assert_eq!(triple.applicability, Applicability::Neutral);
+    assert_eq!(
+        triple.requires_interfaces,
+        vec![InterfaceRequirement {
+            name: String::from(IFACE_AST_CORE),
+            major: AST_CORE_MAJOR,
+            minor: AST_CORE_MINOR,
+        }]
+    );
+    assert_eq!(metadata.rules.first().unwrap().rule_id.as_str(), RULE_ID);
+    assert_eq!(
+        metadata.rules.get(1).unwrap().rule_id.as_str(),
+        TRIPLE_BANG_RULE_ID
     );
 }
 
@@ -164,7 +250,9 @@ fn version_and_metadata_conformance() {
 fn lint_round_trip_and_autofix_convergence() {
     let plugin = CompiledPlugin::from_bytes(CONFORMANCE_WASM).unwrap();
     let archive = archived_document(DOCUMENT);
-    let diagnostics = plugin.lint(archive.as_slice(), None, None).unwrap();
+    let diagnostics = plugin
+        .lint(archive.as_slice(), None, &active_forbidden_word())
+        .unwrap();
     assert_eq!(diagnostics, expected_diagnostics());
 
     let pass = apply_fixes(DOCUMENT, &diagnostics);
@@ -172,7 +260,9 @@ fn lint_round_trip_and_autofix_convergence() {
     assert_eq!(pass.output, "# Heading\n\nFirst FIXED and second FIXED.\n");
 
     let fixed_archive = archived_document(&pass.output);
-    let relint = plugin.lint(fixed_archive.as_slice(), None, None).unwrap();
+    let relint = plugin
+        .lint(fixed_archive.as_slice(), None, &active_forbidden_word())
+        .unwrap();
     assert!(relint.is_empty(), "autofix must converge: {relint:?}");
 }
 
@@ -246,14 +336,120 @@ fn native_vs_plugin_dispatch_parity_with_utf8_spans() {
 fn repeated_pooled_worker_lints_are_deterministic() {
     let plugin = CompiledPlugin::from_bytes(CONFORMANCE_WASM).unwrap();
     let archive = archived_document(PARITY_DOCUMENT);
-    let expected = plugin.lint(archive.as_slice(), None, None).unwrap();
+    let expected = plugin
+        .lint(archive.as_slice(), None, &active_forbidden_word())
+        .unwrap();
     assert_eq!(expected.len(), 2);
 
     let mut worker = PluginWorker::new(Arc::new(plugin));
     for iteration in 0..10 {
-        let diagnostics = worker.lint(archive.as_slice(), None, None).unwrap();
+        let diagnostics = worker
+            .lint(archive.as_slice(), None, &active_forbidden_word())
+            .unwrap();
         assert_eq!(diagnostics, expected, "pooled lint diverged at {iteration}");
     }
+}
+
+#[test]
+fn multi_rule_pack_options_and_opt_in_rule_behavior() {
+    let plugin = CompiledPlugin::from_bytes(CONFORMANCE_WASM).unwrap();
+
+    // Options override the forbidden word (default `FIXME` -> configured `TODO`).
+    let todo_document = "# Heading\n\nFirst TODO and second TODO.\n";
+    let todo_archive = archived_document(todo_document);
+    let options = Some(r#"{"word":"TODO"}"#);
+    let diagnostics = plugin
+        .lint(
+            todo_archive.as_slice(),
+            None,
+            &[forbidden_word_config(options)],
+        )
+        .unwrap();
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(diagnostics.first().unwrap().span, Span::new(17, 21));
+    assert_eq!(diagnostics.get(1).unwrap().span, Span::new(33, 37));
+    for diagnostic in &diagnostics {
+        assert_eq!(diagnostic.rule_id.as_str(), RULE_ID);
+        assert_eq!(diagnostic.severity, Severity::Warning);
+        assert_eq!(diagnostic.message, "forbidden word `TODO`; use `FIXED`");
+        assert_eq!(
+            diagnostic.fixes,
+            vec![Fix::replace(diagnostic.span, "FIXED")]
+        );
+    }
+    let pass = apply_fixes(todo_document, &diagnostics);
+    assert_eq!(pass.output, "# Heading\n\nFirst FIXED and second FIXED.\n");
+
+    // Malformed options are rejected by the guest factory and surfaced as an error.
+    let error = plugin
+        .lint(
+            todo_archive.as_slice(),
+            None,
+            &[forbidden_word_config(Some("not-json"))],
+        )
+        .unwrap_err();
+    match error {
+        PluginHostError::PluginReportedError(message) => {
+            assert!(message.contains("malformed rule options"), "{message}");
+        }
+        other => panic!("expected PluginReportedError, got {other:?}"),
+    }
+
+    // The pack's second rule is disabled by default in metadata and is not run unless it
+    // appears in the active-rule configuration.
+    let mixed_document = "# Heading\n\nFIXME and !!!\n";
+    let mixed_archive = archived_document(mixed_document);
+    let diagnostics = plugin
+        .lint(mixed_archive.as_slice(), None, &active_forbidden_word())
+        .unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics.first().unwrap().rule_id.as_str(), RULE_ID);
+
+    // Opting in to the triple-bang rule via `CompiledPlugin::lint`.
+    let diagnostics = plugin
+        .lint(mixed_archive.as_slice(), None, &[triple_bang_config()])
+        .unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    let diagnostic = diagnostics.first().unwrap();
+    assert_eq!(diagnostic.rule_id.as_str(), TRIPLE_BANG_RULE_ID);
+    assert_eq!(diagnostic.severity, Severity::Warning);
+    assert_eq!(diagnostic.span, Span::new(21, 24));
+    assert_eq!(diagnostic.message, "triple exclamation mark `!!!`; use `!`");
+    assert_eq!(diagnostic.fixes, vec![Fix::replace(diagnostic.span, "!")]);
+
+    // Activating both rules runs both in a single guest pass and sorts diagnostics by span.
+    let diagnostics = plugin
+        .lint(
+            mixed_archive.as_slice(),
+            None,
+            &[forbidden_word_config(None), triple_bang_config()],
+        )
+        .unwrap();
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.rule_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![RULE_ID, TRIPLE_BANG_RULE_ID]
+    );
+    assert_eq!(diagnostics.first().unwrap().span, Span::new(11, 16));
+    assert_eq!(diagnostics.get(1).unwrap().span, Span::new(21, 24));
+}
+
+#[test]
+fn guest_without_run_config_runs_only_default_enabled_rules() {
+    let request = ast_only_request("# Heading\n\nFIXME and !!!\n");
+    let mut guest = RawGuest::new(CONFORMANCE_WASM);
+    let response_bytes = guest.lint_request(request.as_slice());
+    let response_view = InterfaceDirView::parse(&response_bytes).unwrap();
+    let response = response_view.lint_response_checked().unwrap();
+    assert!(response.error.as_ref().is_none());
+    assert_eq!(response.diagnostics.len(), 1);
+    assert_eq!(
+        response.diagnostics.first().unwrap().rule_id.as_ref(),
+        RULE_ID
+    );
 }
 
 #[test]
@@ -261,7 +457,7 @@ fn corrupted_response_archive_is_a_boundary_error() {
     let plugin = CompiledPlugin::from_bytes(&corrupted_response_module()).unwrap();
     let archive = archived_document(DOCUMENT);
     let error = plugin
-        .lint(archive.as_slice(), None, None)
+        .lint(archive.as_slice(), None, &active_forbidden_word())
         .expect_err("corrupted response must be rejected");
     assert!(
         matches!(error, PluginHostError::Boundary(_)),
@@ -280,7 +476,7 @@ fn insufficient_fuel_is_a_recoverable_fuel_exhausted_error() {
         Ok(plugin) => {
             let archive = archived_document(DOCUMENT);
             plugin
-                .lint(archive.as_slice(), None, None)
+                .lint(archive.as_slice(), None, &active_forbidden_word())
                 .expect_err("a 100-fuel sandbox must not complete the lint pass")
         }
     };
@@ -310,13 +506,21 @@ fn raw_alloc_free_calling_convention_and_golden_wire_vectors() {
     let packed_meta = guest.meta.call(&mut guest.store, ()).unwrap();
     let (meta_ptr, meta_len) = unpack_ptr_len(packed_meta);
     let meta_bytes = guest.read_guest(meta_ptr, meta_len);
-    let metadata = read_untrusted_meta(&meta_bytes).unwrap();
-    assert_eq!(metadata.rule_id.as_ref(), RULE_ID);
+    let meta_view = InterfaceDirView::parse(&meta_bytes).unwrap();
+    let metadata = meta_view.plugin_meta_checked().unwrap();
+    assert_eq!(metadata.plugin_version.as_ref(), "0.1.0");
+    assert_eq!(metadata.rules.len(), 2);
+    let first_rule = metadata.rules.first().unwrap();
+    assert_eq!(first_rule.rule_id.as_ref(), RULE_ID);
+    assert_eq!(first_rule.description.as_ref(), RULE_DESCRIPTION);
     assert!(matches!(
-        metadata.default_severity,
+        first_rule.default_severity,
         ArchivedWireSeverity::Warning
     ));
-    assert_eq!(metadata.plugin_version.as_ref(), "0.1.0");
+    assert!(first_rule.default_enabled);
+    let second_rule = metadata.rules.get(1).unwrap();
+    assert_eq!(second_rule.rule_id.as_ref(), TRIPLE_BANG_RULE_ID);
+    assert!(!second_rule.default_enabled);
     guest
         .free
         .call(&mut guest.store, (meta_ptr, meta_len))
@@ -363,7 +567,8 @@ fn raw_alloc_free_calling_convention_and_golden_wire_vectors() {
         response_bytes.len(),
         response_bytes.as_slice()
     );
-    let response = read_untrusted_response(&response_bytes).unwrap();
+    let response_view = InterfaceDirView::parse(&response_bytes).unwrap();
+    let response = response_view.lint_response_checked().unwrap();
     assert!(response.error.as_ref().is_none());
     assert_eq!(response.diagnostics.len(), 2);
 }
@@ -372,9 +577,11 @@ fn raw_alloc_free_calling_convention_and_golden_wire_vectors() {
 /// Regenerate only on a deliberate ABI change.
 #[rustfmt::skip]
 const EXPECTED_REQUEST: &[u8] = &[
-    84, 90, 76, 68, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    84, 90, 76, 68, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
     97, 115, 116, 45, 99, 111, 114, 101, 0, 0, 0, 0, 0, 0, 0, 0,
-    1, 0, 0, 0, 48, 0, 0, 0, 184, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 80, 0, 0, 0, 184, 0, 0, 0, 0, 0, 0, 0,
+    114, 117, 110, 45, 99, 111, 110, 102, 105, 103, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 16, 1, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 41, 0, 0, 0, 0, 0, 0, 0,
     1, 0, 0, 0, 255, 255, 255, 255, 2, 0, 0, 0, 0, 0, 0, 0,
     9, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0,
@@ -386,13 +593,20 @@ const EXPECTED_REQUEST: &[u8] = &[
     103, 10, 10, 70, 105, 114, 115, 116, 32, 70, 73, 88, 77, 69, 32, 97,
     110, 100, 32, 115, 101, 99, 111, 110, 100, 32, 70, 73, 88, 77, 69, 46,
     10, 0, 0, 0, 92, 255, 255, 255, 5, 0, 0, 0, 169, 0, 0, 0,
-    204, 255, 255, 255, 0, 0, 0, 0,
+    204, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    99, 111, 110, 102, 111, 114, 109, 97, 110, 99, 101, 47, 110, 111, 45, 102,
+    111, 114, 98, 105, 100, 100, 101, 110, 45, 119, 111, 114, 100, 0, 0, 0,
+    157, 0, 0, 0, 224, 255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 232, 255, 255, 255, 1, 0, 0, 0,
 ];
 
 /// Golden `LintResponseV1` wire image produced by the checked-in guest for [`DOCUMENT`].
 /// Regenerate only after rebuilding the checked-in fixture following a deliberate ABI change.
 #[rustfmt::skip]
 const EXPECTED_RESPONSE: &[u8] = &[
+    84, 90, 76, 68, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    108, 105, 110, 116, 45, 114, 101, 115, 112, 111, 110, 115, 101, 0, 0, 0,
+    1, 0, 0, 0, 48, 0, 0, 0, 252, 0, 0, 0, 0, 0, 0, 0,
     99, 111, 110, 102, 111, 114, 109, 97, 110, 99, 101, 47, 110, 111, 45, 102,
     111, 114, 98, 105, 100, 100, 101, 110, 45, 119, 111, 114, 100, 102, 111, 114,
     98, 105, 100, 100, 101, 110, 32, 119, 111, 114, 100, 32, 96, 70, 73, 88,
@@ -462,6 +676,24 @@ impl RawGuest {
             .unwrap();
         bytes
     }
+
+    fn lint_request(&mut self, request: &[u8]) -> Vec<u8> {
+        let dir_len = u32::try_from(request.len()).unwrap();
+        let dir_ptr = self.alloc.call(&mut self.store, dir_len).unwrap();
+        assert_ne!(dir_ptr, 0);
+        assert_eq!(dir_ptr % 16, 0);
+        self.memory
+            .write(&mut self.store, dir_ptr as usize, request)
+            .unwrap();
+        let packed_response = self.lint.call(&mut self.store, (dir_ptr, dir_len)).unwrap();
+        self.free.call(&mut self.store, (dir_ptr, dir_len)).unwrap();
+        let (response_ptr, response_len) = unpack_ptr_len(packed_response);
+        let response_bytes = self.read_guest(response_ptr, response_len);
+        self.free
+            .call(&mut self.store, (response_ptr, response_len))
+            .unwrap();
+        response_bytes
+    }
 }
 
 fn wat_data(bytes: &[u8]) -> String {
@@ -474,27 +706,36 @@ fn wat_data(bytes: &[u8]) -> String {
 
 fn corrupted_response_module() -> Vec<u8> {
     let meta = PluginMetaV1 {
-        rule_id: String::from(RULE_ID),
-        description: String::from("corrupted response fixture"),
-        default_severity: WireSeverity::Warning,
-        requires_interfaces: vec![InterfaceRequirement {
-            name: String::from(IFACE_AST_CORE),
-            major: AST_CORE_MAJOR,
-            minor: 0,
-        }],
-        node_kinds: vec![NodeKind::TEXT],
-        applicability: WireApplicability::Universal,
         plugin_version: String::from("0.1.0"),
+        rules: vec![WireRuleMeta {
+            rule_id: String::from(RULE_ID),
+            description: String::from("corrupted response fixture"),
+            default_severity: WireSeverity::Warning,
+            default_enabled: true,
+            requires_interfaces: vec![InterfaceRequirement {
+                name: String::from(IFACE_AST_CORE),
+                major: AST_CORE_MAJOR,
+                minor: AST_CORE_MINOR,
+            }],
+            node_kinds: vec![NodeKind::TEXT],
+            applicability: WireApplicability::Universal,
+        }],
     };
-    let meta_bytes = to_archive_meta(&meta).unwrap();
+    let meta_bytes = encode_meta_directory(&meta).unwrap();
     let meta_len = u32::try_from(meta_bytes.len()).unwrap();
     let meta_packed = pack_ptr_len(16, meta_len);
-    let response_packed = pack_ptr_len(512, 16);
+    let mut response_builder = InterfaceDirectoryBuilder::new();
+    response_builder
+        .add(IFACE_LINT_RESPONSE, LINT_RESPONSE_MAJOR, 0, &[0xFF; 16])
+        .unwrap();
+    let corrupt_response = response_builder.finish_aligned().unwrap();
+    let response_len = u32::try_from(corrupt_response.len()).unwrap();
+    let response_packed = pack_ptr_len(512, response_len);
     format!(
         "(module\n\
          \x20 (memory (export \"memory\") 1)\n\
          \x20 (data (i32.const 16) \"{}\")\n\
-         \x20 (data (i32.const 512) \"{corrupt}\")\n\
+         \x20 (data (i32.const 512) \"{}\")\n\
          \x20 (func (export \"tzlint_abi_version\") (result i32) i32.const {ABI_VERSION})\n\
          \x20 (func (export \"tzlint_meta\") (result i64) i64.const 0x{meta_packed:016x})\n\
          \x20 (func (export \"tzlint_alloc\") (param i32) (result i32) i32.const 1024)\n\
@@ -502,7 +743,7 @@ fn corrupted_response_module() -> Vec<u8> {
          \x20 (func (export \"tzlint_lint\") (param i32 i32) (result i64) i64.const 0x{response_packed:016x})\n\
          )",
         wat_data(meta_bytes.as_slice()),
-        corrupt = wat_data(&[0xFF; 16]),
+        wat_data(corrupt_response.as_slice()),
     )
     .into_bytes()
 }
