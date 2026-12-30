@@ -22,7 +22,11 @@
 //! - Guest pointers and lengths are validated against the exported linear memory before any
 //!   read or write; guest allocation failures, traps, and sandbox limit hits become typed
 //!   [`PluginHostError`] values.
-//! - M3f adds instance pooling behind this crate's public API.
+//! - M3f pre-links the module once through [`wasmtime::InstancePre`] and runs instances on
+//!   Wasmtime's pooling allocator by default, reusing warm slots while still giving every lint
+//!   pass a fresh store (fresh fuel, epoch deadline, and zeroed/reset guest state).
+//! - [`CompiledPlugin`] is `Send + Sync`; rayon workers share it through an `Arc` and create a
+//!   per-worker [`PluginWorker`] that reuses host-side response scratch buffers.
 //!
 //! This crate is native-only: it is never a dependency of the `wasm32`-clean crates.
 
@@ -45,8 +49,8 @@ use tzlint_ast::NodeKind;
 use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Applicability, Diagnostic, Fix, RuleId, RuleMeta, Severity};
 use wasmtime::{
-    Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
-    TypedFunc,
+    Config, Engine, Instance, InstanceAllocationStrategy, InstancePre, Linker, Memory, Module,
+    PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc,
 };
 
 /// Maximum accepted guest metadata payload size (1 MiB).
@@ -62,6 +66,11 @@ pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_TABLE_ELEMENTS: usize = 10_000;
 /// Default wall-clock timeout for one guest store.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default number of concurrent instances supported by the pooling allocator.
+pub const DEFAULT_POOL_INSTANCES: u32 = 32;
+
+const WASM_PAGE_BYTES: u64 = 64 * 1024;
+const POOL_MEMORY_GUARD_BYTES: u64 = 64 * 1024;
 
 /// Resource limits applied to every guest store (both load and lint passes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +98,33 @@ impl Default for SandboxLimits {
             timeout: Some(DEFAULT_TIMEOUT),
             max_meta_bytes: MAX_META_BYTES,
             max_response_bytes: MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
+/// Instance allocator strategy used by a [`CompiledPlugin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocatorMode {
+    /// Wasmtime's pooling allocator: preallocated slots are reused across instantiations with
+    /// deterministic state reset. This is the default for [`CompiledPlugin::from_bytes`].
+    Pooling,
+    /// Wasmtime's on-demand allocator: each instantiation maps and unmaps its own resources.
+    OnDemand,
+}
+
+/// Pooling-allocator sizing knobs used when compiling a plugin with [`AllocatorMode::Pooling`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolConfig {
+    /// Maximum number of concurrent pooled instances (slots) supported by the plugin's engine.
+    ///
+    /// A value of zero is treated as one.
+    pub max_instances: u32,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            max_instances: DEFAULT_POOL_INSTANCES,
         }
     }
 }
@@ -313,23 +349,35 @@ impl PluginMetadata {
 
 /// A compiled, metadata-validated plugin module ready to run lint passes.
 ///
-/// The compiled [`Module`] is shared behind an `Arc`; each [`lint`](Self::lint) call instantiates
-/// a fresh [`Store`] and [`Instance`] so no guest state leaks between files. M3f can replace the
-/// per-call instantiation with a pool without changing this type's public API.
+/// The engine, compiled [`Module`], pre-linked [`InstancePre`], and metadata are shared behind an
+/// `Arc`; `CompiledPlugin` is `Send + Sync`, so rayon workers can share one plugin without
+/// locking. Each [`lint`](Self::lint) call instantiates a fresh [`Store`] and guest from the
+/// pre-linked module, reusing a warm pooling-allocator slot with deterministic state reset. For
+/// repeated calls on a worker, create a [`PluginWorker`] to reuse host scratch buffers too.
+#[derive(Clone)]
 pub struct CompiledPlugin {
+    inner: Arc<CompiledPluginInner>,
+}
+
+struct CompiledPluginInner {
     engine: Engine,
     module: Arc<Module>,
+    instance_pre: Arc<InstancePre<HostState>>,
     metadata: PluginMetadata,
     limits: SandboxLimits,
+    allocator_mode: AllocatorMode,
+    pool: PoolConfig,
 }
 
 impl CompiledPlugin {
     /// Compile and validate a WebAssembly plugin from its bytes (or WAT text in builds with the
     /// `wat` feature, as used by tests).
     ///
-    /// Compiles the module, instantiates it once against an empty linker to verify the six
-    /// required exports and the ABI version, reads and checked-decodes the plugin metadata, and
-    /// validates its declared interface requirements.
+    /// Compiles the module, pre-links it against an empty linker (`InstancePre`), instantiates it
+    /// once to verify the six required exports and the ABI version, reads and checked-decodes the
+    /// plugin metadata, and validates its declared interface requirements. Uses
+    /// [`AllocatorMode::Pooling`] by default, falling back to [`AllocatorMode::OnDemand`] only if
+    /// the host OS cannot reserve the pooling allocator's address space.
     ///
     /// # Errors
     ///
@@ -350,6 +398,8 @@ impl CompiledPlugin {
     ///
     /// The limits also apply to the initial metadata load (`tzlint_abi_version` and
     /// `tzlint_meta`), so a hostile plugin cannot hang or exhaust memory while being loaded.
+    /// This constructor prefers [`AllocatorMode::Pooling`] and transparently falls back to
+    /// [`AllocatorMode::OnDemand`] if pooling engine setup is unavailable on the host.
     ///
     /// # Errors
     ///
@@ -358,51 +408,126 @@ impl CompiledPlugin {
         wasm_bytes: &[u8],
         limits: SandboxLimits,
     ) -> Result<Self, PluginHostError> {
-        let mut config = Config::new();
-        config.consume_fuel(true);
-        config.epoch_interruption(true);
-        // Disable the page-rounded copy-on-write memory image so active data segments are
-        // initialized exactly rather than charged against fuel at the host page size (16 KiB on
-        // macOS vs 4 KiB on Linux). This keeps small fuel budgets deterministic across hosts.
-        config.memory_init_cow(false);
-        let engine =
-            Engine::new(&config).map_err(|error| PluginHostError::Compile(error.to_string()))?;
-        let module = Module::new(&engine, wasm_bytes)
-            .map_err(|error| PluginHostError::Compile(error.to_string()))?;
+        let pool = PoolConfig::default();
+        match build_engine(limits, AllocatorMode::Pooling, pool) {
+            Ok(engine) => {
+                Self::from_engine(engine, wasm_bytes, limits, AllocatorMode::Pooling, pool)
+            }
+            Err(_) => {
+                let engine = build_engine(limits, AllocatorMode::OnDemand, pool)?;
+                Self::from_engine(engine, wasm_bytes, limits, AllocatorMode::OnDemand, pool)
+            }
+        }
+    }
+
+    /// Compile and validate a WebAssembly plugin with an explicit allocator mode.
+    ///
+    /// Unlike [`from_bytes_with_limits`](Self::from_bytes_with_limits), this constructor does not
+    /// fall back to on-demand allocation when pooling engine setup fails; the failure is returned
+    /// as [`PluginHostError::Compile`]. Uses [`PoolConfig::default`] for the pool sizing.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`from_bytes`](Self::from_bytes), classified against `limits`.
+    pub fn from_bytes_with_config(
+        wasm_bytes: &[u8],
+        limits: SandboxLimits,
+        allocator_mode: AllocatorMode,
+    ) -> Result<Self, PluginHostError> {
+        Self::from_bytes_with_pool_config(wasm_bytes, limits, allocator_mode, PoolConfig::default())
+    }
+
+    /// Compile and validate a WebAssembly plugin with an explicit allocator mode and pool sizing.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`from_bytes`](Self::from_bytes), classified against `limits`.
+    pub fn from_bytes_with_pool_config(
+        wasm_bytes: &[u8],
+        limits: SandboxLimits,
+        allocator_mode: AllocatorMode,
+        pool: PoolConfig,
+    ) -> Result<Self, PluginHostError> {
+        let engine = build_engine(limits, allocator_mode, pool)?;
+        Self::from_engine(engine, wasm_bytes, limits, allocator_mode, pool)
+    }
+
+    fn from_engine(
+        engine: Engine,
+        wasm_bytes: &[u8],
+        limits: SandboxLimits,
+        allocator_mode: AllocatorMode,
+        pool: PoolConfig,
+    ) -> Result<Self, PluginHostError> {
+        let module =
+            Module::new(&engine, wasm_bytes).map_err(|error| map_compile_error(error, &limits))?;
         let module = Arc::new(module);
-        let metadata = load_metadata(&engine, &module, limits)?;
+        let linker: Linker<HostState> = Linker::new(&engine);
+        let instance_pre = Arc::new(
+            linker
+                .instantiate_pre(&module)
+                .map_err(|error| map_instantiate_error(error, &limits))?,
+        );
+        let metadata = load_metadata(&engine, &instance_pre, limits)?;
         Ok(Self {
-            engine,
-            module,
-            metadata,
-            limits,
+            inner: Arc::new(CompiledPluginInner {
+                engine,
+                module,
+                instance_pre,
+                metadata,
+                limits,
+                allocator_mode,
+                pool,
+            }),
         })
     }
 
     /// The sandbox limits this compiled plugin applies to every guest store.
     #[must_use]
     pub fn limits(&self) -> SandboxLimits {
-        self.limits
+        self.inner.limits
+    }
+
+    /// The allocator mode actually used by this plugin's engine.
+    #[must_use]
+    pub fn allocator_mode(&self) -> AllocatorMode {
+        self.inner.allocator_mode
+    }
+
+    /// The pooling-allocator sizing configuration requested for this plugin.
+    #[must_use]
+    pub fn pool_config(&self) -> PoolConfig {
+        self.inner.pool
     }
 
     /// The validated metadata decoded from the plugin's `tzlint_meta` export.
     #[must_use]
     pub fn metadata(&self) -> &PluginMetadata {
-        &self.metadata
+        &self.inner.metadata
     }
 
-    /// The compiled WebAssembly module, shared for inspection and future worker pooling.
+    /// The compiled WebAssembly module, shared for inspection.
     #[must_use]
     pub fn module(&self) -> &Arc<Module> {
-        &self.module
+        &self.inner.module
+    }
+
+    /// Create a reusable per-worker handle that shares this plugin and reuses host scratch
+    /// buffers across lint calls.
+    #[must_use]
+    pub fn new_worker(&self) -> PluginWorker {
+        PluginWorker {
+            plugin: self.clone(),
+            response_buffer: AlignedVec::new(),
+        }
     }
 
     /// Run one lint pass over `ast_archive` (plus optional morphology and rule-options payloads).
     ///
-    /// Builds the interface directory, instantiates a fresh guest, hands the directory over
-    /// through the guest allocator, and decodes the checked response. Guest buffers are freed
-    /// best-effort even when the lint call fails. Returned diagnostics are sorted stably by
-    /// [`Diagnostic::sort_key`].
+    /// Builds the interface directory, instantiates a fresh guest from the pre-linked module
+    /// through the pooling allocator, hands the directory over through the guest allocator, and
+    /// decodes the checked response. Guest buffers are freed best-effort even when the lint call
+    /// fails. Returned diagnostics are sorted stably by [`Diagnostic::sort_key`].
     ///
     /// # Errors
     ///
@@ -421,6 +546,22 @@ impl CompiledPlugin {
         morphology_archive: Option<&[u8]>,
         rule_options_json: Option<&str>,
     ) -> Result<Vec<Diagnostic>, PluginHostError> {
+        let mut response_buffer = AlignedVec::new();
+        self.lint_with_scratch(
+            &mut response_buffer,
+            ast_archive,
+            morphology_archive,
+            rule_options_json,
+        )
+    }
+
+    fn lint_with_scratch(
+        &self,
+        response_buffer: &mut AlignedVec,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+        rule_options_json: Option<&str>,
+    ) -> Result<Vec<Diagnostic>, PluginHostError> {
         let directory =
             build_request_directory(ast_archive, morphology_archive, rule_options_json)?;
         let directory_len =
@@ -430,18 +571,19 @@ impl CompiledPlugin {
                 max: u32::MAX as usize,
             })?;
 
-        let mut store = create_store(&self.engine, self.limits)?;
-        let _watchdog = EpochWatchdog::new(&self.engine, self.limits.timeout)?;
-        let linker: Linker<HostState> = Linker::new(&self.engine);
-        let instance = linker
-            .instantiate(&mut store, &self.module)
-            .map_err(|error| map_instantiate_error(error, &self.limits))?;
+        let inner = &self.inner;
+        let mut store = create_store(&inner.engine, inner.limits)?;
+        let _watchdog = EpochWatchdog::new(&inner.engine, inner.limits.timeout)?;
+        let instance = inner
+            .instance_pre
+            .instantiate(&mut store)
+            .map_err(|error| map_instantiate_error(error, &inner.limits))?;
         let exports = GuestExports::resolve(&instance, &mut store)?;
 
         let directory_ptr = exports
             .alloc
             .call(&mut store, directory_len)
-            .map_err(|error| map_guest_error(error, &self.limits))?;
+            .map_err(|error| map_guest_error(error, &inner.limits))?;
         validate_allocated_slice(&store, &exports.memory, directory_ptr, directory_len)?;
         exports
             .memory
@@ -463,21 +605,22 @@ impl CompiledPlugin {
         let _ = exports
             .free
             .call(&mut store, (directory_ptr, directory_len));
-        let packed_response = lint_result.map_err(|error| map_guest_error(error, &self.limits))?;
+        let packed_response = lint_result.map_err(|error| map_guest_error(error, &inner.limits))?;
 
         let (response_ptr, response_len) = unpack_ptr_len(packed_response);
-        let response_bytes = read_guest_buffer(
+        read_guest_buffer_into(
             &store,
             &exports.memory,
             response_ptr,
             response_len,
             "response",
-            self.limits.max_response_bytes,
+            inner.limits.max_response_bytes,
+            response_buffer,
         )?;
         // Release the response buffer once the host has copied it out of linear memory.
         let _ = exports.free.call(&mut store, (response_ptr, response_len));
 
-        let response = read_untrusted_response(response_bytes.as_slice())?;
+        let response = read_untrusted_response(response_buffer.as_slice())?;
         if let Some(error) = response.error.as_ref() {
             return Err(PluginHostError::PluginReportedError(
                 error.as_str().to_owned(),
@@ -488,6 +631,106 @@ impl CompiledPlugin {
         diagnostics.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
         Ok(diagnostics)
     }
+}
+
+/// A reusable per-worker handle to a [`CompiledPlugin`].
+///
+/// Holds a cheap clone of the shared compiled plugin plus a reusable host-side response scratch
+/// buffer. Every [`lint`](Self::lint) call still instantiates fresh guest state from the
+/// pre-linked pooling path, so guest state never leaks between files even on traps, while host
+/// scratch allocations are amortized.
+pub struct PluginWorker {
+    plugin: CompiledPlugin,
+    response_buffer: AlignedVec,
+}
+
+impl PluginWorker {
+    /// Create a worker sharing `plugin`.
+    #[must_use]
+    pub fn new(plugin: Arc<CompiledPlugin>) -> Self {
+        Self {
+            plugin: (*plugin).clone(),
+            response_buffer: AlignedVec::new(),
+        }
+    }
+
+    /// The shared compiled plugin backing this worker.
+    #[must_use]
+    pub fn plugin(&self) -> &CompiledPlugin {
+        &self.plugin
+    }
+
+    /// Run one lint pass using this worker's reusable host scratch buffer.
+    ///
+    /// Guest state is always fresh (a new store/instance is instantiated from the pre-linked
+    /// module), so the worker can be reused after successful calls or guest faults without
+    /// leaking state.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`CompiledPlugin::lint`].
+    pub fn lint(
+        &mut self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+        rule_options_json: Option<&str>,
+    ) -> Result<Vec<Diagnostic>, PluginHostError> {
+        self.plugin.lint_with_scratch(
+            &mut self.response_buffer,
+            ast_archive,
+            morphology_archive,
+            rule_options_json,
+        )
+    }
+}
+
+fn build_engine(
+    limits: SandboxLimits,
+    allocator_mode: AllocatorMode,
+    pool: PoolConfig,
+) -> Result<Engine, PluginHostError> {
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    config.epoch_interruption(true);
+    // Disable the page-rounded copy-on-write memory image so active data segments are
+    // initialized exactly rather than charged against fuel at the host page size (16 KiB on
+    // macOS vs 4 KiB on Linux). This keeps small fuel budgets deterministic across hosts, and
+    // makes pooled memory reset via an explicit memset instead of page-rounded COW remapping.
+    config.memory_init_cow(false);
+
+    if allocator_mode == AllocatorMode::Pooling {
+        let max_instances = pool.max_instances.max(1);
+        let reservation_pages = limits
+            .max_memory_bytes
+            .div_ceil(WASM_PAGE_BYTES as usize)
+            .max(1);
+        let reservation = u64::try_from(reservation_pages)
+            .ok()
+            .and_then(|pages| pages.checked_mul(WASM_PAGE_BYTES))
+            .ok_or_else(|| {
+                PluginHostError::Compile(String::from(
+                    "memory limit is too large for a pooling reservation",
+                ))
+            })?;
+        // Keep the reservation tight and the guard small so the pool behaves reliably across
+        // Linux, macOS, and Windows without reserving huge address-space slabs.
+        config.memory_reservation(reservation);
+        config.memory_guard_size(POOL_MEMORY_GUARD_BYTES);
+
+        let mut pooling = PoolingAllocationConfig::new();
+        pooling
+            .total_core_instances(max_instances)
+            .total_memories(max_instances)
+            .total_tables(max_instances)
+            .max_memories_per_module(1)
+            .max_tables_per_module(1)
+            .max_memory_size(limits.max_memory_bytes)
+            .table_elements(limits.max_table_elements)
+            .max_unused_warm_slots(max_instances);
+        config.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
+    }
+
+    Engine::new(&config).map_err(|error| PluginHostError::Compile(error.to_string()))
 }
 
 fn build_request_directory(
@@ -513,14 +756,13 @@ fn build_request_directory(
 
 fn load_metadata(
     engine: &Engine,
-    module: &Module,
+    instance_pre: &InstancePre<HostState>,
     limits: SandboxLimits,
 ) -> Result<PluginMetadata, PluginHostError> {
     let mut store = create_store(engine, limits)?;
     let _watchdog = EpochWatchdog::new(engine, limits.timeout)?;
-    let linker: Linker<HostState> = Linker::new(engine);
-    let instance = linker
-        .instantiate(&mut store, module)
+    let instance = instance_pre
+        .instantiate(&mut store)
         .map_err(|error| map_instantiate_error(error, &limits))?;
     let exports = GuestExports::resolve(&instance, &mut store)?;
 
@@ -601,6 +843,19 @@ fn map_guest_error(error: wasmtime::Error, limits: &SandboxLimits) -> PluginHost
         }
     }
     PluginHostError::GuestTrap(error.to_string())
+}
+
+fn map_compile_error(error: wasmtime::Error, limits: &SandboxLimits) -> PluginHostError {
+    let message = format!("{error:#}");
+    if message.contains("exceeds memory limits")
+        || message.contains("memory has a minimum byte size")
+        || message.contains("module memory does not fit in pooling allocator requirements")
+    {
+        return PluginHostError::MemoryLimitExceeded {
+            limit: limits.max_memory_bytes,
+        };
+    }
+    PluginHostError::Compile(error.to_string())
 }
 
 fn map_instantiate_error(error: wasmtime::Error, limits: &SandboxLimits) -> PluginHostError {
@@ -806,6 +1061,20 @@ fn read_guest_buffer(
     kind: &'static str,
     max: usize,
 ) -> Result<AlignedVec, PluginHostError> {
+    let mut bytes = AlignedVec::new();
+    read_guest_buffer_into(store, memory, ptr, len, kind, max, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_guest_buffer_into(
+    store: &Store<HostState>,
+    memory: &Memory,
+    ptr: u32,
+    len: u32,
+    kind: &'static str,
+    max: usize,
+    bytes: &mut AlignedVec,
+) -> Result<(), PluginHostError> {
     let len_usize = len as usize;
     if len_usize > max {
         return Err(PluginHostError::PayloadTooLarge {
@@ -837,7 +1106,7 @@ fn read_guest_buffer(
             memory_len,
         });
     }
-    let mut bytes = AlignedVec::with_capacity(len_usize);
+    bytes.clear();
     bytes.resize(len_usize, 0);
     memory
         .read(store, start, bytes.as_mut_slice())
@@ -846,7 +1115,7 @@ fn read_guest_buffer(
             len,
             memory_len,
         })?;
-    Ok(bytes)
+    Ok(())
 }
 
 fn decode_metadata(

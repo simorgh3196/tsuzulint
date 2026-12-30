@@ -12,9 +12,9 @@ use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span};
 use tzlint_pdk::{Applicability, Diagnostic, Fix, RuleId, Severity};
 
 use crate::{
-    CompiledPlugin, DEFAULT_MAX_FUEL, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_TABLE_ELEMENTS,
-    DEFAULT_TIMEOUT, EXPORT_ABI_VERSION, EXPORT_LINT, EXPORT_META, MAX_META_BYTES,
-    MAX_RESPONSE_BYTES, PluginHostError, SandboxLimits,
+    AllocatorMode, CompiledPlugin, DEFAULT_MAX_FUEL, DEFAULT_MAX_MEMORY_BYTES,
+    DEFAULT_MAX_TABLE_ELEMENTS, DEFAULT_TIMEOUT, EXPORT_ABI_VERSION, EXPORT_LINT, EXPORT_META,
+    MAX_META_BYTES, MAX_RESPONSE_BYTES, PluginHostError, PluginWorker, SandboxLimits,
 };
 
 const META_PTR: u32 = 1024;
@@ -38,6 +38,12 @@ enum AllocBehavior {
     Return(u32),
 }
 
+#[derive(Clone, Copy)]
+enum OptionFault {
+    Trap,
+    InfiniteLoop,
+}
+
 struct GuestSpec {
     abi_version: u32,
     meta_bytes: Vec<u8>,
@@ -48,6 +54,8 @@ struct GuestSpec {
     alloc: AllocBehavior,
     expected_entries: Option<u32>,
     memory_pages: u32,
+    stateful_global: bool,
+    option_fault: Option<OptionFault>,
 }
 
 impl GuestSpec {
@@ -62,6 +70,8 @@ impl GuestSpec {
             alloc: AllocBehavior::Bump,
             expected_entries: None,
             memory_pages: MEMORY_PAGES,
+            stateful_global: false,
+            option_fault: None,
         }
     }
 }
@@ -247,6 +257,31 @@ fn build_wat(spec: &GuestSpec) -> String {
     }
     checks.push_str("    (if (i32.eqz (local.get $ok)) (then unreachable))");
 
+    let stateful_global = if spec.stateful_global {
+        String::from("  (global $calls (mut i32) (i32.const 0))\n")
+    } else {
+        String::new()
+    };
+    let state_reset_check = if spec.stateful_global {
+        String::from(
+            "    (global.set $calls (i32.add (global.get $calls) (i32.const 1)))\n\
+             \x20   (if (i32.ne (global.get $calls) (i32.const 1)) (then unreachable))\n",
+        )
+    } else {
+        String::new()
+    };
+    let option_fault = match spec.option_fault {
+        None => String::new(),
+        Some(OptionFault::Trap) => String::from(
+            "    (if (i32.gt_u (i32.load offset=8 (local.get $dir_ptr)) (i32.const 1))\n\
+             \x20     (then unreachable))\n",
+        ),
+        Some(OptionFault::InfiniteLoop) => String::from(
+            "    (if (i32.gt_u (i32.load offset=8 (local.get $dir_ptr)) (i32.const 1))\n\
+             \x20     (then (loop $spin (br $spin))))\n",
+        ),
+    };
+
     let meta_body = if spec.meta_infinite_loop {
         String::from("    (loop $spin\n      (br $spin))\n    i64.const 0")
     } else {
@@ -281,6 +316,7 @@ fn build_wat(spec: &GuestSpec) -> String {
         "(module\n\
          \x20 (memory (export \"memory\") {memory_pages})\n\
          \x20 (global $heap (mut i32) (i32.const {HEAP_START}))\n\
+         {stateful_global}\
          {data_segments}\
          \x20 (func (export \"tzlint_abi_version\") (result i32)\n\
          \x20   i32.const {abi_version})\n\
@@ -291,7 +327,9 @@ fn build_wat(spec: &GuestSpec) -> String {
          \x20 (func (export \"tzlint_free\") (param i32 i32))\n\
          \x20 (func (export \"tzlint_lint\") (param $dir_ptr i32) (param $dir_len i32) (result i64)\n\
          \x20   (local $ok i32)\n\
+         {state_reset_check}\
          {checks}\n\
+         {option_fault}\
          {lint_tail})\n\
          )\n",
         abi_version = spec.abi_version,
@@ -947,4 +985,149 @@ fn wasi_imports_are_rejected_by_empty_linker() {
             "expected Instantiate for WASI import {function}, got {error:?}"
         );
     }
+}
+
+#[test]
+fn deterministic_state_reset_across_repeated_calls() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.expected_entries = Some(1);
+    spec.stateful_global = true;
+    let wat = build_wat(&spec);
+    let plugin = CompiledPlugin::from_bytes(wat.as_bytes()).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+
+    for call in 0..10 {
+        let diagnostics = plugin.lint(ast_archive.as_slice(), None, None).unwrap();
+        assert_eq!(diagnostics, expected_diagnostics(), "plugin call {call}");
+    }
+
+    let mut worker = plugin.new_worker();
+    for call in 0..10 {
+        let diagnostics = worker.lint(ast_archive.as_slice(), None, None).unwrap();
+        assert_eq!(diagnostics, expected_diagnostics(), "worker call {call}");
+    }
+}
+
+#[test]
+fn fault_recovery_after_guest_trap_and_fuel_exhaustion() {
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+
+    let mut trap_spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    trap_spec.stateful_global = true;
+    trap_spec.option_fault = Some(OptionFault::Trap);
+    let trap_wat = build_wat(&trap_spec);
+    let trap_plugin = CompiledPlugin::from_bytes(trap_wat.as_bytes()).unwrap();
+    let trap_error = trap_plugin
+        .lint(ast_archive.as_slice(), None, Some(r#"{"limit":3}"#))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(trap_error, PluginHostError::GuestTrap(_)),
+        "got {trap_error:?}"
+    );
+    let recovered = trap_plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .unwrap();
+    assert_eq!(recovered, expected_diagnostics());
+
+    let mut fuel_spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    fuel_spec.stateful_global = true;
+    fuel_spec.option_fault = Some(OptionFault::InfiniteLoop);
+    let fuel_wat = build_wat(&fuel_spec);
+    let limits = SandboxLimits {
+        max_fuel: 1_000_000,
+        timeout: None,
+        ..SandboxLimits::default()
+    };
+    let fuel_plugin = CompiledPlugin::from_bytes_with_limits(fuel_wat.as_bytes(), limits).unwrap();
+    let mut worker = fuel_plugin.new_worker();
+    let fuel_error = worker
+        .lint(ast_archive.as_slice(), None, Some(r#"{"limit":3}"#))
+        .err()
+        .unwrap();
+    match fuel_error {
+        PluginHostError::FuelExhausted { limit } => assert_eq!(limit, 1_000_000),
+        other => panic!("expected FuelExhausted, got {other:?}"),
+    }
+    let recovered = worker.lint(ast_archive.as_slice(), None, None).unwrap();
+    assert_eq!(recovered, expected_diagnostics());
+
+    let repeat_error = worker
+        .lint(ast_archive.as_slice(), None, Some(r#"{"limit":3}"#))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(repeat_error, PluginHostError::FuelExhausted { .. }),
+        "got {repeat_error:?}"
+    );
+    let recovered_again = worker.lint(ast_archive.as_slice(), None, None).unwrap();
+    assert_eq!(recovered_again, expected_diagnostics());
+}
+
+#[test]
+fn compiled_plugin_is_send_sync_and_reused_concurrently() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CompiledPlugin>();
+    assert_send_sync::<PluginWorker>();
+
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.expected_entries = Some(1);
+    spec.stateful_global = true;
+    let wat = build_wat(&spec);
+    let plugin = Arc::new(CompiledPlugin::from_bytes(wat.as_bytes()).unwrap());
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let ast_bytes: Arc<Vec<u8>> = Arc::new(ast_archive.as_slice().to_vec());
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let plugin = Arc::clone(&plugin);
+        let ast_bytes = Arc::clone(&ast_bytes);
+        handles.push(std::thread::spawn(move || {
+            let mut worker = PluginWorker::new(Arc::clone(&plugin));
+            let mut outputs = Vec::new();
+            for _ in 0..10 {
+                outputs.push(worker.lint(ast_bytes.as_slice(), None, None).unwrap());
+            }
+            outputs
+        }));
+    }
+
+    let mut total = 0;
+    for handle in handles {
+        let outputs = handle.join().unwrap();
+        for diagnostics in outputs {
+            assert_eq!(diagnostics, expected_diagnostics());
+            total += 1;
+        }
+    }
+    assert_eq!(total, 40);
+}
+
+#[test]
+fn pooling_and_on_demand_modes_have_identical_behavior() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.expected_entries = Some(1);
+    spec.stateful_global = true;
+    let wat = build_wat(&spec);
+    let limits = SandboxLimits::default();
+
+    let default_plugin = CompiledPlugin::from_bytes(wat.as_bytes()).unwrap();
+    assert_eq!(default_plugin.allocator_mode(), AllocatorMode::Pooling);
+
+    let pooling =
+        CompiledPlugin::from_bytes_with_config(wat.as_bytes(), limits, AllocatorMode::Pooling)
+            .unwrap();
+    let on_demand =
+        CompiledPlugin::from_bytes_with_config(wat.as_bytes(), limits, AllocatorMode::OnDemand)
+            .unwrap();
+    assert_eq!(pooling.allocator_mode(), AllocatorMode::Pooling);
+    assert_eq!(on_demand.allocator_mode(), AllocatorMode::OnDemand);
+    assert_eq!(pooling.limits(), on_demand.limits());
+    assert_eq!(pooling.metadata(), on_demand.metadata());
+
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let pooling_diagnostics = pooling.lint(ast_archive.as_slice(), None, None).unwrap();
+    let on_demand_diagnostics = on_demand.lint(ast_archive.as_slice(), None, None).unwrap();
+    assert_eq!(pooling_diagnostics, expected_diagnostics());
+    assert_eq!(pooling_diagnostics, on_demand_diagnostics);
 }
