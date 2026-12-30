@@ -60,11 +60,11 @@ pub fn encode_frame(json_body: &str) -> Vec<u8> {
 
 /// Find the byte offset of the `\r\n\r\n` header terminator at or after `from`.
 fn find_header_end(buf: &[u8], from: usize) -> Option<usize> {
-    if from > buf.len() || buf.len() - from < 4 {
+    let tail = buf.get(from..)?;
+    if tail.len() < 4 {
         return None;
     }
-    buf[from..]
-        .windows(4)
+    tail.windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|relative| from + relative)
 }
@@ -93,8 +93,11 @@ fn parse_header_line(line: &[u8], content_length: &mut Option<u64>) -> Result<()
     let Some(colon) = line.iter().position(|&b| b == b':') else {
         return Err(FrameError::MalformedHeader);
     };
-    let name = trim_ascii_ws(&line[..colon]);
-    let value = trim_ascii_ws(&line[colon + 1..]);
+    let (Some(raw_name), Some(raw_value)) = (line.get(..colon), line.get(colon + 1..)) else {
+        return Err(FrameError::MalformedHeader);
+    };
+    let name = trim_ascii_ws(raw_name);
+    let value = trim_ascii_ws(raw_value);
     if !name.eq_ignore_ascii_case(b"content-length") {
         // Extra headers such as `Content-Type` are tolerated and ignored.
         return Ok(());
@@ -149,11 +152,15 @@ pub fn parse_next_frame(buf: &[u8], pos: usize) -> Result<Option<(String, usize)
     if header_end > pos {
         let mut line_start = pos;
         loop {
-            let rel_end = buf[line_start..header_end]
-                .windows(2)
-                .position(|w| w == b"\r\n");
+            let Some(header_slice) = buf.get(line_start..header_end) else {
+                return Err(FrameError::MalformedHeader);
+            };
+            let rel_end = header_slice.windows(2).position(|w| w == b"\r\n");
             let line_end = rel_end.map_or(header_end, |relative| line_start + relative);
-            parse_header_line(&buf[line_start..line_end], &mut content_length)?;
+            let Some(line) = buf.get(line_start..line_end) else {
+                return Err(FrameError::MalformedHeader);
+            };
+            parse_header_line(line, &mut content_length)?;
             if line_end >= header_end {
                 break;
             }
@@ -174,10 +181,10 @@ pub fn parse_next_frame(buf: &[u8], pos: usize) -> Result<Option<(String, usize)
             max: MAX_FRAME_SIZE,
         });
     };
-    if body_end > buf.len() {
+    let Some(body_bytes) = buf.get(body_start..body_end) else {
         return Ok(None);
-    }
-    let body = std::str::from_utf8(&buf[body_start..body_end])
+    };
+    let body = std::str::from_utf8(body_bytes)
         .map_err(|_| FrameError::InvalidUtf8)?
         .to_string();
     Ok(Some((body, body_end)))
