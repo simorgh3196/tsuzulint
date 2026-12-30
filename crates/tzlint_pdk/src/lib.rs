@@ -5,15 +5,16 @@
 //! [`RuleMeta`]. v1 ships a single Rust PDK; the surface is `no_std` (alloc) so it can sit
 //! on the `wasm32` guest side of the plugin ABI.
 //!
-//! Landed: the diagnostic model + `NodeRef` facade + `RuleMeta` (M1c-1) and the [`Rule`]
-//! trait + [`Context`] (M1c-2). The frozen plugin ABI calling convention is M3 (see
-//! `abi-spec.md`).
+//! Landed: the diagnostic model + `NodeRef` facade + `RuleMeta` (M1c-1), the [`Rule`]
+//! trait + [`Context`] (M1c-2), and the guest-side calling-convention shims
+//! ([`guest`]) plus the [`export_plugin!`] macro (M3c).
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
 mod diagnostic;
+pub mod guest;
 mod meta;
 pub mod morphology;
 mod node;
@@ -24,3 +25,7 @@ pub use meta::{Applicability, Requirements, RuleMeta};
 pub use morphology::{MorphologyError, MorphologyProvider, WhitespaceProvider};
 pub use node::{Children, NodeRef};
 pub use rule::{Context, DocIndex, Rule};
+
+/// Re-export of the ABI crate for macro hygiene. Not part of the public API.
+#[doc(hidden)]
+pub use tzlint_abi as __abi;

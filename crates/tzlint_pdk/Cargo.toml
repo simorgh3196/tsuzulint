@@ -18,3 +18,4 @@ workspace = true
 
 [dependencies]
 tzlint_ast = { path = "../tzlint_ast", version = "0.1.0" }
+tzlint_abi = { path = "../tzlint_abi", version = "0.1.0" }
