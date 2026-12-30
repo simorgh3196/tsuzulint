@@ -31,6 +31,10 @@ pub struct Cli {
     /// Disable the in-memory document cache (lint each file from scratch).
     #[arg(long, global = true)]
     pub no_cache: bool,
+
+    /// Number of worker threads for parallel file linting (default: available CPU cores; 1 = single-threaded).
+    #[arg(short = 'j', long, global = true, value_name = "N")]
+    pub jobs: Option<usize>,
 }
 
 /// The available subcommands.
