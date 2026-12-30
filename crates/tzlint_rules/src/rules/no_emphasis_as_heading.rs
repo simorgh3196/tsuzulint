@@ -5,7 +5,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::nodes_of_kind;
+use crate::md_util::nodes_of_kind_cx;
 
 /// The rule id.
 pub const ID: &str = "no-emphasis-as-heading";
@@ -67,7 +67,7 @@ impl Rule for NoEmphasisAsHeading {
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         // An empty `punctuation` set exempts nothing (`contains` is always false) but must
         // not disable the rule.
-        for paragraph in nodes_of_kind(root, NodeKind::PARAGRAPH) {
+        for paragraph in nodes_of_kind_cx(root, NodeKind::PARAGRAPH, cx) {
             // Top-level paragraphs only.
             if paragraph
                 .parent()

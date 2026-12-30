@@ -5,6 +5,8 @@ use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::sentence_ranges;
+
 /// The rule id.
 pub const ID: &str = "max-comma";
 /// Default maximum number of commas per sentence (upstream default is 4).
@@ -65,35 +67,20 @@ impl Rule for MaxComma {
     fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let base = node.span().start;
         let text = node.text();
-        let mut comma_count = 0usize;
-        let mut sentence_start = 0usize; // byte offset within the block
-        for (i, c) in text.char_indices() {
-            if c == COMMA {
-                comma_count += 1;
-            } else if c == KUTEN {
-                if comma_count > self.max {
-                    let end = i + c.len_utf8(); // include the terminating 。
-                    cx.report(
-                        Span::new(
-                            base.saturating_add(sentence_start as u32),
-                            base.saturating_add(end as u32),
-                        ),
-                        self.message(comma_count),
-                    );
-                }
-                comma_count = 0;
-                sentence_start = i + c.len_utf8();
+        for (start, end) in sentence_ranges(text, KUTEN) {
+            let Some(sentence) = text.get(start..end) else {
+                continue;
+            };
+            let comma_count = sentence.chars().filter(|&c| c == COMMA).count();
+            if comma_count > self.max {
+                cx.report(
+                    Span::new(
+                        base.saturating_add(start as u32),
+                        base.saturating_add(end as u32),
+                    ),
+                    self.message(comma_count),
+                );
             }
-        }
-        // A trailing sentence with no terminating 。.
-        if comma_count > self.max && sentence_start < text.len() {
-            cx.report(
-                Span::new(
-                    base.saturating_add(sentence_start as u32),
-                    base.saturating_add(text.len() as u32),
-                ),
-                self.message(comma_count),
-            );
         }
     }
 }
@@ -119,6 +106,13 @@ mod tests {
         assert!(diagnose(&rule, "a,b,c,d,e。\n").is_empty());
         // Fewer than max also passes.
         assert!(diagnose(&rule, "a,b,c。\n").is_empty());
+    }
+
+    #[test]
+    fn sentence_splits_on_exclamation_question_and_newline() {
+        assert!(diagnose(&MaxComma::new(), "a,b,c,d!e,f,g,h。\n").is_empty());
+        assert!(diagnose(&MaxComma::new(), "a,b,c,d?e,f,g,h。\n").is_empty());
+        assert!(diagnose(&MaxComma::new(), "a,b,c,d\ne,f,g,h。\n").is_empty());
     }
 
     #[test]

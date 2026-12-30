@@ -52,7 +52,9 @@ impl Rule for JaNoRedundantExpression {
         let ast = cx.ast();
 
         let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+            tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        }
 
         // Scan for the こと + が + (できる | 可能) run on adjacent tokens.
         for window in tokens.windows(3) {

@@ -16,12 +16,17 @@
 //!
 //! ```text
 //! offset  size  field
-//! 0       8     magic = b"TZDICTC1"   (the trailing digit is the format version; a bump is a new magic)
-//! 8       2     version: u16 = 1      (must equal 1)
-//! 10      2     member_count: u16 = 8 (must equal 8 — the canonical component set)
-//! 12      64    member table: 8 × { offset: u32, len: u32 }
-//! 76      …     payload: the 8 member byte ranges
+//! 0       8     magic = b"TZDICTC2"   (the trailing digit is the format version; a bump is a new magic)
+//! 8       2     version: u16 = 2      (must equal 2)
+//! 10      2     member_count: u16 = 9 (must equal 9 — the canonical component set)
+//! 12      72    member table: 9 × { offset: u32, len: u32 }
+//! 84      …     payload: the 9 member byte ranges
 //! ```
+//!
+//! Version 2 corresponds to the lindera 7.4.x dictionary format: the prefix dictionary's
+//! daachorse `dict.da` was replaced by the crawdad `dict.trie` plus the `dict.valsidx` prefix-sum
+//! index, so the member set grew from 8 to 9. Version 1 blobs (`TZDICTC1`) are intentionally
+//! rejected and must be re-packed and re-pinned.
 //!
 //! Members are **positional** (identified by table index, not by an embedded name string), which
 //! removes all name-decoding surface. The canonical order matches the backend dictionary's component
@@ -38,41 +43,43 @@
 
 use core::fmt;
 
-/// The 8-byte magic. The trailing `1` is the format version; a future incompatible layout uses a
+/// The 8-byte magic. The trailing `2` is the format version; a future incompatible layout uses a
 /// new magic (and `version`), so the two can never be confused.
-const MAGIC: &[u8; 8] = b"TZDICTC1";
+const MAGIC: &[u8; 8] = b"TZDICTC2";
 
 /// The only supported [`MAGIC`]-companion version.
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 /// The fixed component set: exactly this many members, in this order.
-pub const MEMBER_COUNT: usize = 8;
+pub const MEMBER_COUNT: usize = 9;
 
 /// Bytes before the payload: magic (8) + version (2) + count (2) + table (`MEMBER_COUNT` × 8).
 const HEADER_LEN: usize = 8 + 2 + 2 + MEMBER_COUNT * 8;
 
 /// The canonical members, in table order. The discriminant is the table index, and the order
 /// matches the component load order of the backend's IPADIC dictionary (`metadata` first, then the
-/// prefix-dictionary quartet, the connection matrix, and the two character tables).
+/// five prefix-dictionary blobs, the connection matrix, and the two character tables).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Member {
     /// `metadata.json` — dictionary metadata (JSON).
     Metadata = 0,
-    /// `dict.da` — prefix-dictionary double-array trie.
-    PrefixDa = 1,
+    /// `dict.trie` — prefix-dictionary crawdad trie bytes (walked in place).
+    PrefixTrie = 1,
+    /// `dict.valsidx` — prefix-dictionary value-index prefix sum (`u32` LE records).
+    PrefixValsIdx = 2,
     /// `dict.vals` — prefix-dictionary value blob.
-    PrefixVals = 2,
+    PrefixVals = 3,
     /// `dict.wordsidx` — prefix-dictionary word-index blob.
-    PrefixWordsIdx = 3,
+    PrefixWordsIdx = 4,
     /// `dict.words` — prefix-dictionary word-detail blob.
-    PrefixWords = 4,
+    PrefixWords = 5,
     /// `matrix.mtx` — connection-cost matrix.
-    ConnectionMatrix = 5,
+    ConnectionMatrix = 6,
     /// `char_def.bin` — character-definition table.
-    CharDef = 6,
+    CharDef = 7,
     /// `unk.bin` — unknown-word dictionary.
-    Unknown = 7,
+    Unknown = 8,
 }
 
 /// A failure to parse or build a [`DictContainer`].
@@ -148,8 +155,11 @@ impl<'a> DictContainer<'a> {
     #[must_use]
     pub fn member(&self, member: Member) -> &'a [u8] {
         // `member as usize` is always in `0..MEMBER_COUNT` (the enum has exactly that many
-        // variants), so this index never panics.
-        self.members[member as usize]
+        // variants), so this lookup always succeeds.
+        self.members
+            .get(member as usize)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// `metadata.json` bytes.
@@ -157,10 +167,15 @@ impl<'a> DictContainer<'a> {
     pub fn metadata(&self) -> &'a [u8] {
         self.member(Member::Metadata)
     }
-    /// `dict.da` (prefix-dictionary trie) bytes.
+    /// `dict.trie` (prefix-dictionary trie) bytes.
     #[must_use]
-    pub fn prefix_da(&self) -> &'a [u8] {
-        self.member(Member::PrefixDa)
+    pub fn prefix_trie(&self) -> &'a [u8] {
+        self.member(Member::PrefixTrie)
+    }
+    /// `dict.valsidx` (prefix-dictionary value-index) bytes.
+    #[must_use]
+    pub fn prefix_vals_idx(&self) -> &'a [u8] {
+        self.member(Member::PrefixValsIdx)
     }
     /// `dict.vals` bytes.
     #[must_use]
@@ -196,14 +211,14 @@ impl<'a> DictContainer<'a> {
 
 /// Read a little-endian `u16` at `off`, or `None` if it runs past `data`.
 fn read_u16(data: &[u8], off: usize) -> Option<u16> {
-    let bytes = data.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+    let bytes: [u8; 2] = data.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(bytes))
 }
 
 /// Read a little-endian `u32` at `off`, or `None` if it runs past `data`.
 fn read_u32(data: &[u8], off: usize) -> Option<u32> {
-    let bytes = data.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    let bytes: [u8; 4] = data.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 
 /// Parse `data` as a [`DictContainer`], borrowing its member ranges.
@@ -272,7 +287,7 @@ pub fn encode(members: &[&[u8]; MEMBER_COUNT]) -> Result<Vec<u8>, ContainerError
     let mut out = Vec::with_capacity(HEADER_LEN + payload_len);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
-    // `MEMBER_COUNT` is 8, well within u16.
+    // `MEMBER_COUNT` is 9, well within u16.
     out.extend_from_slice(&(MEMBER_COUNT as u16).to_le_bytes());
 
     let mut offset = u32::try_from(HEADER_LEN).map_err(|_| ContainerError::EncodeOverflow)?;
@@ -294,11 +309,12 @@ pub fn encode(members: &[&[u8]; MEMBER_COUNT]) -> Result<Vec<u8>, ContainerError
 mod tests {
     use super::*;
 
-    /// Eight distinguishable dummy members (different bytes + lengths, including an empty one).
+    /// Nine distinguishable dummy members (different bytes + lengths, including an empty one).
     fn sample() -> [Vec<u8>; MEMBER_COUNT] {
         [
             b"{\"metadata\":1}".to_vec(),
             vec![0xDA; 5],
+            vec![0x01, 0x02],
             vec![0x01, 0x02, 0x03],
             vec![0x10, 0x11],
             vec![0x20],
@@ -325,9 +341,9 @@ mod tests {
         }
         // The named accessors agree with positional order.
         assert_eq!(parsed.metadata(), members[0]);
-        assert_eq!(parsed.prefix_da(), members[1]);
-        assert_eq!(parsed.unknown(), members[7]);
-        assert_eq!(parsed.connection_matrix(), members[5]);
+        assert_eq!(parsed.prefix_trie(), members[1]);
+        assert_eq!(parsed.unknown(), members[8]);
+        assert_eq!(parsed.connection_matrix(), members[6]);
     }
 
     #[test]
@@ -366,18 +382,18 @@ mod tests {
     fn parse_rejects_unsupported_version() {
         let members = sample();
         let mut blob = encode(&refs(&members)).unwrap();
-        blob[8] = 2; // version low byte
+        blob[8] = 3; // version low byte
         blob[9] = 0;
         assert_eq!(
             parse(&blob).unwrap_err(),
-            ContainerError::UnsupportedVersion(2)
+            ContainerError::UnsupportedVersion(3)
         );
     }
 
     #[test]
     fn parse_rejects_a_wrong_member_count() {
         let members = sample();
-        for bad in [0u16, 7, 9, 65535] {
+        for bad in [0u16, 7, 8, 10, 65535] {
             let mut blob = encode(&refs(&members)).unwrap();
             blob[10] = (bad & 0xFF) as u8;
             blob[11] = (bad >> 8) as u8;
@@ -412,8 +428,8 @@ mod tests {
     fn parse_rejects_a_member_pointing_past_the_end() {
         let members = sample();
         let mut blob = encode(&refs(&members)).unwrap();
-        // Member 7 (last): make its len reach one past the blob end.
-        let entry = 12 + 7 * 8;
+        // Member 8 (last): make its len reach one past the blob end.
+        let entry = 12 + 8 * 8;
         let offset = u32::from_le_bytes(blob[entry..entry + 4].try_into().unwrap());
         let too_long = (blob.len() as u32 - offset) + 1;
         blob[entry + 4..entry + 8].copy_from_slice(&too_long.to_le_bytes());
@@ -446,7 +462,7 @@ mod tests {
         let parsed = parse(&blob).unwrap();
         assert!(
             parsed.unknown().is_empty(),
-            "member 7 is empty by construction"
+            "member 8 is empty by construction"
         );
     }
 
@@ -459,9 +475,9 @@ mod tests {
         );
         assert!(ContainerError::BadMagic.to_string().contains("magic"));
         assert!(
-            ContainerError::UnsupportedVersion(2)
+            ContainerError::UnsupportedVersion(3)
                 .to_string()
-                .contains("version 2")
+                .contains("version 3")
         );
         assert!(ContainerError::BadMemberCount(7).to_string().contains('7'));
         assert!(

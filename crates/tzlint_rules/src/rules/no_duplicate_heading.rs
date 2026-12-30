@@ -4,7 +4,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{heading_inner_text, heading_level, nodes_of_kind};
+use crate::md_util::{heading_inner_text, heading_level, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "no-duplicate-heading";
@@ -51,7 +51,7 @@ impl Rule for NoDuplicateHeading {
         let mut known: Vec<Vec<String>> = vec![Vec::new(); 7];
         let mut active = 1usize;
         let mut last_level = 1usize;
-        for heading in nodes_of_kind(root, NodeKind::HEADING) {
+        for heading in nodes_of_kind_cx(root, NodeKind::HEADING, cx) {
             let text = heading_inner_text(heading.text());
             let Some(level) = heading_level(heading.text()) else {
                 continue;
@@ -60,21 +60,25 @@ impl Rule for NoDuplicateHeading {
             if self.siblings_only {
                 while last_level < level {
                     last_level += 1;
-                    known[last_level].clear();
+                    if let Some(slot) = known.get_mut(last_level) {
+                        slot.clear();
+                    }
                 }
                 while last_level > level {
-                    known[last_level].clear();
+                    if let Some(slot) = known.get_mut(last_level) {
+                        slot.clear();
+                    }
                     last_level -= 1;
                 }
                 active = level;
             }
-            if known[active].contains(&text) {
+            if known.get(active).is_some_and(|seen| seen.contains(&text)) {
                 cx.report(
                     heading.span(),
                     format!("Multiple headings with the same content: \"{text}\"."),
                 );
-            } else {
-                known[active].push(text);
+            } else if let Some(slot) = known.get_mut(active) {
+                slot.push(text);
             }
         }
     }

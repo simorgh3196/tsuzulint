@@ -5,7 +5,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, ancestors, container_prefix_len, first_non_ws, nodes_of_kind};
+use crate::md_util::{LineMap, ancestors, container_prefix_len, first_non_ws, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "ul-indent";
@@ -88,8 +88,8 @@ impl Rule for UlIndent {
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         // Spans are document-absolute, so the line map must cover the whole document. It is
         // built once at the ROOT and shared by every list, instead of once per list.
-        let map = LineMap::new(root.text());
-        for list in nodes_of_kind(root, NodeKind::LIST) {
+        let map = LineMap::from_context(root, cx);
+        for list in nodes_of_kind_cx(root, NodeKind::LIST, cx) {
             self.check_list(&map, list, cx);
         }
     }

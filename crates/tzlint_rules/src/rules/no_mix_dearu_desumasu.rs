@@ -22,11 +22,10 @@ use tzlint_ast::morphology::{ArchivedMorphologyV1, ArchivedToken, FeatureKey, La
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::{MORPHOLOGY_SENTENCE_TERMINATORS, SentenceCursor};
+
 /// The rule id.
 pub const ID: &str = "no-mix-dearu-desumasu";
-
-/// Sentence terminators that end a sentence for style classification.
-const TERMINATORS: [char; 7] = ['。', '．', '.', '！', '？', '!', '?'];
 
 /// A Japanese sentence style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +151,7 @@ impl Rule for NoMixDearuDesumasu {
     }
 }
 
-/// Classify every sentence in one prose block (split on [`TERMINATORS`]) and append each
+/// Classify every sentence in one prose block (split on [`MORPHOLOGY_SENTENCE_TERMINATORS`]) and append each
 /// classifiable sentence's `(style, determining-token span)` to `out`.
 fn classify_block<'ast>(
     node: NodeRef<'ast>,
@@ -163,24 +162,20 @@ fn classify_block<'ast>(
     let base = node.span().start;
     let text = node.text();
     let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-    // The `(node, surface.start)` emission order is a producer contract, not enforced — sort.
-    tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+    // The `(node, surface.start)` emission order is a producer contract, not enforced — sort
+    // only when needed.
+    if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+    }
 
-    // Sentence index of a byte offset = the number of terminators before it within the block.
-    let sentence_idx = |start: u32| -> usize {
-        let upto = start.saturating_sub(base) as usize;
-        text.get(..upto)
-            .unwrap_or("")
-            .chars()
-            .filter(|c| TERMINATORS.contains(c))
-            .count()
-    };
+    // Single linear sweep: sentence index of a byte offset = terminators before it in the block.
+    let mut cursor = SentenceCursor::with_terminators(text, base, &MORPHOLOGY_SENTENCE_TERMINATORS);
 
     // Group source-ordered tokens by sentence, then classify each sentence's final predicate.
     let mut groups: BTreeMap<usize, Vec<&ArchivedToken>> = BTreeMap::new();
     for &t in &tokens {
         groups
-            .entry(sentence_idx(t.surface().start))
+            .entry(cursor.sentence_of(t.surface().start))
             .or_default()
             .push(t);
     }

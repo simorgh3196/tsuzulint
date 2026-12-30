@@ -2,6 +2,8 @@
 # in test code, where an unexpected `Err`/`None` *should* fail the test loudly.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
 
 # Centralized-I/O guard: raw file/network APIs are disallowed outside the single
 # `tzlint_core::io` wrappers (which opt out with a justified `#[allow(...)]`).
@@ -14,6 +16,16 @@ disallowed-methods = [
     { path = "std::fs::read_dir", reason = "use tzlint_core::io::Host::list_dir" },
     { path = "std::fs::create_dir", reason = "use tzlint_core::io::Host::create_dir_all" },
     { path = "std::fs::create_dir_all", reason = "use tzlint_core::io::Host::create_dir_all" },
+    { path = "std::fs::File::open", reason = "use tzlint_core::io::Host" },
+    { path = "std::fs::File::create", reason = "use tzlint_core::io::Host" },
+    { path = "std::fs::OpenOptions::new", reason = "use tzlint_core::io::Host" },
+    { path = "std::fs::metadata", reason = "use tzlint_core::io::Host" },
+    { path = "std::fs::symlink_metadata", reason = "use tzlint_core::io::Host" },
+    { path = "std::fs::rename", reason = "use tzlint_core::io::Host" },
+    { path = "std::fs::copy", reason = "use tzlint_core::io::Host" },
+    { path = "std::fs::canonicalize", reason = "use tzlint_core::io::Host" },
+    { path = "std::fs::DirBuilder::new", reason = "use tzlint_core::io::Host" },
+    { path = "std::net::TcpStream::connect", reason = "network egress must go through tzlint_cli::host::CliHost::fetch" },
+    { path = "std::net::UdpSocket::bind", reason = "network egress must go through tzlint_cli::host::CliHost::fetch" },
+    { path = "std::process::Command::new", reason = "spawning subprocesses is disallowed in tzlint crates" },
 ]
-# `std::fs::DirBuilder` is the only other directory-creation route; it is unused anywhere in the
-# workspace, so it is left unguarded rather than adding a speculative entry. Revisit if introduced.

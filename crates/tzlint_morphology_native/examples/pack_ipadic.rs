@@ -13,7 +13,8 @@
 //!
 //! The config `pin` is BLAKE3 over the **compressed** `ipadic.dict.zst` (the value
 //! `provision_dictionary` verifies). Re-pack and re-pin on any lindera-dictionary version bump:
-//! the container embeds version-coupled rkyv/daachorse blobs.
+//! the container embeds version-coupled crawdad/rkyv/connection-matrix blobs, and lindera 7.4.x
+//! uses the 9-member container format (`TZDICTC2`).
 
 use std::error::Error;
 use std::path::Path;
@@ -21,7 +22,7 @@ use std::path::Path;
 use lindera::dictionary::load_dictionary;
 use tzlint_core::dict::container;
 use tzlint_core::io::{Host, NativeHost};
-use tzlint_morphology_native::extract_components;
+use tzlint_morphology_native::{embedded_ipadic_prefix_blobs, extract_components};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let out = std::env::args()
@@ -29,8 +30,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or("usage: pack_ipadic <out.dict>")?;
 
     let dictionary = load_dictionary("embedded://ipadic").map_err(|e| e.to_string())?;
-    let components = extract_components(&dictionary).map_err(|e| e.to_string())?;
-    let refs: [&[u8]; container::MEMBER_COUNT] = std::array::from_fn(|i| components[i].as_slice());
+    // lindera 7 keeps the raw `dict.trie`/`dict.valsidx` bytes private on `PrefixDictionary`, so
+    // the packaging path gets them from the embedded dictionary's build-time component files.
+    let (trie, vals_idx) = embedded_ipadic_prefix_blobs();
+    let components = extract_components(&dictionary, trie, vals_idx).map_err(|e| e.to_string())?;
+    let refs: [&[u8]; container::MEMBER_COUNT] =
+        std::array::from_fn(|i| components.get(i).map(Vec::as_slice).unwrap_or_default());
     let blob = container::encode(&refs).map_err(|e| e.to_string())?;
 
     // Write through the centralized Host boundary (atomic temp-then-rename), the same way the

@@ -7,7 +7,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::nodes_in_document_order;
+use crate::md_util::nodes_in_document_order_cx;
 
 /// The rule id.
 pub const ID: &str = "no-space-in-emphasis";
@@ -46,18 +46,17 @@ fn marker_hits(node: NodeRef<'_>) -> Vec<MarkerHit> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if b == b'*' || b == b'_' {
             let mut j = i;
-            while j < bytes.len() && bytes[j] == b {
+            while bytes.get(j) == Some(&b) {
                 j += 1;
             }
             let run = j - i;
             // A marker escaped by an odd run of backslashes is literal text, not a candidate.
             let mut backslashes = 0usize;
             let mut k = i;
-            while k > 0 && bytes[k - 1] == b'\\' {
+            while k > 0 && bytes.get(k - 1) == Some(&b'\\') {
                 backslashes += 1;
                 k -= 1;
             }
@@ -105,7 +104,7 @@ impl Rule for NoSpaceInEmphasis {
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
         // Group bare markers by their parent (markers in different blocks never pair).
-        for node in nodes_in_document_order(root) {
+        for node in nodes_in_document_order_cx(root, cx) {
             let children: Vec<NodeRef> = node
                 .children()
                 .filter(|c| c.kind() == NodeKind::TEXT)
@@ -129,23 +128,25 @@ impl Rule for NoSpaceInEmphasis {
                 let group: Vec<MarkerHit> =
                     hits.iter().copied().filter(|h| h.marker == key).collect();
                 for pair in group.chunks(2) {
-                    if pair.len() < 2 {
+                    let Some(&start) = pair.first() else {
                         continue;
-                    }
-                    let (start, end) = (pair[0], pair[1]);
+                    };
+                    let Some(&end) = pair.get(1) else {
+                        continue;
+                    };
                     if start.offset == end.offset {
                         continue;
                     }
                     // Whitespace directly after the opening marker, followed by a non-space.
-                    let after = &text[start.offset + start.marker.len()..];
+                    let after = text.get(start.offset + start.marker.len()..).unwrap_or("");
                     let ws: usize = after
                         .bytes()
                         .take_while(|b| matches!(b, b' ' | b'\t'))
                         .count();
                     if ws > 0
-                        && after[ws..]
-                            .chars()
-                            .next()
+                        && after
+                            .get(ws..)
+                            .and_then(|rest| rest.chars().next())
                             .is_some_and(|c| !c.is_whitespace())
                     {
                         cx.report(
@@ -157,7 +158,7 @@ impl Rule for NoSpaceInEmphasis {
                         );
                     }
                     // Whitespace directly before the closing marker, preceded by a non-space.
-                    let before = &text[..end.offset];
+                    let before = text.get(..end.offset).unwrap_or("");
                     let ws_end: usize = before
                         .bytes()
                         .rev()
@@ -165,8 +166,9 @@ impl Rule for NoSpaceInEmphasis {
                         .count();
                     if ws_end > 0
                         && before
-                            .as_bytes()
-                            .get(before.len() - ws_end - 1)
+                            .len()
+                            .checked_sub(ws_end + 1)
+                            .and_then(|idx| before.as_bytes().get(idx))
                             .is_some_and(|b| !matches!(b, b' ' | b'\t' | b'\n'))
                     {
                         cx.report(

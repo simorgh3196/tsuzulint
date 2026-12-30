@@ -33,11 +33,13 @@ impl std::error::Error for ParseError {}
 /// every [`Span`] is a byte offset into it (so spans match what the user sees). The root of
 /// the tree is always [`NodeId(0)`](NodeId), a `Root` node spanning the whole document.
 pub fn parse(source: &str) -> Result<Ast, ParseError> {
+    // Span offsets are u32, so the source must fit in `MAX_SOURCE_LEN`. Check the original
+    // source length *before* BOM stripping so a BOM-prefixed `&str` over the limit is rejected
+    // rather than silently accepted (the BOM rebase could otherwise saturate downstream).
+    // Reject oversize input rather than silently truncating offsets. (A smaller MAX_FILE cap
+    // arrives with the io layer.)
+    check_source_len(source.len())?;
     let text = source.strip_prefix('\u{feff}').unwrap_or(source);
-    // Span offsets are u32, so the source must fit in `MAX_SOURCE_LEN`. Reject oversize
-    // input rather than silently truncating offsets. (A smaller MAX_FILE cap arrives with
-    // the io layer.)
-    check_source_len(text.len())?;
     // markdown-rs's `to_mdast` recurses on block-container nesting and *aborts* (stack
     // overflow, which is uncatchable) on pathological input — e.g. `"> ".repeat(5000)`
     // (~10 KB) or an indent-nested list — so a byte-size cap alone would not catch it.
@@ -105,42 +107,57 @@ const MAX_NESTING_DEPTH: usize = 1000;
 /// the limit, so it is false-positive free in practice.
 fn estimate_max_nesting_depth(source: &str) -> usize {
     let mut max = 0usize;
+    let mut open_fence: Option<(u8, usize)> = None;
     for line in source.lines() {
         let bytes = line.as_bytes();
+        // Track fenced code blocks: indented code inside a fence is literal content, not block
+        // nesting, so it must not trip the depth limit.
+        if let Some((fence_char, fence_len)) = open_fence {
+            if let Some((close_char, close_len)) = fence_run(bytes)
+                && close_char == fence_char
+                && close_len >= fence_len
+            {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some((fence_char, fence_len)) = fence_run(bytes) {
+            open_fence = Some((fence_char, fence_len));
+            continue;
+        }
+        let is_blank = |byte: Option<&u8>| byte.is_some_and(|&b| b == b' ' || b == b'\t');
         let mut i = 0usize;
         // Leading indentation = ancestor container depth (>= 2 columns per list level).
         let mut indent_cols = 0usize;
-        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-            indent_cols += if bytes[i] == b'\t' { 4 } else { 1 };
+        while let Some(&byte) = bytes.get(i) {
+            if byte != b' ' && byte != b'\t' {
+                break;
+            }
+            indent_cols += if byte == b'\t' { 4 } else { 1 };
             i += 1;
         }
         let mut depth = indent_cols / 2;
         // Container openers on this line (spaces between markers are allowed).
         loop {
-            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            while is_blank(bytes.get(i)) {
                 i += 1;
             }
-            if i >= bytes.len() {
+            let Some(&b) = bytes.get(i) else {
                 break;
-            }
-            let b = bytes[i];
+            };
             if b == b'>' {
                 depth += 1;
                 i += 1;
-            } else if matches!(b, b'-' | b'+' | b'*')
-                && i + 1 < bytes.len()
-                && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t')
-            {
+            } else if matches!(b, b'-' | b'+' | b'*') && is_blank(bytes.get(i + 1)) {
                 depth += 1;
                 i += 2;
             } else if b.is_ascii_digit() {
                 let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                while bytes.get(j).is_some_and(|b| b.is_ascii_digit()) {
                     j += 1;
                 }
-                if j + 1 < bytes.len()
-                    && matches!(bytes[j], b'.' | b')')
-                    && (bytes[j + 1] == b' ' || bytes[j + 1] == b'\t')
+                if bytes.get(j).is_some_and(|&b| b == b'.' || b == b')')
+                    && is_blank(bytes.get(j + 1))
                 {
                     depth += 1;
                     i = j + 2;
@@ -157,6 +174,24 @@ fn estimate_max_nesting_depth(source: &str) -> usize {
         }
     }
     max
+}
+
+/// If `line` begins (after up to three leading spaces) with a run of at least three backticks or
+/// tildes, return the fence character and run length.
+fn fence_run(line: &[u8]) -> Option<(u8, usize)> {
+    let mut i = 0usize;
+    while i < line.len() && i < 3 && line.get(i) == Some(&b' ') {
+        i += 1;
+    }
+    let ch = *line.get(i)?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let mut len = 0usize;
+    while line.get(i + len) == Some(&ch) {
+        len += 1;
+    }
+    if len >= 3 { Some((ch, len)) } else { None }
 }
 
 /// Map an mdast node to its frozen [`NodeKind`].
@@ -222,10 +257,11 @@ fn span_of(node: &mdast::Node, fallback: Span) -> Span {
 fn transform(root: &mdast::Node, text: &str) -> Ast {
     let mut nodes: Vec<Node> = Vec::new();
     let root_span = Span::new(0, text.len() as u32);
+    let root_node_span = span_of(root, root_span);
     // The root's parent is itself, by the AstCoreV1 convention.
     nodes.push(Node {
         kind: map_kind(root),
-        span: span_of(root, root_span),
+        span: root_node_span,
         parent: NodeId(0),
         first_child: OptionNodeId::NONE,
         next_sibling: OptionNodeId::NONE,
@@ -245,7 +281,7 @@ fn transform(root: &mdast::Node, text: &str) -> Ast {
         stack.push(Frame {
             children: children.iter(),
             parent: NodeId(0),
-            parent_span: nodes[0].span,
+            parent_span: root_node_span,
             last_child: None,
         });
     }
@@ -274,8 +310,16 @@ fn transform(root: &mdast::Node, text: &str) -> Ast {
             next_sibling: OptionNodeId::NONE,
         });
         match prev {
-            Some(p) => nodes[p.0 as usize].next_sibling = OptionNodeId::some(id),
-            None => nodes[parent.0 as usize].first_child = OptionNodeId::some(id),
+            Some(p) => {
+                if let Some(node) = nodes.get_mut(p.0 as usize) {
+                    node.next_sibling = OptionNodeId::some(id);
+                }
+            }
+            None => {
+                if let Some(node) = nodes.get_mut(parent.0 as usize) {
+                    node.first_child = OptionNodeId::some(id);
+                }
+            }
         }
         if let Some(frame) = stack.last_mut() {
             frame.last_child = Some(id);
@@ -478,6 +522,21 @@ mod tests {
         ] {
             assert!(parse(&bomb).is_err(), "deep nesting should be a ParseError");
         }
+    }
+
+    #[test]
+    fn deeply_indented_code_inside_fenced_blocks_is_not_rejected() {
+        let code = format!("{}code\n", " ".repeat(3000));
+        for fence in ["```", "~~~~"] {
+            let src = format!("{fence}\n{code}{fence}\n");
+            assert!(parse(&src).is_ok(), "fenced code must parse for {fence}");
+        }
+        // A fence opened with four backticks is not closed by three backticks.
+        let src = format!("````\n```\n{code}````\n");
+        assert!(parse(&src).is_ok());
+        // After the fence closes, genuinely deep nesting is still rejected.
+        let pathological = format!("```\n{code}```\n{}", "> ".repeat(5000));
+        assert!(parse(&pathological).is_err());
     }
 
     #[test]

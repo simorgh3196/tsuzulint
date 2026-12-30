@@ -8,7 +8,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{html_tags, nodes_of_kind};
+use crate::md_util::{html_tags, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "no-inline-html";
@@ -79,7 +79,7 @@ impl Rule for NoInlineHtml {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        for html in nodes_of_kind(root, NodeKind::HTML) {
+        for html in nodes_of_kind_cx(root, NodeKind::HTML, cx) {
             let in_table = in_table(html);
             let allowed = if in_table {
                 &self.table_allowed_elements

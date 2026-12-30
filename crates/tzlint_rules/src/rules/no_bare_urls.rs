@@ -3,7 +3,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::nodes_of_kind;
+use crate::md_util::nodes_of_kind_cx;
 
 /// The rule id.
 pub const ID: &str = "no-bare-urls";
@@ -35,7 +35,7 @@ impl Rule for NoBareUrls {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        for link in nodes_of_kind(root, NodeKind::LINK) {
+        for link in nodes_of_kind_cx(root, NodeKind::LINK, cx) {
             let text = link.text();
             // Autolinks written with `<…>` start with `<`; inline links start with `[`; a bare
             // URL starts directly with the scheme or `www.`. Schemes match ASCII

@@ -74,13 +74,19 @@ impl Rule for JaUnnaturalAlphabet {
         let n = chars.len();
 
         for i in 1..n.saturating_sub(1) {
-            let (off, ch) = chars[i];
+            let Some(&(off, ch)) = chars.get(i) else {
+                continue;
+            };
             if !is_alphabet(ch) {
                 continue;
             }
             // Neighbour must both be Japanese characters.
-            let prev_ch = chars[i - 1].1;
-            let next_ch = chars[i + 1].1;
+            let Some(&(_, prev_ch)) = chars.get(i - 1) else {
+                continue;
+            };
+            let Some(&(_, next_ch)) = chars.get(i + 1) else {
+                continue;
+            };
             if !is_japanese(prev_ch) || !is_japanese(next_ch) {
                 continue;
             }
@@ -130,8 +136,8 @@ fn is_japanese(c: char) -> bool {
         'ぁ'..='ん' | 'ァ'..='ヶ' | 'ー' |
         // Japanese punctuation used in prose
         '。' | '、' | '・' | '−' |
-        // Halfwidth and Fullwidth Forms (includes full-width ASCII, half-width Kana)
-        '\u{FF00}'..='\u{FFEF}'
+        // Half-width Katakana block only (excludes full-width Latin ａ..ｚ / Ａ..Ｚ)
+        '\u{FF61}'..='\u{FF9F}'
     )
 }
 
@@ -166,7 +172,7 @@ fn is_allowed(ch: char, next: char) -> bool {
         // [a-zA-Z]言語 — any single letter before 言 is fine (C言語, R言語, …)
         return true;
     }
-    if matches!(lower, 'x' | 'y' | 'z') && matches!(next, '座' | '軸') {
+    if matches!(lower, 'x'..='z') && matches!(next, '座' | '軸') {
         return true;
     }
 
@@ -294,6 +300,12 @@ mod tests {
         // English word — neighbours are ASCII, not Japanese
         assert!(diagnose(&rule(), "API\n").is_empty());
         assert!(diagnose(&rule(), "hello world\n").is_empty());
+    }
+
+    #[test]
+    fn fullwidth_latin_run_is_not_flagged() {
+        // Full-width Latin letters are not "Japanese neighbors", so a run of them is clean.
+        assert!(diagnose(&rule(), "日本語ａｂｃです。\n").is_empty());
     }
 
     #[test]

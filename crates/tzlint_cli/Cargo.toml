@@ -53,3 +53,5 @@ glob = "0.3"
 # JSON output. The diagnostic model is serde-free (it is `no_std`/ABI-frozen), so the CLI
 # builds the JSON document itself from the diagnostic fields rather than deriving `Serialize`.
 serde_json = { workspace = true }
+# The synchronous LSP server for `tzlint lsp` (stdio JSON-RPC, shared `lint_document` dispatch).
+tzlint_lsp = { path = "../tzlint_lsp", version = "0.1.0" }

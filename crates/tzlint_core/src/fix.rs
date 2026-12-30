@@ -70,14 +70,40 @@ pub fn apply_fixes(source: &str, diagnostics: &[Diagnostic]) -> FixPass {
     }
 }
 
-/// Lint-and-fix `source` to a fixpoint over the processor seam: select a processor by `ext`,
-/// extract its regions (or whole AST), lint each with the rules its tag resolves to in `rules`,
-/// and apply the collected fixes — repeating until the text stops changing or [`MAX_FIX_PASSES`]
-/// is reached (which guarantees termination). Returns the fixed text; a parse failure leaves the
-/// current text unchanged.
+/// Lint-and-fix `source` to a fixpoint over the processor seam, returning a parse failure as
+/// [`Err`] instead of silently keeping the input unchanged.
+///
+/// Selects a processor by `ext`, extracts its regions (or whole AST), lints each with the rules
+/// its tag resolves to in `rules`, and applies the collected fixes — repeating until the text
+/// stops changing or [`MAX_FIX_PASSES`] is reached (which guarantees termination).
 ///
 /// Fixes land in absolute source coordinates, so a CSV/TSV fix changes only its cell while the
 /// structural bytes (delimiters, header, untargeted columns) stay intact.
+pub fn try_fix(
+    ext: Option<&str>,
+    source: &str,
+    registry: &crate::Registry,
+    processor_cfg: &crate::ProcessorConfig,
+    rules: &crate::RegionRules,
+    morphology: Option<&crate::MorphologyRegistry>,
+) -> Result<String, crate::ParseError> {
+    let mut text = source.to_string();
+    for _ in 0..MAX_FIX_PASSES {
+        let diagnostics =
+            crate::lint_document(ext, &text, registry, processor_cfg, rules, morphology)?;
+        let pass = apply_fixes(&text, &diagnostics);
+        if pass.output == text {
+            break; // fixpoint: nothing changed
+        }
+        text = pass.output;
+    }
+    Ok(text)
+}
+
+/// Lint-and-fix `source` to a fixpoint over the processor seam.
+///
+/// Backward-compatible wrapper around [`try_fix`]: a parse failure leaves the current text
+/// unchanged.
 #[must_use]
 pub fn fix(
     ext: Option<&str>,
@@ -87,20 +113,8 @@ pub fn fix(
     rules: &crate::RegionRules,
     morphology: Option<&crate::MorphologyRegistry>,
 ) -> String {
-    let mut text = source.to_string();
-    for _ in 0..MAX_FIX_PASSES {
-        let Ok(diagnostics) =
-            crate::lint_document(ext, &text, registry, processor_cfg, rules, morphology)
-        else {
-            break;
-        };
-        let pass = apply_fixes(&text, &diagnostics);
-        if pass.output == text {
-            break; // fixpoint: nothing changed
-        }
-        text = pass.output;
-    }
-    text
+    try_fix(ext, source, registry, processor_cfg, rules, morphology)
+        .unwrap_or_else(|_| source.to_string())
 }
 
 #[cfg(test)]
@@ -263,6 +277,35 @@ mod tests {
         let rules = RegionRules::base_only(vec![Box::new(ReplaceXWithY::new())]);
         let out = fix(Some("csv"), source, &registry, &pcfg, &rules, None);
         assert_eq!(out, "id,body\n1,y\n2,y\n");
+    }
+
+    #[test]
+    fn try_fix_surfaces_parse_errors() {
+        let registry = crate::Registry::with_builtins();
+        let rules = crate::RegionRules::base_only(vec![]);
+        let pathological = "> ".repeat(5000);
+        let err = try_fix(
+            Some("md"),
+            &pathological,
+            &registry,
+            &crate::ProcessorConfig::default(),
+            &rules,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("nests"), "{err}");
+        // The backward-compatible wrapper keeps the input unchanged on parse failure.
+        assert_eq!(
+            fix(
+                Some("md"),
+                &pathological,
+                &registry,
+                &crate::ProcessorConfig::default(),
+                &rules,
+                None,
+            ),
+            pathological
+        );
     }
 
     #[test]

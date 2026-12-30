@@ -1,12 +1,89 @@
 //! The [`Rule`] trait and the per-rule [`Context`] the engine drives.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use tzlint_ast::morphology::{ArchivedMorphologyV1, ArchivedToken};
-use tzlint_ast::{ArchivedAst, NodeId, Span};
+use tzlint_ast::{ArchivedAst, NodeId, NodeKind, Span};
 
 use crate::{Diagnostic, Fix, NodeRef, RuleId, RuleMeta, Severity};
+
+/// Shared, read-only document index precomputed once per `Engine::lint` call and attached to
+/// every rule's [`Context`].
+///
+/// It holds the document pre-order, the line-start table, and the per-line code-block bitmap,
+/// so document-level rules can borrow these shared structures instead of re-walking the tree or
+/// rescanning the source text in every rule.
+pub struct DocIndex {
+    preorder: Vec<NodeId>,
+    line_starts: Vec<usize>,
+    code_lines: Vec<bool>,
+}
+
+impl DocIndex {
+    /// Build the shared index from the document's pre-order node ids.
+    #[must_use]
+    pub fn build(ast: &ArchivedAst, preorder: Vec<NodeId>) -> Self {
+        let text = ast.text();
+        let mut line_starts = Vec::new();
+        line_starts.push(0usize);
+        for (index, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(index + 1);
+            }
+        }
+        let mut code_lines = vec![false; line_starts.len()];
+        for &id in &preorder {
+            let Some(node) = ast.node(id) else {
+                continue;
+            };
+            if node.kind() != NodeKind::CODE {
+                continue;
+            }
+            let span = node.span();
+            let start = line_index(&line_starts, span.start as usize);
+            let end = line_index(&line_starts, span.end.saturating_sub(1) as usize);
+            let hi = end.min(code_lines.len().saturating_sub(1));
+            for line in start..=hi {
+                if let Some(slot) = code_lines.get_mut(line) {
+                    *slot = true;
+                }
+            }
+        }
+        DocIndex {
+            preorder,
+            line_starts,
+            code_lines,
+        }
+    }
+
+    /// The document's nodes in pre-order (document order).
+    #[must_use]
+    pub fn preorder(&self) -> &[NodeId] {
+        &self.preorder
+    }
+
+    /// Byte offsets of the start of each line (always begins with `0`).
+    #[must_use]
+    pub fn line_starts(&self) -> &[usize] {
+        &self.line_starts
+    }
+
+    /// Per-line flag: `true` when the line is covered by a `CODE` node.
+    #[must_use]
+    pub fn code_lines(&self) -> &[bool] {
+        &self.code_lines
+    }
+}
+
+/// The 0-based line containing byte `offset` in a line-start table.
+fn line_index(line_starts: &[usize], offset: usize) -> usize {
+    match line_starts.binary_search(&offset) {
+        Ok(line) => line,
+        Err(insert) => insert.saturating_sub(1),
+    }
+}
 
 /// Per-rule, per-file scratch the engine hands to a rule during the single walk.
 ///
@@ -18,6 +95,7 @@ use crate::{Diagnostic, Fix, NodeRef, RuleId, RuleMeta, Severity};
 pub struct Context<'ast> {
     ast: &'ast ArchivedAst,
     morphology: Option<&'ast ArchivedMorphologyV1>,
+    doc_index: Option<&'ast DocIndex>,
     rule_id: RuleId,
     severity: Severity,
     diagnostics: Vec<Diagnostic>,
@@ -31,6 +109,7 @@ impl<'ast> Context<'ast> {
         Context {
             ast,
             morphology: None,
+            doc_index: None,
             rule_id,
             severity,
             diagnostics: Vec::new(),
@@ -46,6 +125,20 @@ impl<'ast> Context<'ast> {
     pub fn with_morphology(mut self, morphology: &'ast ArchivedMorphologyV1) -> Self {
         self.morphology = Some(morphology);
         self
+    }
+
+    /// Attach the shared, precomputed document index for this file (consumed builder-style by the
+    /// engine). Rules that did not receive one see [`doc_index`](Self::doc_index) as `None` and
+    /// must fall back to scanning the AST themselves.
+    #[must_use]
+    pub fn with_doc_index(mut self, index: &'ast DocIndex) -> Self {
+        self.doc_index = Some(index);
+        self
+    }
+
+    /// The shared document index for this file, when the engine attached one.
+    pub fn doc_index(&self) -> Option<&'ast DocIndex> {
+        self.doc_index
     }
 
     /// The archive, for a cross-node rule that self-traverses via [`NodeRef`].
@@ -149,7 +242,25 @@ mod tests {
 
         let cx = Context::new(ast, "r".into(), Severity::Warning);
         assert!(cx.morphology().is_none());
+        assert!(cx.doc_index().is_none());
         assert_eq!(cx.tokens_of(NodeId(0)).count(), 0);
+    }
+
+    #[test]
+    fn context_with_doc_index_exposes_precomputed_tables() {
+        let bytes = tzlint_ast::to_archive(&sample_ast()).unwrap();
+        let ast = tzlint_ast::access(&bytes).unwrap();
+        let index = DocIndex::build(ast, vec![NodeId(0)]);
+        assert_eq!(index.preorder(), &[NodeId(0)]);
+        assert_eq!(index.line_starts(), &[0]);
+        assert_eq!(index.code_lines(), &[false]);
+
+        let cx = Context::new(ast, "r".into(), Severity::Warning).with_doc_index(&index);
+        assert!(cx.doc_index().is_some());
+        assert_eq!(
+            cx.doc_index().map(DocIndex::line_starts),
+            Some(&[0usize][..])
+        );
     }
 
     #[test]

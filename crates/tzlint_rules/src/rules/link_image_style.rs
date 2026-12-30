@@ -11,7 +11,8 @@ use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use crate::md_util::{
-    LineMap, ReferenceKind, collect_definitions, nodes_of_kind, parse_inline_link, parse_reference,
+    LineMap, ReferenceKind, collect_definitions_cx, nodes_of_kind_cx, parse_inline_link,
+    parse_reference,
 };
 
 /// The rule id.
@@ -83,9 +84,8 @@ impl Rule for LinkImageStyle {
         {
             return;
         }
-        let text = root.text();
-        let map = LineMap::new(text);
-        let definitions = collect_definitions(root, &map);
+        let map = LineMap::from_context(root, cx);
+        let definitions = collect_definitions_cx(root, &map, cx);
         let dest_of = |label: &str| -> Option<String> {
             let key = crate::md_util::normalize_label(label);
             definitions
@@ -95,7 +95,7 @@ impl Rule for LinkImageStyle {
         };
 
         // Inline links/images and autolinks.
-        for link in nodes_of_kind(root, NodeKind::LINK) {
+        for link in nodes_of_kind_cx(root, NodeKind::LINK, cx) {
             let node_text = link.text();
             if node_text.starts_with('<') {
                 if !self.autolink {
@@ -121,7 +121,7 @@ impl Rule for LinkImageStyle {
                 }
             }
         }
-        for image in nodes_of_kind(root, NodeKind::IMAGE) {
+        for image in nodes_of_kind_cx(root, NodeKind::IMAGE, cx) {
             if !self.inline {
                 cx.report(
                     image.span(),
@@ -130,9 +130,11 @@ impl Rule for LinkImageStyle {
             }
         }
         // Reference links/images: full / collapsed / shortcut.
-        for node in nodes_of_kind(root, NodeKind::LINK_REFERENCE)
-            .chain(nodes_of_kind(root, NodeKind::IMAGE_REFERENCE))
-        {
+        for node in nodes_of_kind_cx(root, NodeKind::LINK_REFERENCE, cx).chain(nodes_of_kind_cx(
+            root,
+            NodeKind::IMAGE_REFERENCE,
+            cx,
+        )) {
             if let Some((label, kind)) = parse_reference(node.text()) {
                 // An empty destination (`[r]: <>`) is still a defined reference: only an
                 // unresolved label skips the syntax check.

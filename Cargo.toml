@@ -92,6 +92,14 @@ url = "2"
 # dictionaries, so this rarely bites. Pure Rust, MIT/Apache-2.0.
 regex-lite = "0.1"
 
+# Multi-pattern literal substring matcher (Aho-Corasick automaton) used by the built-in Japanese
+# surface rules so each prose block is scanned in a single pass over its literal dictionaries
+# instead of testing per-character buckets or one `.find` loop per pattern. Pure Rust (`no_std` +
+# `alloc` capable), Unlicense OR MIT, already present transitively in `Cargo.lock`, and builds for
+# `wasm32`. `default-features = false` drops `std`/logging; `perf-literal` pulls in `memchr` for
+# fast literal prefiltering, keeping the scanning fast without extra dependencies.
+aho-corasick = { version = "1.1", default-features = false, features = ["perf-literal"] }
+
 # Argument parsing for the native `tzlint` CLI (the `derive` API: `Parser`/`Subcommand`/
 # `ValueEnum`). CLI-only — it never reaches the AST or the `wasm32` core (the wasm CI job
 # builds `tzlint_core` lib-only), so a native-only dependency here is fine.
@@ -110,6 +118,10 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

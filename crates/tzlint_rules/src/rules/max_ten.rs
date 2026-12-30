@@ -5,6 +5,8 @@ use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::sentence_ranges;
+
 /// The rule id.
 pub const ID: &str = "max-ten";
 /// Default maximum number of 読点 per sentence.
@@ -83,35 +85,20 @@ impl Rule for MaxTen {
     fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let base = node.span().start;
         let text = node.text();
-        let mut ten_count = 0usize;
-        let mut sentence_start = 0usize; // byte offset within the block
-        for (i, c) in text.char_indices() {
-            if c == self.touten {
-                ten_count += 1;
-            } else if c == self.kuten {
-                if ten_count > self.max {
-                    let end = i + c.len_utf8(); // include the terminating 。
-                    cx.report(
-                        Span::new(
-                            base.saturating_add(sentence_start as u32),
-                            base.saturating_add(end as u32),
-                        ),
-                        self.message(ten_count),
-                    );
-                }
-                ten_count = 0;
-                sentence_start = i + c.len_utf8();
+        for (start, end) in sentence_ranges(text, self.kuten) {
+            let Some(sentence) = text.get(start..end) else {
+                continue;
+            };
+            let ten_count = sentence.chars().filter(|&c| c == self.touten).count();
+            if ten_count > self.max {
+                cx.report(
+                    Span::new(
+                        base.saturating_add(start as u32),
+                        base.saturating_add(end as u32),
+                    ),
+                    self.message(ten_count),
+                );
             }
-        }
-        // A trailing sentence with no terminating 。.
-        if ten_count > self.max && sentence_start < text.len() {
-            cx.report(
-                Span::new(
-                    base.saturating_add(sentence_start as u32),
-                    base.saturating_add(text.len() as u32),
-                ),
-                self.message(ten_count),
-            );
         }
     }
 }
@@ -134,6 +121,13 @@ mod tests {
         assert!(diagnose(&MaxTen::new(), "あ、い、う。\n").is_empty());
         // Exactly max passes (strict >).
         assert!(diagnose(&MaxTen::new(), "あ、い、う、え。\n").is_empty());
+    }
+
+    #[test]
+    fn sentence_splits_on_exclamation_question_and_newline() {
+        assert!(diagnose(&MaxTen::new(), "あ、い、う！え、お、か。\n").is_empty());
+        assert!(diagnose(&MaxTen::new(), "あ、い、う？え、お、か。\n").is_empty());
+        assert!(diagnose(&MaxTen::new(), "あ、い、う\nえ、お、か。\n").is_empty());
     }
 
     #[test]

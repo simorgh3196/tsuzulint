@@ -27,9 +27,18 @@ serde_json = { workspace = true }
 # `ja-prh` regex patterns (prh `/source/flags`). A tiny, zero-dependency, ReDoS-free, non-panicking
 # engine — see the workspace dependency note for why `regex-lite` over the full `regex` here.
 regex-lite = { workspace = true }
+# Multi-pattern literal matcher for the surface rules' fixed dictionaries (`ja-no-abusage`,
+# `ja-no-weak-phrase`, and `ja-prh`'s literal patterns). Pure Rust, no_std/allocation-only
+# capable, so the rule crate stays wasm32-clean.
+aho-corasick = { workspace = true }
 
 [dev-dependencies]
 # Test-only: the parser + engine, used to run a rule end-to-end over markdown (see
 # `src/test_support.rs`). A dev-dependency — never part of the normal graph — so it does not
 # create a cycle even once `tzlint_core` references the rule registry.
 tzlint_core = { path = "../tzlint_core", version = "0.1.0" }
+# Property-testing harness used ONLY by `tests/proptest_metamorphic.rs`. Dev-only: never shipped,
+# never in the normal dependency graph. `default-features = false, features = ["std"]` drops the
+# `fork`/`rusty-fork`/`tempfile` process-isolation stack (and the optional `bit-set` feature), so
+# the dev graph stays small and portable across Windows/macOS/Linux.
+proptest = { version = "1", default-features = false, features = ["std"] }

@@ -12,6 +12,34 @@ use std::path::Path;
 use std::time::Duration;
 
 use tzlint_core::io::{DirEntry, Host, IoError, NativeHost};
+use ureq::config::Config as UreqConfig;
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+
+/// Resolver wrapper that rejects any hostname resolving to a blocked internal address, closing
+/// the DNS-rebinding gap left by the pure-URL guard.
+#[derive(Debug, Default)]
+struct SafeResolver;
+
+impl Resolver for SafeResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &UreqConfig,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addrs = DefaultResolver::default().resolve(uri, config, timeout)?;
+        for addr in addrs.iter() {
+            if tzlint_core::net::is_blocked_ip(addr.ip()) {
+                return Err(ureq::Error::Other(Box::new(std::io::Error::other(
+                    format!("resolved address {addr} is blocked by the SSRF policy"),
+                ))));
+            }
+        }
+        Ok(addrs)
+    }
+}
 
 /// A [`Host`] for the native CLI: [`NativeHost`]'s filesystem access plus a real HTTPS
 /// [`fetch`](Host::fetch) over `ureq` + rustls.
@@ -69,11 +97,11 @@ impl Host for CliHost {
     /// rather than exhausting memory. A fresh agent per call is fine: provisioning is a rare,
     /// one-shot setup step, not a hot path.
     ///
-    /// Not yet covered (a documented follow-up): re-validating the *resolved* address to defend
-    /// against DNS rebinding (a hostname that resolves to an internal IP). The pinned-hash check in
-    /// `tzlint_core::dict` is the backstop — a fetch of the wrong endpoint cannot match the pin.
+    /// Resolved addresses are re-validated by [`SafeResolver`] to defend against DNS rebinding
+    /// (a hostname that resolves to an internal IP). The pinned-hash check in
+    /// `tzlint_core::dict` remains a backstop — a fetch of the wrong endpoint cannot match the pin.
     fn fetch(&self, url: &str, limit: usize) -> Result<Vec<u8>, IoError> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .https_only(true)
             .max_redirects(0)
             .timeout_resolve(Some(Duration::from_secs(30)))
@@ -82,8 +110,8 @@ impl Host for CliHost {
             // (`timeout_recv_response`) or `call()` could wait forever for a connected-but-silent peer.
             .timeout_recv_response(Some(Duration::from_secs(30)))
             .timeout_recv_body(Some(Duration::from_secs(300)))
-            .build()
-            .into();
+            .build();
+        let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), SafeResolver);
         let mut response = agent
             .get(url)
             .call()
@@ -176,6 +204,27 @@ mod tests {
             read_to_limit(Cursor::new(b"0123456789".to_vec()), 9),
             Err(IoError::TooLarge { limit: 9 })
         ));
+    }
+
+    #[test]
+    fn safe_resolver_rejects_internal_addresses() {
+        let resolver = SafeResolver;
+        let config = ureq::Agent::config_builder().build();
+        for url in [
+            "https://127.0.0.1/x",
+            "https://169.254.169.254/x",
+            "https://[::1]/x",
+        ] {
+            let uri: Uri = url.parse().unwrap();
+            let result = resolver.resolve(&uri, &config, NextTimeout::default());
+            assert!(result.is_err(), "{url} should be rejected");
+        }
+        let uri: Uri = "https://8.8.8.8/x".parse().unwrap();
+        assert!(
+            resolver
+                .resolve(&uri, &config, NextTimeout::default())
+                .is_ok()
+        );
     }
 
     #[test]

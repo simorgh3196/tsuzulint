@@ -14,11 +14,10 @@ use tzlint_ast::morphology::{ArchivedMorphologyV1, ArchivedToken, FeatureKey, La
 use tzlint_ast::{ArchivedAst, NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::{MORPHOLOGY_SENTENCE_TERMINATORS, SentenceCursor};
+
 /// The rule id.
 pub const ID: &str = "no-double-negative-ja";
-
-/// Sentence terminators that bound the per-sentence scan.
-const TERMINATORS: [char; 7] = ['。', '．', '.', '！', '？', '!', '?'];
 
 /// Flags a 「…ない…はない」-shape rhetorical double negative.
 pub struct NoDoubleNegativeJa {
@@ -59,23 +58,20 @@ impl Rule for NoDoubleNegativeJa {
         let text = node.text();
 
         let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+            tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        }
 
-        let sentence_idx = |start: u32| -> usize {
-            let upto = start.saturating_sub(base) as usize;
-            text.get(..upto)
-                .unwrap_or("")
-                .chars()
-                .filter(|c| TERMINATORS.contains(c))
-                .count()
-        };
+        // Single linear sweep over the block: count terminators before each token's offset.
+        let mut cursor =
+            SentenceCursor::with_terminators(text, base, &MORPHOLOGY_SENTENCE_TERMINATORS);
 
         // Within each sentence, the closing 「は」+ negative is a double negative when an earlier
         // negative is present. Track the running count of negatives seen in the current sentence.
         let mut current_sentence: Option<usize> = None;
         let mut negatives_before = 0u32;
         for (i, &tok) in tokens.iter().enumerate() {
-            let idx = sentence_idx(tok.surface().start);
+            let idx = cursor.sentence_of(tok.surface().start);
             if current_sentence != Some(idx) {
                 current_sentence = Some(idx);
                 negatives_before = 0;
@@ -83,11 +79,9 @@ impl Rule for NoDoubleNegativeJa {
             // A 「は」 immediately followed by a negative, with ≥1 earlier negative this sentence.
             if negatives_before >= 1
                 && is_wa(tok, table, ast)
-                && tokens
-                    .get(i + 1)
-                    .is_some_and(|next| is_negative(next, table))
+                && let Some(&closing) = tokens.get(i + 1)
+                && is_negative(closing, table)
             {
-                let closing = tokens[i + 1];
                 cx.report(
                     Span::new(tok.surface().start, closing.surface().end),
                     MESSAGE,
