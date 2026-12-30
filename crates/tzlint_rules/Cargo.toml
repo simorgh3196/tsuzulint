@@ -24,9 +24,11 @@ workspace = true
 tzlint_pdk = { path = "../tzlint_pdk", version = "0.1.0" }
 tzlint_ast = { path = "../tzlint_ast", version = "0.1.0" }
 serde_json = { workspace = true }
-# `ja-prh` regex patterns (prh `/source/flags`). A tiny, zero-dependency, ReDoS-free, non-panicking
-# engine — see the workspace dependency note for why `regex-lite` over the full `regex` here.
-regex-lite = { workspace = true }
+# `ja-prh` regex patterns (prh `/source/flags`). Hybrid engine: `regex` (linear-time, ReDoS-free,
+# full Unicode) for standard patterns, `fancy-regex` (backtrack-bounded) for lookaround and
+# backreferences. See the workspace dependency note for the rationale.
+regex = { workspace = true }
+fancy-regex = { workspace = true }
 
 [dev-dependencies]
 # Test-only: the parser + engine, used to run a rule end-to-end over markdown (see

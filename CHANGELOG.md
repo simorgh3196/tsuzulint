@@ -50,8 +50,8 @@ accumulate as the release is built.
   importing external [`prh`](https://github.com/prh/prh) `.prh.yml` dictionaries named in
   `options.dictionaries` (with `imports` followed). Patterns may be literal or regex
   (`/source/flags`), and `expected` is a `$1`-style replacement template for a regex match; regex
-  matching uses the ReDoS-free `regex-lite` engine (lookaround/backreferences and Unicode-property
-  classes are unsupported and such patterns are skipped).
+  matching uses a hybrid engine (`regex` for worst-case `O(m*n)` matching with full Unicode
+  support, falling back to backtrack-bounded `fancy-regex` for lookaround and backreferences).
 - **Surface parity rules (`textlint-rule-preset-ja-technical-writing`).** `max-comma`
   (limits ASCII commas per sentence, the sibling of `max-ten`), `no-invalid-control-character`
   (flags invalid C0 / DEL control characters), `no-unmatched-pair` (flags unmatched

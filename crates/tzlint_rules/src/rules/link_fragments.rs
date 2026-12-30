@@ -24,7 +24,7 @@ pub const ID: &str = "link-fragments";
 pub struct LinkFragments {
     meta: RuleMeta,
     ignore_case: bool,
-    ignored_pattern: Option<regex_lite::Regex>,
+    ignored_pattern: Option<regex::Regex>,
 }
 
 impl LinkFragments {
@@ -45,7 +45,7 @@ impl LinkFragments {
             .get("ignored_pattern")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .and_then(|s| regex_lite::Regex::new(s).ok());
+            .and_then(|s| regex::Regex::new(s).ok());
         LinkFragments {
             meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
             ignore_case,

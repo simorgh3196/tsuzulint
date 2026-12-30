@@ -11,11 +11,13 @@
 //!
 //! Terms come **inline** from config `options.terms` (`{ expected, pattern?, patterns?,
 //! regexPatterns? }`); the CLI also feeds terms parsed from external `prh` `.prh.yml` dictionaries
-//! (see `tzlint_core::prh`). Regex matching uses `regex-lite` — linear-time (no ReDoS) and
-//! non-panicking; a pattern it cannot compile (e.g. lookaround) is skipped at construction. It is a
+//! (see `tzlint_core::prh`). Regex matching uses a hybrid engine: standard patterns compile to
+//! `regex` (worst-case `O(m*n)` matching, so ReDoS is impossible, with full Unicode support
+//! including `\p{...}` properties), while patterns needing lookaround or backreferences fall back
+//! to `fancy-regex` bounded by a backtrack step limit. Compilation and matching are non-panicking;
+//! a pattern that cannot compile or exceeds the backtrack limit is skipped cleanly. It is a
 //! surface rule (no morphology) and JA-scoped (R5).
 
-use regex_lite::{Captures, Regex};
 use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_ast::morphology::Lang;
@@ -23,6 +25,20 @@ use tzlint_pdk::{Context, Fix, NodeRef, Rule, RuleMeta, Severity};
 
 /// The rule id.
 pub const ID: &str = "ja-prh";
+
+/// Maximum number of backtracking steps the `fancy-regex` fallback may take while matching one
+/// pattern against one text node. A pattern that exceeds it (e.g. a catastrophic-backtracking
+/// expression) stops matching cleanly instead of hanging; it emits no diagnostics for that node.
+const FANCY_BACKTRACK_LIMIT: usize = 100_000;
+
+/// A compiled `ja-prh` regex pattern. Standard patterns use the linear-time `regex` engine; only
+/// patterns requiring lookaround or backreferences take the bounded `fancy-regex` fallback.
+enum CompiledRegex {
+    /// Worst-case `O(m*n)` engine for standard patterns (full Unicode, including `\p{...}`).
+    Linear(regex::Regex),
+    /// Backtrack-bounded engine for lookaround and backreference patterns.
+    Fancy(fancy_regex::Regex),
+}
 
 /// One terminology entry: the preferred spelling and the spellings that should become it.
 struct Term {
@@ -32,7 +48,7 @@ struct Term {
     /// Literal disallowed spellings, matched verbatim and case-sensitively.
     literals: Vec<String>,
     /// Regex disallowed spellings (prh `/source/flags`), compiled once at construction.
-    regexes: Vec<Regex>,
+    regexes: Vec<CompiledRegex>,
 }
 
 /// Flags configured 表記ゆれ / terminology patterns and rewrites them to the expected spelling.
@@ -71,7 +87,7 @@ impl JaPrh {
             if let Some(many) = entry.get("patterns").and_then(Value::as_array) {
                 literals.extend(many.iter().filter_map(Value::as_str).map(str::to_string));
             }
-            let mut regexes: Vec<Regex> = Vec::new();
+            let mut regexes: Vec<CompiledRegex> = Vec::new();
             if let Some(items) = entry.get("regexPatterns").and_then(Value::as_array) {
                 regexes.extend(items.iter().filter_map(compile_regex));
             }
@@ -156,38 +172,86 @@ impl Rule for JaPrh {
 
             // Regex patterns: each match's replacement is the `expected` template with its `$N`
             // capture references expanded. A zero-width match, or one whose replacement already
-            // equals the matched text, is left alone (idempotent).
+            // equals the matched text, is left alone (idempotent). A `fancy-regex` match that
+            // trips the backtrack limit stops the scan of this pattern cleanly.
             for regex in &term.regexes {
-                for caps in regex.captures_iter(text) {
-                    let Some(whole) = caps.get(0) else { continue };
-                    if whole.start() == whole.end() {
-                        continue;
+                match regex {
+                    CompiledRegex::Linear(re) => {
+                        for caps in re.captures_iter(text) {
+                            let Some(whole) = caps.get(0) else { continue };
+                            if whole.start() == whole.end() {
+                                continue;
+                            }
+                            report_match(
+                                cx,
+                                base,
+                                term,
+                                whole.start(),
+                                whole.end(),
+                                whole.as_str(),
+                                |n| caps.get(n).map(|m| m.as_str()),
+                            );
+                        }
                     }
-                    let replacement = expand_template(&term.expected, &caps);
-                    if replacement == whole.as_str() {
-                        continue;
+                    CompiledRegex::Fancy(re) => {
+                        for result in re.captures_iter(text) {
+                            let Ok(caps) = result else { break };
+                            let Some(whole) = caps.get(0) else { continue };
+                            if whole.start() == whole.end() {
+                                continue;
+                            }
+                            report_match(
+                                cx,
+                                base,
+                                term,
+                                whole.start(),
+                                whole.end(),
+                                whole.as_str(),
+                                |n| caps.get(n).map(|m| m.as_str()),
+                            );
+                        }
                     }
-                    let span = tzlint_ast::Span::new(
-                        base.saturating_add(whole.start() as u32),
-                        base.saturating_add(whole.end() as u32),
-                    );
-                    cx.report_with_fixes(
-                        span,
-                        message(whole.as_str(), &replacement),
-                        [Fix::replace(span, replacement)],
-                    );
                 }
             }
         }
     }
 }
 
-/// Compile one `regexPatterns` entry (`{ source, ignoreCase?, multiline? }`) into a [`Regex`], or
-/// `None` when it has no non-empty string `source` or the source is not a valid `regex-lite`
-/// expression (e.g. it uses lookaround/backreferences, which neither `regex-lite` nor `regex`
-/// support). Skipping such a pattern keeps the rest of the dictionary working — best-effort prh
-/// migration.
-fn compile_regex(item: &Value) -> Option<Regex> {
+/// Report one regex match (non-empty span `whole_start..whole_end`) by expanding `term.expected`
+/// and emitting a diagnostic with a [`Fix`], unless the replacement is a no-op. `group` looks up a
+/// capture group by index, bridging both regex engines' capture types.
+fn report_match<'a, F>(
+    cx: &mut Context<'_>,
+    base: u32,
+    term: &Term,
+    whole_start: usize,
+    whole_end: usize,
+    whole_text: &str,
+    group: F,
+) where
+    F: Fn(usize) -> Option<&'a str>,
+{
+    let replacement = expand_template(&term.expected, group);
+    if replacement == whole_text {
+        return;
+    }
+    let span = tzlint_ast::Span::new(
+        base.saturating_add(whole_start as u32),
+        base.saturating_add(whole_end as u32),
+    );
+    cx.report_with_fixes(
+        span,
+        message(whole_text, &replacement),
+        [Fix::replace(span, replacement)],
+    );
+}
+
+/// Compile one `regexPatterns` entry (`{ source, ignoreCase?, multiline? }`) into a
+/// [`CompiledRegex`], or `None` when it has no non-empty string `source` or neither engine can
+/// compile the source. Standard patterns take the linear-time `regex` fast path; patterns it
+/// rejects (lookaround, backreferences) fall back to backtrack-bounded `fancy-regex`. Skipping an
+/// uncompilable pattern keeps the rest of the dictionary working — best-effort prh migration.
+fn compile_regex(item: &Value) -> Option<CompiledRegex> {
     let source = item.get("source").and_then(Value::as_str)?;
     if source.is_empty() {
         return None;
@@ -200,7 +264,7 @@ fn compile_regex(item: &Value) -> Option<Regex> {
         .get("multiline")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // `regex-lite` honors the `(?i)` / `(?m)` inline flag group at the start of a pattern.
+    // Both engines honor the `(?i)` / `(?m)` inline flag group at the start of a pattern.
     let mut pattern = String::new();
     if ignore_case || multiline {
         pattern.push_str("(?");
@@ -213,13 +277,21 @@ fn compile_regex(item: &Value) -> Option<Regex> {
         pattern.push(')');
     }
     pattern.push_str(source);
-    Regex::new(&pattern).ok()
+    if let Ok(re) = regex::Regex::new(&pattern) {
+        return Some(CompiledRegex::Linear(re));
+    }
+    fancy_regex::RegexBuilder::new(&pattern)
+        .backtrack_limit(FANCY_BACKTRACK_LIMIT)
+        .build()
+        .ok()
+        .map(CompiledRegex::Fancy)
 }
 
 /// Expand a prh replacement template against a regex match: `$0`..`$N` and `${N}` are replaced by
 /// the corresponding capture group (an absent group expands to empty), `$$` is a literal `$`, and
-/// any other `$`-sequence is kept verbatim.
-fn expand_template(template: &str, caps: &Captures) -> String {
+/// any other `$`-sequence is kept verbatim. `group` looks up a capture by index for either regex
+/// engine, so both share the same expansion logic.
+fn expand_template<'a>(template: &str, group: impl Fn(usize) -> Option<&'a str>) -> String {
     let mut out = String::with_capacity(template.len());
     let mut chars = template.chars().peekable();
     while let Some(c) = chars.next() {
@@ -245,7 +317,7 @@ fn expand_template(template: &str, caps: &Captures) -> String {
                     chars.next();
                 }
                 match (closed, digits.parse::<usize>()) {
-                    (true, Ok(n)) => push_group(&mut out, caps, n),
+                    (true, Ok(n)) => push_group(&mut out, &group, n),
                     _ => {
                         // Malformed `${…}`: keep the consumed text verbatim.
                         out.push('$');
@@ -265,7 +337,7 @@ fn expand_template(template: &str, caps: &Captures) -> String {
                     }
                 }
                 match digits.parse::<usize>() {
-                    Ok(n) => push_group(&mut out, caps, n),
+                    Ok(n) => push_group(&mut out, &group, n),
                     Err(_) => {
                         out.push('$');
                         out.push_str(&digits);
@@ -279,9 +351,9 @@ fn expand_template(template: &str, caps: &Captures) -> String {
 }
 
 /// Append capture group `n` (the whole match for `0`) to `out`, or nothing when it did not match.
-fn push_group(out: &mut String, caps: &Captures, n: usize) {
-    if let Some(m) = caps.get(n) {
-        out.push_str(m.as_str());
+fn push_group<'a>(out: &mut String, group: &impl Fn(usize) -> Option<&'a str>, n: usize) {
+    if let Some(text) = group(n) {
+        out.push_str(text);
     }
 }
 
@@ -423,12 +495,120 @@ mod tests {
 
     #[test]
     fn an_uncompilable_regex_is_skipped() {
-        // regex-lite rejects lookaround; the pattern is dropped at construction (no panic, no diag).
+        // A genuinely invalid pattern is dropped at construction (no panic, no diagnostic).
         let rule = rule_with(json!([{
             "expected": "X",
+            "regexPatterns": [{ "source": "[unclosed" }]
+        }]));
+        assert!(diagnose(&rule, "xxx\n").is_empty());
+    }
+
+    #[test]
+    fn a_zero_width_lookahead_compiles_safely_and_emits_no_diagnostics() {
+        // Lookahead compiled by the fancy fallback must not report empty, zero-width rewrites.
+        let rule = rule_with(json!([{
+            "expected": "y",
             "regexPatterns": [{ "source": "(?=x)" }]
         }]));
         assert!(diagnose(&rule, "xxx\n").is_empty());
+    }
+
+    #[test]
+    fn negative_lookahead_with_a_capture_template() {
+        let rule = rule_with(json!([{
+            "expected": "$1とき",
+            "regexPatterns": [{ "source": "(の)時(?!点|代|々|間)" }]
+        }]));
+        let diags = diagnose(&rule, "その時、その時点、その時代、その時間。\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "のとき");
+    }
+
+    #[test]
+    fn positive_lookahead_rewrites_only_when_followed_by_the_condition() {
+        let rule = rule_with(json!([{
+            "expected": "サーバー",
+            "regexPatterns": [{ "source": "サーバ(?=環境)" }]
+        }]));
+        let diags = diagnose(&rule, "新しいサーバ環境です。\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "サーバー");
+        assert!(diagnose(&rule, "新しいサーバです。\n").is_empty());
+    }
+
+    #[test]
+    fn negative_lookbehind_leaves_the_excluded_context_alone() {
+        let rule = rule_with(json!([{
+            "expected": "とき",
+            "regexPatterns": [{ "source": "(?<!同)時" }]
+        }]));
+        let diags = diagnose(&rule, "時に、同時に。\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "とき");
+    }
+
+    #[test]
+    fn positive_lookbehind_rewrites_only_after_hiragana() {
+        let rule = rule_with(json!([{
+            "expected": "ください",
+            "regexPatterns": [{ "source": "(?<=[ぁ-ん])下さい" }]
+        }]));
+        let diags = diagnose(&rule, "お願い下さい。確認下さい。\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "ください");
+    }
+
+    #[test]
+    fn a_backreference_matches_repeated_text() {
+        let rule = rule_with(json!([{
+            "expected": "X",
+            "regexPatterns": [{ "source": r"([ぁ-ん])\1" }]
+        }]));
+        let diags = diagnose(&rule, "ああと、あい。\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "X");
+    }
+
+    #[test]
+    fn a_unicode_property_class_uses_the_linear_fast_path() {
+        let compiled = compile_regex(&json!({ "source": r"\p{Hiragana}+" })).unwrap();
+        assert!(matches!(compiled, CompiledRegex::Linear(_)));
+
+        let rule = rule_with(json!([{
+            "expected": "かな",
+            "regexPatterns": [{ "source": r"\p{Hiragana}+" }]
+        }]));
+        let diags = diagnose(&rule, "あいう\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "かな");
+    }
+
+    #[test]
+    fn engine_selection_uses_linear_unless_fancy_features_are_needed() {
+        let linear = compile_regex(&json!({ "source": "サーバ" })).unwrap();
+        assert!(matches!(linear, CompiledRegex::Linear(_)));
+
+        let lookahead = compile_regex(&json!({ "source": "(?=x)" })).unwrap();
+        assert!(matches!(lookahead, CompiledRegex::Fancy(_)));
+
+        let backreference = compile_regex(&json!({ "source": r"([ぁ-ん])\1" })).unwrap();
+        assert!(matches!(backreference, CompiledRegex::Fancy(_)));
+    }
+
+    #[test]
+    fn a_catastrophic_fancy_pattern_stops_at_the_backtrack_limit() {
+        // The lookahead forces the fancy path; the nested quantifier would backtrack
+        // catastrophically without the step limit. It must complete with no panic and no diag.
+        let source = "(?=a)(a+)+b";
+        let compiled = compile_regex(&json!({ "source": source })).unwrap();
+        assert!(matches!(compiled, CompiledRegex::Fancy(_)));
+
+        let rule = rule_with(json!([{
+            "expected": "x",
+            "regexPatterns": [{ "source": source }]
+        }]));
+        let text = format!("{}!", "a".repeat(40));
+        assert!(diagnose(&rule, &text).is_empty());
     }
 
     #[test]
@@ -468,29 +648,31 @@ mod tests {
     #[test]
     fn expand_template_covers_every_dollar_form() {
         // Two indexed groups: `$0` = "foo-bar", `$1` = "foo", `$2` = "bar".
-        let re = Regex::new(r"(\w+)-(\w+)").unwrap();
+        let re = regex::Regex::new(r"(\w+)-(\w+)").unwrap();
         let caps = re.captures("foo-bar").unwrap();
+        let expand =
+            |template: &str| expand_template(template, |n| caps.get(n).map(|m| m.as_str()));
 
         // Bare `$N`, the braced `${N}`, and `$0` (the whole match).
-        assert_eq!(expand_template("$1", &caps), "foo");
-        assert_eq!(expand_template("${2}", &caps), "bar");
-        assert_eq!(expand_template("$0", &caps), "foo-bar");
-        assert_eq!(expand_template("[${1}/$2]", &caps), "[foo/bar]");
+        assert_eq!(expand("$1"), "foo");
+        assert_eq!(expand("${2}"), "bar");
+        assert_eq!(expand("$0"), "foo-bar");
+        assert_eq!(expand("[${1}/$2]"), "[foo/bar]");
         // An absent group expands to nothing, in either form.
-        assert_eq!(expand_template("a${9}b", &caps), "ab");
-        assert_eq!(expand_template("a$9b", &caps), "ab");
+        assert_eq!(expand("a${9}b"), "ab");
+        assert_eq!(expand("a$9b"), "ab");
         // `$$` is a literal dollar.
-        assert_eq!(expand_template("$$1", &caps), "$1");
+        assert_eq!(expand("$$1"), "$1");
         // Malformed `${…}` — unterminated, or non-numeric — is kept verbatim.
-        assert_eq!(expand_template("${1", &caps), "${1");
-        assert_eq!(expand_template("${x}", &caps), "${x}");
-        assert_eq!(expand_template("${}", &caps), "${}");
+        assert_eq!(expand("${1"), "${1");
+        assert_eq!(expand("${x}"), "${x}");
+        assert_eq!(expand("${}"), "${}");
         // A `$` not followed by a digit/brace/`$` is kept verbatim, trailing one included.
-        assert_eq!(expand_template("$x", &caps), "$x");
-        assert_eq!(expand_template("a$", &caps), "a$");
+        assert_eq!(expand("$x"), "$x");
+        assert_eq!(expand("a$"), "a$");
         // An index that overflows `usize` is kept literally rather than panicking.
         assert_eq!(
-            expand_template("$99999999999999999999999999", &caps),
+            expand("$99999999999999999999999999"),
             "$99999999999999999999999999"
         );
     }

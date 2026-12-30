@@ -81,16 +81,18 @@ ruzstd = { version = "0.9.0", default-features = false, features = ["std", "hash
 # The guard itself does no I/O, so this never pulls networking into the wasm-clean core.
 url = "2"
 
-# Regular-expression engine for `ja-prh` patterns imported from `prh` `.prh.yml` dictionaries
-# (the `/source/flags` form). `regex-lite` (same author as `regex`) is chosen over the full `regex`
-# deliberately: it has **zero runtime dependencies** and a much smaller binary, so it barely grows
-# the `wasm32` artifact (the rule crate ships into the embeddable build — the embeddability moat).
-# It keeps the guarantees that matter here: worst-case `O(m*n)` matching (no catastrophic
-# backtracking → ReDoS is impossible) and a non-panicking API (`Regex::new` returns a `Result`;
-# matching never panics — required by the deny-unwrap/panic library lints). The trade-off is
-# ASCII-only Perl classes (`\d`/`\w`) and no `\p{...}`; Japanese is matched as literals in prh
-# dictionaries, so this rarely bites. Pure Rust, MIT/Apache-2.0.
-regex-lite = "0.1"
+# Regular-expression engines for `ja-prh` patterns imported from `prh` `.prh.yml` dictionaries
+# (the `/source/flags` form). The rule uses a hybrid engine: `regex` is the fast path for standard
+# patterns, with worst-case `O(m*n)` matching (no catastrophic backtracking → ReDoS is impossible)
+# and full Unicode support (including `\p{...}` properties); `fancy-regex` is the fallback for
+# patterns requiring lookaround or backreferences, bounded by a backtrack step limit so a
+# pathological pattern cannot hang matching. Both are pure Rust and build for `wasm32`; both return
+# `Result`s from compilation and matching, so the rule never panics (required by the deny-unwrap/
+# panic library lints). `regex` and `fancy-regex` are MIT/Apache-2.0. Versions are pinned to the
+# entries already present in `Cargo.lock` (regex 1.13.2, fancy-regex 0.21.0) to avoid duplicate
+# versions under `deny.toml`.
+regex = "1"
+fancy-regex = "0.21"
 
 # Argument parsing for the native `tzlint` CLI (the `derive` API: `Parser`/`Subcommand`/
 # `ValueEnum`). CLI-only — it never reaches the AST or the `wasm32` core (the wasm CI job

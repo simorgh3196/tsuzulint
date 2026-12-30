@@ -79,8 +79,11 @@
 
   Each dictionary's `version` / `imports` / `rules` are honored: a rule's `expected` is the
   replacement (a `$1`-style template for a regex match), and a `pattern` written `/source/flags` is
-  a regex. Regex matching uses a small, ReDoS-free engine; a pattern it cannot compile (e.g.
-  lookaround) is skipped, and `specs` / `regexpMustEmpty` / `options.wordBoundary` are not yet
+  a regex. Regex matching uses a hybrid engine: standard patterns run on `regex` (worst-case
+  `O(m*n)` matching, so ReDoS is impossible, with full Unicode support including `\p{…}`
+  property classes), and patterns that need lookaround or backreferences fall back to
+  `fancy-regex` bounded by a backtrack step limit. A pattern neither engine can compile is
+  skipped, while `specs` / `regexpMustEmpty` / `options.wordBoundary` are still parsed but not yet
   applied. A dictionary that cannot be read or parsed is reported on stderr and skipped (lint still
   runs). Dictionaries are loaded at `lint`/`fix` time, not for `tzlint rules`.
 - **JSON Schema:** a Draft 2020-12 schema is published as `tzlint_core::CONFIG_SCHEMA`
