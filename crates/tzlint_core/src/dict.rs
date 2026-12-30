@@ -242,11 +242,58 @@ pub fn decompress_dictionary(
     zstd_decompress(compressed, MAX_DICT)
 }
 
+/// Maximum expected output-to-compressed ratio used when sizing the output pre-allocation from
+/// the compressed blob length. A legitimate frame may expand more than this; the `Vec` then grows
+/// normally. The bound stops a tiny blob with a forged content-size header from forcing a huge
+/// upfront allocation.
+const PREALLOC_AMPLIFICATION: usize = 16;
+
+/// Minimum pre-allocation floor used by the forged-header bound, so small compressed inputs get
+/// a useful initial capacity without scaling with an untrusted declared size.
+const MIN_PREALLOC: usize = 64 * 1024;
+
+/// Compute a safe initial capacity for the decompressed output buffer.
+///
+/// `declared_size` is the frame header's optional content size (absent when the frame does not
+/// carry one). The initial reservation is capped both by `limit` and by a conservative multiple
+/// of the compressed input length, so a forged header claiming a huge content size cannot make
+/// the decompressor allocate that much memory from a small blob.
+fn initial_output_capacity(
+    compressed_len: usize,
+    declared_size: Option<u64>,
+    limit: usize,
+) -> usize {
+    let conservative = compressed_len
+        .saturating_mul(PREALLOC_AMPLIFICATION)
+        .max(MIN_PREALLOC)
+        .min(limit);
+    match declared_size {
+        Some(declared) => usize::try_from(declared)
+            .unwrap_or(usize::MAX)
+            .min(conservative),
+        None => conservative,
+    }
+}
+
 /// Decompress the zstd `compressed` blob, rejecting output larger than `limit` bytes.
 fn zstd_decompress(compressed: &[u8], limit: usize) -> Result<Vec<u8>, DictError> {
     let decoder =
         StreamingDecoder::new(compressed).map_err(|e| DictError::Decompress(e.to_string()))?;
-    let mut out = Vec::new();
+    // `content_size()` is 0 when the frame omits the optional Frame_Content_Size field; treat
+    // that as unknown rather than a zero-byte payload so we do not mis-size the pre-allocation.
+    let declared_size = match decoder.decoder.content_size() {
+        0 => None,
+        size => Some(size),
+    };
+    // A declared size over the limit is rejected before allocating the output or decoding any
+    // block (a security win: a huge forged header never even reaches the block decoder).
+    if let Some(declared) = declared_size
+        && declared > limit as u64
+    {
+        return Err(DictError::TooLarge { limit });
+    }
+    let capacity = initial_output_capacity(compressed.len(), declared_size, limit);
+    let mut out = Vec::with_capacity(capacity);
     // Cap one past the limit so "exactly at the limit" is distinguishable from "over it"
     // (mirrors `Host::read_bytes`); `saturating_add` keeps `usize::MAX` from overflowing.
     decoder
@@ -289,6 +336,37 @@ mod tests {
         0xbc, 0xe3, 0x83, 0x89, 0xcb, 0xeb, 0x70, 0x82,
     ];
     const OTHER_PAYLOAD: &str = "different valid payload — 別の有効ペイロード";
+
+    /// Unit repeated to build the 552 KiB multi-block payload (well over zstd's 128 KiB block cap).
+    const MULTI_BLOCK_UNIT: &str = "tsuzulint morphology dictionary fixture — 形態素辞書テスト\n";
+    const MULTI_BLOCK_REPEATS: usize = 8192;
+
+    /// A larger, multi-block payload zstd-compressed offline (`zstd -q -c`); decompresses to
+    /// [`multi_block_payload`]. Its header carries an explicit 4-byte `Frame_Content_Size`
+    /// (565 248 bytes) and a content checksum, unlike [`FIXTURE`] whose header omits the size.
+    const MULTI_BLOCK_FIXTURE: &[u8] = &[
+        0x28, 0xb5, 0x2f, 0xfd, 0xa4, 0x00, 0xa0, 0x08, 0x00, 0x7c, 0x02, 0x00, 0x54, 0x04, 0x74,
+        0x73, 0x75, 0x7a, 0x75, 0x6c, 0x69, 0x6e, 0x74, 0x20, 0x6d, 0x6f, 0x72, 0x70, 0x68, 0x6f,
+        0x6c, 0x6f, 0x67, 0x79, 0x20, 0x64, 0x69, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x61, 0x72, 0x79,
+        0x20, 0x66, 0x69, 0x78, 0x74, 0x75, 0x72, 0x65, 0x20, 0xe2, 0x80, 0x94, 0x20, 0xe5, 0xbd,
+        0xa2, 0xe6, 0x85, 0x8b, 0xe7, 0xb4, 0xa0, 0xe8, 0xbe, 0x9e, 0xe6, 0x9b, 0xb8, 0xe3, 0x83,
+        0x86, 0xe3, 0x82, 0xb9, 0xe3, 0x83, 0x88, 0x0a, 0x01, 0x00, 0x05, 0xee, 0x3f, 0x92, 0x87,
+        0x28, 0x4c, 0x00, 0x00, 0x08, 0x80, 0x01, 0x00, 0xfc, 0xff, 0x39, 0x10, 0x02, 0x4c, 0x00,
+        0x00, 0x08, 0x70, 0x01, 0x00, 0xfc, 0xff, 0x39, 0x10, 0x02, 0x4c, 0x00, 0x00, 0x08, 0xbe,
+        0x01, 0x00, 0xfc, 0xff, 0x39, 0x10, 0x02, 0x4d, 0x00, 0x00, 0x08, 0x6f, 0x01, 0x00, 0xfc,
+        0x1f, 0x1d, 0x08, 0x01, 0xf2, 0xa6, 0x73, 0x33,
+    ];
+
+    fn multi_block_payload() -> Vec<u8> {
+        MULTI_BLOCK_UNIT.repeat(MULTI_BLOCK_REPEATS).into_bytes()
+    }
+
+    /// A bare zstd frame header (single segment, 4-byte Frame_Content_Size) declaring
+    /// 100 000 000 bytes with no block payload at all. Used to prove the declared size is
+    /// checked/capped before decoding or allocating.
+    const FORGED_CONTENT_SIZE_HEADER: &[u8] =
+        &[0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0x00, 0xe1, 0xf5, 0x05];
+    const FORGED_CONTENT_SIZE: u64 = 100_000_000;
 
     /// A unique, freshly-created temp directory (cleaned up by the caller).
     fn temp_dir() -> PathBuf {
@@ -451,6 +529,68 @@ mod tests {
             zstd_decompress(FIXTURE, MAX_DICT).unwrap(),
             PAYLOAD.as_bytes()
         );
+    }
+
+    #[test]
+    fn zstd_decompress_rejects_an_over_limit_declared_content_size_before_decoding() {
+        // The header declares 100 000 000 bytes and carries no blocks: reading the declared
+        // size before decoding must return TooLarge, not a truncated-stream Decompress error.
+        let err = zstd_decompress(FORGED_CONTENT_SIZE_HEADER, 1024).unwrap_err();
+        assert!(matches!(err, DictError::TooLarge { limit: 1024 }));
+        // A real multi-block frame whose declared size exceeds the limit is rejected as well.
+        let err = zstd_decompress(MULTI_BLOCK_FIXTURE, 1024).unwrap_err();
+        assert!(matches!(err, DictError::TooLarge { limit: 1024 }));
+    }
+
+    #[test]
+    fn zstd_decompress_caps_preallocation_for_a_forged_content_size() {
+        // The tiny blob cannot make the decoder reserve 100 MB up front: the initial capacity
+        // is bounded by the compressed length (9 * 16 < 64 KiB floor).
+        assert_eq!(
+            initial_output_capacity(
+                FORGED_CONTENT_SIZE_HEADER.len(),
+                Some(FORGED_CONTENT_SIZE),
+                MAX_DICT
+            ),
+            MIN_PREALLOC
+        );
+        // A frame whose declared size is a reasonable multiple of the compressed input is
+        // pre-allocated to the exact declared size in one allocation (the real IPADIC shape).
+        assert_eq!(
+            initial_output_capacity(12 * 1024 * 1024, Some(58 * 1024 * 1024), MAX_DICT),
+            58 * 1024 * 1024
+        );
+        // Decoding the forged truncated frame fails cleanly instead of panicking or OOMing.
+        let err = zstd_decompress(FORGED_CONTENT_SIZE_HEADER, MAX_DICT).unwrap_err();
+        assert!(matches!(err, DictError::Decompress(_)));
+    }
+
+    #[test]
+    fn zstd_decompress_round_trips_a_multi_block_frame() {
+        let expected = multi_block_payload();
+        assert_eq!(expected.len(), 565_248);
+        assert!(
+            expected.len() > 4 * 128 * 1024,
+            "must span multiple zstd blocks"
+        );
+        assert_eq!(
+            zstd_decompress(MULTI_BLOCK_FIXTURE, MAX_DICT).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn zstd_decompress_checks_the_exact_limit_boundary_for_declared_size_frames() {
+        let expected = multi_block_payload();
+        let exact = expected.len();
+        assert_eq!(
+            zstd_decompress(MULTI_BLOCK_FIXTURE, exact).unwrap(),
+            expected
+        );
+        assert!(matches!(
+            zstd_decompress(MULTI_BLOCK_FIXTURE, exact - 1).unwrap_err(),
+            DictError::TooLarge { limit } if limit == exact - 1
+        ));
     }
 
     #[test]
