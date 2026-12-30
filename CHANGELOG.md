@@ -88,8 +88,9 @@ accumulate as the release is built.
   dynamic, non-embedded dictionary pipeline — hash-pinned provisioning, verification,
   decompression, and caching — folded into the cache key as a morphology fingerprint.
 - **WebAssembly bindings (`tzlint_wasm`).** A `TsuzuLint` binding exposing `lint`, plus
-  `registerDictionary` for host-supplied morphology dictionaries, shipped as lean
-  (no tokenizer) and full (`morphology` feature) artifacts.
+  `registerDictionary` for host-supplied morphology dictionaries, shipped as a single
+  default artifact with the morphology backend enabled (`--no-default-features` opts out to a
+  tokenizer-free build).
 - **Markdownlint rules.** The markdownlint MD001-MD060 family (with MD057 excepted, as in
   markdownlint) ships as built-in Markdown-structural rules, addressable by MD number or
   kebab-case id; see [`docs/design/markdownlint-rules.md`](docs/design/markdownlint-rules.md).
