@@ -94,7 +94,11 @@ fn region_rules_for(config: &Config, ext: Option<&str>) -> RegionRules {
 
 /// Case-insensitive ASCII suffix test.
 fn ends_with_ascii_ci(bytes: &[u8], suffix: &[u8]) -> bool {
-    bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    bytes
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| bytes.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
 /// Percent-decode a URI path lossily into bytes (invalid escapes are kept literally).
@@ -102,15 +106,15 @@ fn percent_decode(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%'
+            && let Some(hi) = bytes.get(i + 1).copied().and_then(hex_value)
+            && let Some(lo) = bytes.get(i + 2).copied().and_then(hex_value)
         {
             out.push((hi << 4) | lo);
             i += 3;
         } else {
-            out.push(bytes[i]);
+            out.push(b);
             i += 1;
         }
     }
@@ -726,7 +730,11 @@ pub fn run_streams(mut server: LspServer, reader: &mut dyn Read, writer: &mut dy
         }
         match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                if let Some(slice) = chunk.get(..n) {
+                    buffer.extend_from_slice(slice);
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
