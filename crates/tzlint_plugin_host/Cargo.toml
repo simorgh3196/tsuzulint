@@ -23,3 +23,6 @@ wasmtime = { workspace = true }
 [dev-dependencies]
 # Tests author WAT text modules; only the test build pays for the WAT parser.
 wasmtime = { workspace = true, features = ["wat"] }
+# Native-vs-plugin dispatch parity tests run the same rule through the core's
+# `lint_document`/`fix` entry points.
+tzlint_core = { path = "../tzlint_core", version = "0.1.0" }
