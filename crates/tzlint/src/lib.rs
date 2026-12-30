@@ -8,8 +8,9 @@
 //! the Japanese morphology backend and register a dictionary with
 //! [`Linter::register_dictionary`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use serde_json::Value;
 use tzlint_core::{
@@ -18,10 +19,11 @@ use tzlint_core::{
 };
 #[cfg(feature = "morphology")]
 use tzlint_pdk::MorphologyError;
-use tzlint_pdk::{Rule, RuleId, Severity};
+use tzlint_pdk::{Rule, RuleId, RuleMeta, Severity};
 use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
 
 pub use tzlint_core::Config;
+pub use tzlint_core::PluginRule;
 pub use tzlint_pdk::Diagnostic;
 
 /// Why building or running a [`Linter`] failed.
@@ -182,11 +184,12 @@ pub fn resolve_rules(config: &Config) -> Vec<Box<dyn Rule>> {
     resolve_rules_from_map(&config.rules)
 }
 
-/// The embeddable linter: a resolved [`Config`] plus the built-in rule/processor registries
-/// (and, in the `morphology` build, an injected morphology registry).
+/// The embeddable linter: a resolved [`Config`] plus the built-in rule/processor registries,
+/// registered plugins (and, in the `morphology` build, an injected morphology registry).
 pub struct Linter {
     config: Config,
     registry: Registry,
+    plugins: Vec<Arc<dyn PluginRule>>,
     #[cfg(feature = "morphology")]
     morphology: MorphologyRegistry,
 }
@@ -196,6 +199,7 @@ impl Default for Linter {
         Linter {
             config: Config::default(),
             registry: Registry::with_builtins(),
+            plugins: Vec::new(),
             #[cfg(feature = "morphology")]
             morphology: MorphologyRegistry::new(),
         }
@@ -225,9 +229,17 @@ impl Linter {
         Ok(Linter {
             config,
             registry: Registry::with_builtins(),
+            plugins: Vec::new(),
             #[cfg(feature = "morphology")]
             morphology: MorphologyRegistry::new(),
         })
+    }
+
+    /// Register a compiled [`PluginRule`] (single-rule or multi-rule pack) to run alongside
+    /// built-in rules during [`lint_text`](Self::lint_text), [`lint_to_json`](Self::lint_to_json),
+    /// and [`fix_text`](Self::fix_text).
+    pub fn register_plugin(&mut self, plugin: Arc<dyn PluginRule>) {
+        self.plugins.push(plugin);
     }
 
     /// Lint a Markdown document, returning its diagnostics in the engine's stable order.
@@ -283,7 +295,42 @@ impl Linter {
             .into_iter()
             .filter(|rule| rule.meta().applies_to(lang))
             .collect();
-        RegionRules::base_only(rules)
+        let plugins: Vec<Arc<dyn PluginRule>> = self
+            .plugins
+            .iter()
+            .filter_map(|plugin| {
+                let mut active_metas = Vec::new();
+                let mut active_ids = BTreeSet::new();
+                let mut severity_overrides = BTreeMap::new();
+                for meta in plugin.metas() {
+                    let setting = self.config.rules.get(&meta.id);
+                    if matches!(setting, Some(RuleSetting::Off)) || !meta.applies_to(lang) {
+                        continue;
+                    }
+                    let mut exposed = meta.clone();
+                    if let Some(RuleSetting::On {
+                        severity: Some(severity),
+                        ..
+                    }) = setting
+                    {
+                        exposed.default_severity = *severity;
+                        severity_overrides.insert(meta.id.clone(), *severity);
+                    }
+                    active_ids.insert(meta.id.clone());
+                    active_metas.push(exposed);
+                }
+                if active_metas.is_empty() {
+                    return None;
+                }
+                Some(Arc::new(FilteredPlugin {
+                    inner: Arc::clone(plugin),
+                    active_metas,
+                    active_ids,
+                    severity_overrides,
+                }) as Arc<dyn PluginRule>)
+            })
+            .collect();
+        RegionRules::base_only(rules).with_plugins(plugins)
     }
 
     #[cfg(feature = "morphology")]
@@ -324,6 +371,40 @@ impl Linter {
         self.morphology
             .insert(Box::new(provider), DictId::from_pin(pin));
         Ok(())
+    }
+}
+
+/// A plugin wrapper exposing only the active rules of a (possibly multi-rule) plugin pack,
+/// filtering its diagnostics to those rules and applying per-rule configured severity overrides.
+struct FilteredPlugin {
+    inner: Arc<dyn PluginRule>,
+    active_metas: Vec<RuleMeta>,
+    active_ids: BTreeSet<RuleId>,
+    severity_overrides: BTreeMap<RuleId, Severity>,
+}
+
+impl PluginRule for FilteredPlugin {
+    fn metas(&self) -> &[RuleMeta] {
+        &self.active_metas
+    }
+
+    fn lint_archive(
+        &self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+    ) -> Result<Vec<Diagnostic>, String> {
+        let mut diagnostics = self.inner.lint_archive(ast_archive, morphology_archive)?;
+        diagnostics.retain(|diagnostic| self.active_ids.contains(&diagnostic.rule_id));
+        for diagnostic in &mut diagnostics {
+            if let Some(severity) = self.severity_overrides.get(&diagnostic.rule_id) {
+                diagnostic.severity = *severity;
+            }
+        }
+        Ok(diagnostics)
+    }
+
+    fn fingerprint(&self) -> &[u8] {
+        self.inner.fingerprint()
     }
 }
 
@@ -576,6 +657,206 @@ mod tests {
             .map(|r| r.meta().id.as_str().to_string())
             .collect();
         assert!(!ids.iter().any(|id| id == "no-trailing-spaces"), "{ids:?}");
+    }
+
+    struct MockPlugin {
+        metas: Vec<RuleMeta>,
+        diagnostics: Vec<Diagnostic>,
+    }
+
+    impl PluginRule for MockPlugin {
+        fn metas(&self) -> &[RuleMeta] {
+            &self.metas
+        }
+
+        fn lint_archive(
+            &self,
+            _ast_archive: &[u8],
+            _morphology_archive: Option<&[u8]>,
+        ) -> Result<Vec<Diagnostic>, String> {
+            Ok(self.diagnostics.clone())
+        }
+    }
+
+    #[test]
+    fn register_plugin_runs_single_rule_diagnostics_autofix_and_config() {
+        let span = tzlint_core::parse("foo")
+            .unwrap()
+            .nodes
+            .first()
+            .unwrap()
+            .span;
+        let plugin = MockPlugin {
+            metas: vec![RuleMeta::new("acme/fix", Severity::Warning, Vec::new())],
+            diagnostics: vec![
+                Diagnostic::new("acme/fix", Severity::Warning, span, "replace foo")
+                    .with_fix(tzlint_pdk::Fix::replace(span, "bar")),
+            ],
+        };
+
+        let mut linter = Linter::from_config_json(r#"{ "rules": { "acme/fix": true } }"#).unwrap();
+        linter.register_plugin(Arc::new(plugin));
+        let diags = linter.lint_text("foo\n").unwrap();
+        assert!(
+            diags.iter().any(|d| d.rule_id.as_str() == "acme/fix"),
+            "plugin diagnostic missing: {diags:?}"
+        );
+        let json = linter.lint_to_json("foo\n").unwrap();
+        assert!(json.contains("\"ruleId\":\"acme/fix\""), "{json}");
+        assert_eq!(linter.fix_text("foo\n").unwrap(), "bar\n");
+
+        let off_plugin = MockPlugin {
+            metas: vec![RuleMeta::new("acme/fix", Severity::Warning, Vec::new())],
+            diagnostics: vec![Diagnostic::new(
+                "acme/fix",
+                Severity::Warning,
+                span,
+                "replace foo",
+            )],
+        };
+        let mut off_linter =
+            Linter::from_config_json(r#"{ "rules": { "acme/fix": false } }"#).unwrap();
+        off_linter.register_plugin(Arc::new(off_plugin));
+        let off_diags = off_linter.lint_text("foo\n").unwrap();
+        assert!(
+            !off_diags.iter().any(|d| d.rule_id.as_str() == "acme/fix"),
+            "disabled plugin rule must not run: {off_diags:?}"
+        );
+
+        let severity_plugin = MockPlugin {
+            metas: vec![RuleMeta::new("acme/fix", Severity::Warning, Vec::new())],
+            diagnostics: vec![Diagnostic::new(
+                "acme/fix",
+                Severity::Warning,
+                span,
+                "replace foo",
+            )],
+        };
+        let mut severity_linter =
+            Linter::from_config_json(r#"{ "rules": { "acme/fix": { "severity": "error" } } }"#)
+                .unwrap();
+        severity_linter.register_plugin(Arc::new(severity_plugin));
+        let severity_diags = severity_linter.lint_text("foo\n").unwrap();
+        assert!(
+            severity_diags
+                .iter()
+                .any(|d| d.rule_id.as_str() == "acme/fix" && d.severity == Severity::Error),
+            "severity override not applied: {severity_diags:?}"
+        );
+    }
+
+    #[test]
+    fn register_plugin_dispatches_multi_rule_pack_with_config_and_fix() {
+        let span = tzlint_core::parse("foo")
+            .unwrap()
+            .nodes
+            .first()
+            .unwrap()
+            .span;
+        let plugin = MockPlugin {
+            metas: vec![
+                RuleMeta::new("acme/keep", Severity::Warning, Vec::new()),
+                RuleMeta::new("acme/off", Severity::Warning, Vec::new()),
+                RuleMeta::new("acme/err", Severity::Warning, Vec::new()),
+            ],
+            diagnostics: vec![
+                Diagnostic::new("acme/keep", Severity::Warning, span, "keep")
+                    .with_fix(tzlint_pdk::Fix::replace(span, "bar")),
+                Diagnostic::new("acme/off", Severity::Warning, span, "off"),
+                Diagnostic::new("acme/err", Severity::Warning, span, "err"),
+            ],
+        };
+        let mut linter = Linter::from_config_json(
+            r#"{
+                "rules": {
+                    "acme/off": false,
+                    "acme/err": { "severity": "error" }
+                }
+            }"#,
+        )
+        .unwrap();
+        linter.register_plugin(Arc::new(plugin));
+        let diags = linter.lint_text("foo\n").unwrap();
+        let plugin_diags: Vec<_> = diags
+            .iter()
+            .filter(|d| d.rule_id.as_str().starts_with("acme/"))
+            .map(|d| (d.rule_id.as_str(), d.severity))
+            .collect();
+        assert_eq!(
+            plugin_diags,
+            vec![
+                ("acme/err", Severity::Error),
+                ("acme/keep", Severity::Warning),
+            ]
+        );
+        assert_eq!(linter.fix_text("foo\n").unwrap(), "bar\n");
+    }
+
+    #[test]
+    fn register_plugin_scopes_single_and_multi_rule_packs_by_language() {
+        let span = tzlint_core::parse("foo")
+            .unwrap()
+            .nodes
+            .first()
+            .unwrap()
+            .span;
+        let ja = Config::parse(r#"{ "language": "ja" }"#, ConfigFormat::Json)
+            .unwrap()
+            .document_lang()
+            .unwrap();
+        let single = MockPlugin {
+            metas: vec![
+                RuleMeta::new("acme/ja-single", Severity::Warning, Vec::new()).for_language(ja),
+            ],
+            diagnostics: vec![Diagnostic::new(
+                "acme/ja-single",
+                Severity::Warning,
+                span,
+                "ja-single",
+            )],
+        };
+        let multi = MockPlugin {
+            metas: vec![
+                RuleMeta::new("acme/neutral", Severity::Warning, Vec::new()),
+                RuleMeta::new("acme/ja-multi", Severity::Warning, Vec::new()).for_language(ja),
+            ],
+            diagnostics: vec![
+                Diagnostic::new("acme/neutral", Severity::Warning, span, "neutral"),
+                Diagnostic::new("acme/ja-multi", Severity::Warning, span, "ja-multi"),
+            ],
+        };
+
+        let mut untagged = Linter::new();
+        untagged.register_plugin(Arc::new(MockPlugin {
+            metas: single.metas.clone(),
+            diagnostics: single.diagnostics.clone(),
+        }));
+        untagged.register_plugin(Arc::new(MockPlugin {
+            metas: multi.metas.clone(),
+            diagnostics: multi.diagnostics.clone(),
+        }));
+        let untagged_ids: Vec<String> = untagged
+            .lint_text("foo\n")
+            .unwrap()
+            .iter()
+            .map(|d| d.rule_id.as_str().to_string())
+            .collect();
+        assert!(!untagged_ids.iter().any(|id| id == "acme/ja-single"));
+        assert!(!untagged_ids.iter().any(|id| id == "acme/ja-multi"));
+        assert!(untagged_ids.iter().any(|id| id == "acme/neutral"));
+
+        let mut tagged = Linter::from_config_json(r#"{ "language": "ja" }"#).unwrap();
+        tagged.register_plugin(Arc::new(single));
+        tagged.register_plugin(Arc::new(multi));
+        let tagged_ids: Vec<String> = tagged
+            .lint_text("foo\n")
+            .unwrap()
+            .iter()
+            .map(|d| d.rule_id.as_str().to_string())
+            .collect();
+        assert!(tagged_ids.iter().any(|id| id == "acme/ja-single"));
+        assert!(tagged_ids.iter().any(|id| id == "acme/ja-multi"));
+        assert!(tagged_ids.iter().any(|id| id == "acme/neutral"));
     }
 
     #[cfg(feature = "morphology")]

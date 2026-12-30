@@ -589,10 +589,10 @@ pub fn lint_cached(
         .map(|id| (id.to_string(), String::new()))
         .collect();
     for plugin in rules.all_plugins() {
-        rule_versions_owned.push((
-            plugin.meta().id.as_str().to_string(),
-            hex_digest(plugin.fingerprint()),
-        ));
+        let fp = hex_digest(plugin.fingerprint());
+        for meta in plugin.metas() {
+            rule_versions_owned.push((meta.id.as_str().to_string(), fp.clone()));
+        }
     }
     let rule_versions: Vec<(&str, &str)> = rule_versions_owned
         .iter()
@@ -1700,14 +1700,14 @@ mod tests {
     }
 
     struct CachePlugin {
-        meta: tzlint_pdk::RuleMeta,
+        metas: Vec<tzlint_pdk::RuleMeta>,
         fingerprint: Vec<u8>,
         calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl crate::plugin::PluginRule for CachePlugin {
-        fn meta(&self) -> &tzlint_pdk::RuleMeta {
-            &self.meta
+        fn metas(&self) -> &[tzlint_pdk::RuleMeta] {
+            &self.metas
         }
 
         fn lint_archive(
@@ -1741,11 +1741,11 @@ mod tests {
         let rules_a =
             crate::RegionRules::base_only(vec![]).with_plugins(vec![std::sync::Arc::new(
                 CachePlugin {
-                    meta: tzlint_pdk::RuleMeta::new(
+                    metas: vec![tzlint_pdk::RuleMeta::new(
                         "acme/cache",
                         Severity::Warning,
                         vec![tzlint_ast::NodeKind::TEXT],
-                    ),
+                    )],
                     fingerprint: vec![1],
                     calls: std::sync::Arc::clone(&calls_a),
                 },
@@ -1784,15 +1784,91 @@ mod tests {
         let rules_b =
             crate::RegionRules::base_only(vec![]).with_plugins(vec![std::sync::Arc::new(
                 CachePlugin {
-                    meta: tzlint_pdk::RuleMeta::new(
+                    metas: vec![tzlint_pdk::RuleMeta::new(
                         "acme/cache",
                         Severity::Warning,
                         vec![tzlint_ast::NodeKind::TEXT],
-                    ),
+                    )],
                     fingerprint: vec![2],
                     calls: std::sync::Arc::clone(&calls_b),
                 },
             )]);
+        let second = lint_cached(
+            &mut cache,
+            Some("md"),
+            "hi",
+            &config,
+            &registry,
+            &pcfg,
+            &rules_b,
+            None,
+        )
+        .unwrap();
+        assert_eq!(second[0].message, "fp-2");
+        assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn multi_rule_plugin_fingerprint_change_invalidates_cache() {
+        let config = Config::default();
+        let registry = crate::Registry::with_builtins();
+        let pcfg = crate::ProcessorConfig::default();
+        let mut cache = DocumentCache::new();
+
+        let make_rules =
+            |fingerprint: Vec<u8>, calls: std::sync::Arc<std::sync::atomic::AtomicUsize>| {
+                crate::RegionRules::base_only(vec![]).with_plugins(vec![std::sync::Arc::new(
+                    CachePlugin {
+                        metas: vec![
+                            tzlint_pdk::RuleMeta::new(
+                                "acme/cache",
+                                Severity::Warning,
+                                vec![tzlint_ast::NodeKind::TEXT],
+                            ),
+                            tzlint_pdk::RuleMeta::new(
+                                "acme/cache-second",
+                                Severity::Warning,
+                                vec![tzlint_ast::NodeKind::TEXT],
+                            ),
+                        ],
+                        fingerprint,
+                        calls,
+                    },
+                )])
+            };
+
+        let calls_a = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rules_a = make_rules(vec![1], std::sync::Arc::clone(&calls_a));
+        let first = lint_cached(
+            &mut cache,
+            Some("md"),
+            "hi",
+            &config,
+            &registry,
+            &pcfg,
+            &rules_a,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first[0].message, "fp-1");
+        assert_eq!(calls_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let hit = lint_cached(
+            &mut cache,
+            Some("md"),
+            "hi",
+            &config,
+            &registry,
+            &pcfg,
+            &rules_a,
+            None,
+        )
+        .unwrap();
+        assert_eq!(hit[0].message, "fp-1");
+        assert_eq!(calls_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let calls_b = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rules_b = make_rules(vec![2], std::sync::Arc::clone(&calls_b));
         let second = lint_cached(
             &mut cache,
             Some("md"),

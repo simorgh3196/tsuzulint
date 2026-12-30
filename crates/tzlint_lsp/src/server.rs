@@ -7,7 +7,7 @@
 //! [`tzlint_core::lint_document`] — the same single dispatch entry as the CLI — and autofix
 //! uses [`tzlint_core::fix`], giving CLI/LSP parity by construction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use tzlint_core::{
     ColumnSelector, Config, MorphologyRegistry, PluginRule, ProcessorConfig, RegionRules, Registry,
     RuleSetting, lint_document,
 };
-use tzlint_pdk::{Diagnostic, Rule, RuleMeta, Severity};
+use tzlint_pdk::{Diagnostic, Rule, RuleId, RuleMeta, Severity};
 
 use crate::framing::{encode_frame, parse_next_frame};
 use crate::position::{LspLineIndex, Position, PositionEncoding, severity_to_lsp};
@@ -30,19 +30,21 @@ struct FormatPlan {
     region_rules: RegionRules,
 }
 
-/// A plugin wrapper that applies a configured severity override to the plugin's diagnostics (and
-/// reports the overridden default in its metadata). The CLI pre-applies this when loading plugins;
-/// keeping it in the server too means direct embedders of [`LspServer::new_with_plugins`] get the
-/// same config semantics without relying on the caller.
-struct SeverityOverridePlugin {
+/// A plugin wrapper that exposes only the active rules of a (possibly multi-rule) plugin pack,
+/// filters its diagnostics to those rules, and applies per-rule configured severity overrides.
+/// The CLI pre-applies the same semantics when loading plugins; keeping it in the server too
+/// means direct embedders of [`LspServer::new_with_plugins`] get the same config behavior without
+/// relying on the caller.
+struct FilteredPlugin {
     inner: Arc<dyn PluginRule>,
-    meta: RuleMeta,
-    severity: Severity,
+    active_metas: Vec<RuleMeta>,
+    active_ids: BTreeSet<RuleId>,
+    severity_overrides: BTreeMap<RuleId, Severity>,
 }
 
-impl PluginRule for SeverityOverridePlugin {
-    fn meta(&self) -> &RuleMeta {
-        &self.meta
+impl PluginRule for FilteredPlugin {
+    fn metas(&self) -> &[RuleMeta] {
+        &self.active_metas
     }
 
     fn lint_archive(
@@ -51,8 +53,11 @@ impl PluginRule for SeverityOverridePlugin {
         morphology_archive: Option<&[u8]>,
     ) -> Result<Vec<Diagnostic>, String> {
         let mut diagnostics = self.inner.lint_archive(ast_archive, morphology_archive)?;
+        diagnostics.retain(|diagnostic| self.active_ids.contains(&diagnostic.rule_id));
         for diagnostic in &mut diagnostics {
-            diagnostic.severity = self.severity;
+            if let Some(severity) = self.severity_overrides.get(&diagnostic.rule_id) {
+                diagnostic.severity = *severity;
+            }
         }
         Ok(diagnostics)
     }
@@ -62,37 +67,45 @@ impl PluginRule for SeverityOverridePlugin {
     }
 }
 
-/// Filter plugins to those active under a rule-settings map (not disabled by `rules`, applicable
-/// to the document language) and wrap any that carry a configured severity override.
+/// Filter plugins to their active rules under a rule-settings map (not disabled by `rules`,
+/// applicable to the document language), dropping a plugin pack entirely when none of its rules
+/// are active, and exposing only active metadata with configured per-rule severity overrides.
 fn active_plugins_for(
-    rules: &BTreeMap<tzlint_pdk::RuleId, RuleSetting>,
+    rules: &BTreeMap<RuleId, RuleSetting>,
     lang: Option<tzlint_ast::morphology::Lang>,
     plugins: &[Arc<dyn PluginRule>],
 ) -> Vec<Arc<dyn PluginRule>> {
     let mut active: Vec<Arc<dyn PluginRule>> = Vec::new();
     for plugin in plugins {
-        let meta = plugin.meta();
-        let setting = rules.get(&meta.id);
-        if matches!(setting, Some(RuleSetting::Off)) || !meta.applies_to(lang) {
+        let mut active_metas = Vec::new();
+        let mut active_ids = BTreeSet::new();
+        let mut severity_overrides = BTreeMap::new();
+        for meta in plugin.metas() {
+            let setting = rules.get(&meta.id);
+            if matches!(setting, Some(RuleSetting::Off)) || !meta.applies_to(lang) {
+                continue;
+            }
+            let mut exposed = meta.clone();
+            if let Some(RuleSetting::On {
+                severity: Some(severity),
+                ..
+            }) = setting
+            {
+                exposed.default_severity = *severity;
+                severity_overrides.insert(meta.id.clone(), *severity);
+            }
+            active_ids.insert(meta.id.clone());
+            active_metas.push(exposed);
+        }
+        if active_metas.is_empty() {
             continue;
         }
-        let severity = match setting {
-            Some(RuleSetting::On { severity, .. }) => *severity,
-            _ => None,
-        };
-        let active_plugin: Arc<dyn PluginRule> = match severity {
-            Some(severity) => {
-                let mut overridden = meta.clone();
-                overridden.default_severity = severity;
-                Arc::new(SeverityOverridePlugin {
-                    inner: Arc::clone(plugin),
-                    meta: overridden,
-                    severity,
-                })
-            }
-            None => Arc::clone(plugin),
-        };
-        active.push(active_plugin);
+        active.push(Arc::new(FilteredPlugin {
+            inner: Arc::clone(plugin),
+            active_metas,
+            active_ids,
+            severity_overrides,
+        }));
     }
     active
 }
@@ -1718,6 +1731,72 @@ mod tests {
         assert_eq!(
             published["params"]["diagnostics"][0]["range"],
             json!({"start":{"line":0,"character":5},"end":{"line":0,"character":5}})
+        );
+    }
+
+    #[test]
+    fn multi_rule_plugin_filters_disabled_rules_and_overrides_severity() {
+        struct MultiRulePlugin {
+            metas: Vec<RuleMeta>,
+        }
+        impl PluginRule for MultiRulePlugin {
+            fn metas(&self) -> &[RuleMeta] {
+                &self.metas
+            }
+            fn lint_archive(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+            ) -> Result<Vec<Diagnostic>, String> {
+                Ok(vec![
+                    Diagnostic::new("acme/keep", Severity::Warning, Span::new(0, 1), "keep"),
+                    Diagnostic::new("acme/off", Severity::Warning, Span::new(0, 1), "off"),
+                    Diagnostic::new("acme/err", Severity::Warning, Span::new(0, 1), "err"),
+                ])
+            }
+        }
+        let plugin = Arc::new(MultiRulePlugin {
+            metas: vec![
+                RuleMeta::new(
+                    "acme/keep",
+                    Severity::Warning,
+                    vec![tzlint_ast::NodeKind::TEXT],
+                ),
+                RuleMeta::new(
+                    "acme/off",
+                    Severity::Warning,
+                    vec![tzlint_ast::NodeKind::TEXT],
+                ),
+                RuleMeta::new(
+                    "acme/err",
+                    Severity::Warning,
+                    vec![tzlint_ast::NodeKind::TEXT],
+                ),
+            ],
+        });
+        let config = Config::parse(
+            r#"{
+                "rules": {
+                    "acme/off": false,
+                    "acme/err": { "severity": "error" }
+                }
+            }"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        let server = LspServer::new_with_plugins(config, None, vec![plugin]);
+        let diagnostics = server.lint_for_uri("file:///tmp/a.md", "# 見出し\n\n本文。\n");
+        let plugin_diags: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.rule_id.as_str().starts_with("acme/"))
+            .map(|d| (d.rule_id.as_str(), d.severity))
+            .collect();
+        assert_eq!(
+            plugin_diags,
+            vec![
+                ("acme/err", Severity::Error),
+                ("acme/keep", Severity::Warning),
+            ]
         );
     }
 

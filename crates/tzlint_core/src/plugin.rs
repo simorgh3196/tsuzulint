@@ -17,20 +17,31 @@ use tzlint_pdk::{Diagnostic, RuleMeta};
 /// [`Host::read_bytes`]: crate::Host::read_bytes
 pub const MAX_PLUGIN_BYTES: usize = 32 * 1024 * 1024;
 
-/// A compiled lint rule that executes outside the core's native [`Rule`](tzlint_pdk::Rule) walk.
+/// A compiled lint rule (or multi-rule pack) that executes outside the core's native
+/// [`Rule`](tzlint_pdk::Rule) walk.
 ///
 /// The adapter owns the runtime-specific state (for the native host, a compiled `CompiledPlugin`),
-/// while the core owns scheduling, ordering, autofix, and caching. `meta()` supplies the same
-/// [`RuleMeta`] the native engine uses for language applicability and morphology requirements.
+/// while the core owns scheduling, ordering, autofix, and caching. `metas()` supplies the same
+/// [`RuleMeta`]s the native engine uses for language applicability and morphology requirements;
+/// one plugin unit can carry `1..=N` rules and is invoked once per document/cell.
 pub trait PluginRule: Send + Sync {
-    /// Static metadata: id, default severity, node kinds, applicability, and requirements.
-    fn meta(&self) -> &RuleMeta;
+    /// Static metadata for every active rule executed by this plugin unit (1 for a single-rule
+    /// plugin, 1..=N for a multi-rule plugin pack).
+    fn metas(&self) -> &[RuleMeta];
+
+    /// Display name for error reporting (defaults to the first rule id, or `"plugin"`).
+    fn name(&self) -> &str {
+        self.metas()
+            .first()
+            .map(|meta| meta.id.as_str())
+            .unwrap_or("plugin")
+    }
 
     /// Run one lint pass over the already-archived AST and optional archived morphology table.
     ///
-    /// The core calls this at most once per linted document/cell and skips it when the plugin
-    /// requires morphology and no morphology archive is available. Returned diagnostics share the
-    /// same absolute spans as native diagnostics and may carry fixes.
+    /// Called at most once per linted document/cell for the whole pack. `morphology_archive` is
+    /// `Some` only when at least one rule in [`metas`](Self::metas) requires morphology and a
+    /// morphology table was built.
     ///
     /// # Errors
     ///
@@ -42,8 +53,7 @@ pub trait PluginRule: Send + Sync {
         morphology_archive: Option<&[u8]>,
     ) -> Result<Vec<Diagnostic>, String>;
 
-    /// Content fingerprint of the compiled plugin, folded into the cache key so changing the
-    /// plugin invalidates cached diagnostics. Empty means "no version contribution".
+    /// Content fingerprint of the compiled plugin, folded into the cache key.
     fn fingerprint(&self) -> &[u8] {
         &[]
     }
