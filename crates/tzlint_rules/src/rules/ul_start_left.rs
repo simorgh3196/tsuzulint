@@ -9,7 +9,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, leading_ws, list_marker_char, nodes_of_kind};
+use crate::md_util::{LineMap, leading_ws, list_marker_char, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "ul-start-left";
@@ -52,9 +52,8 @@ impl Rule for UlStartLeft {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let text = root.text();
-        let map = LineMap::new(text);
-        for list in nodes_of_kind(root, NodeKind::LIST) {
+        let map = LineMap::from_context(root, cx);
+        for list in nodes_of_kind_cx(root, NodeKind::LIST, cx) {
             if is_nested(list) {
                 continue;
             }

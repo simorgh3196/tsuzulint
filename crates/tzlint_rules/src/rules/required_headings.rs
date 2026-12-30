@@ -6,7 +6,7 @@ use serde_json::Value;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{heading_inner_text, heading_level, nodes_of_kind};
+use crate::md_util::{heading_inner_text, heading_level, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "required-headings";
@@ -70,7 +70,7 @@ impl Rule for RequiredHeadings {
                 s.to_lowercase()
             }
         };
-        let headings: Vec<(u32, String)> = nodes_of_kind(root, NodeKind::HEADING)
+        let headings: Vec<(u32, String)> = nodes_of_kind_cx(root, NodeKind::HEADING, cx)
             .filter_map(|h| {
                 heading_level(h.text()).map(|level| (level, heading_inner_text(h.text())))
             })
@@ -143,7 +143,7 @@ impl Rule for RequiredHeadings {
             .iter()
             .all(|h| h == "*");
         if extra > 0 && !remaining_all_star && (!headings.is_empty() || !all_star) {
-            let span = if let Some(node) = nodes_of_kind(root, NodeKind::HEADING).last() {
+            let span = if let Some(node) = nodes_of_kind_cx(root, NodeKind::HEADING, cx).last() {
                 node.span()
             } else {
                 let len = root.text().len() as u32;

@@ -3,7 +3,7 @@
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, code_lines};
+use crate::md_util::{LineMap, code_lines_cx};
 
 /// The rule id.
 pub const ID: &str = "no-missing-space-at-heading";
@@ -35,8 +35,8 @@ impl Rule for NoMissingSpaceAtHeading {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
-        let map = LineMap::new(text);
-        let code = code_lines(root, &map);
+        let map = LineMap::from_context(root, cx);
+        let code = code_lines_cx(root, &map, cx);
         let mut byte_offset = 0u32;
 
         for (index, line) in text.split_inclusive('\n').enumerate() {

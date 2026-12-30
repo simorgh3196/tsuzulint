@@ -7,7 +7,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::nodes_in_document_order;
+use crate::md_util::nodes_in_document_order_cx;
 
 /// The rule id.
 pub const ID: &str = "no-space-in-emphasis";
@@ -105,7 +105,7 @@ impl Rule for NoSpaceInEmphasis {
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
         // Group bare markers by their parent (markers in different blocks never pair).
-        for node in nodes_in_document_order(root) {
+        for node in nodes_in_document_order_cx(root, cx) {
             let children: Vec<NodeRef> = node
                 .children()
                 .filter(|c| c.kind() == NodeKind::TEXT)

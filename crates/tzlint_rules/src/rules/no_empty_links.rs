@@ -9,8 +9,8 @@ use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use crate::md_util::{
-    LineMap, ReferenceKind, collect_definitions, nodes_of_kind, normalize_label, parse_inline_link,
-    parse_reference,
+    LineMap, ReferenceKind, collect_definitions_cx, nodes_of_kind_cx, normalize_label,
+    parse_inline_link, parse_reference,
 };
 
 /// The rule id.
@@ -42,9 +42,8 @@ impl Rule for NoEmptyLinks {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let text = root.text();
-        let map = LineMap::new(text);
-        let definitions = collect_definitions(root, &map);
+        let map = LineMap::from_context(root, cx);
+        let definitions = collect_definitions_cx(root, &map, cx);
         let dest_is_hash = |label: &str| -> bool {
             let key = normalize_label(label);
             definitions
@@ -54,7 +53,7 @@ impl Rule for NoEmptyLinks {
         };
 
         // Inline links `[label](dest)`.
-        for link in nodes_of_kind(root, NodeKind::LINK) {
+        for link in nodes_of_kind_cx(root, NodeKind::LINK, cx) {
             let node_text = link.text();
             if let Some((_label, dest)) = parse_inline_link(node_text) {
                 let dest = dest.trim();
@@ -70,7 +69,7 @@ impl Rule for NoEmptyLinks {
         // The parser only keeps these as nodes when the reference is defined, so the
         // definition lookup below always succeeds — the undefined ones stay as text and are
         // not empty links, exactly like markdownlint.
-        for node in nodes_of_kind(root, NodeKind::LINK_REFERENCE) {
+        for node in nodes_of_kind_cx(root, NodeKind::LINK_REFERENCE, cx) {
             if let Some((label, kind)) = parse_reference(node.text()) {
                 let empty = match kind {
                     ReferenceKind::Full | ReferenceKind::Collapsed | ReferenceKind::Shortcut => {

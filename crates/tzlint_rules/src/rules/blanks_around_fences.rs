@@ -4,7 +4,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, has_ancestor, nodes_of_kind};
+use crate::md_util::{LineMap, has_ancestor, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "blanks-around-fences";
@@ -51,9 +51,8 @@ impl Rule for BlanksAroundFences {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let text = root.text();
-        let map = LineMap::new(text);
-        for code in nodes_of_kind(root, NodeKind::CODE) {
+        let map = LineMap::from_context(root, cx);
+        for code in nodes_of_kind_cx(root, NodeKind::CODE, cx) {
             let code_text = code.text();
             let trimmed = code_text.trim_start();
             if !(trimmed.starts_with("```") || trimmed.starts_with("~~~")) {

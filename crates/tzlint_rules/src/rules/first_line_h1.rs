@@ -62,7 +62,7 @@ impl Rule for FirstLineH1 {
 
         // The line is an H1 only when a top-level HEADING node of level 1 covers it
         // (setext included, indented-code `#` lines excluded).
-        let is_h1 = crate::md_util::nodes_of_kind(root, NodeKind::HEADING).any(|h| {
+        let is_h1 = crate::md_util::nodes_of_kind_cx(root, NodeKind::HEADING, cx).any(|h| {
             let span = h.span();
             (span.start as usize) <= line_start
                 && line_start < span.end as usize

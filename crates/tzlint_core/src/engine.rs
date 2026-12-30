@@ -2,7 +2,7 @@
 
 use tzlint_ast::ArchivedAst;
 use tzlint_ast::morphology::ArchivedMorphologyV1;
-use tzlint_pdk::{Context, Diagnostic, NodeRef, Rule};
+use tzlint_pdk::{Context, Diagnostic, DocIndex, NodeRef, Rule};
 
 /// The lint engine. Stateless (config/rule-registry land later); the one dispatch
 /// entry point for CLI, LSP, native, and (future) plugin rules.
@@ -44,22 +44,36 @@ impl Engine {
             .map(|meta| morphology.is_some() || !meta.needs_morphology())
             .collect();
 
-        // One context per rule. Morphology is attached only to the rules that asked for it
-        // (capability-scoped): a rule that did not declare it never sees the table.
-        let mut contexts: Vec<Context> = metas
-            .iter()
-            .map(|meta| {
-                let cx = Context::new(ast, meta.id.clone(), meta.default_severity);
-                match morphology {
-                    Some(table) if meta.needs_morphology() => cx.with_morphology(table),
-                    _ => cx,
+        // Pre-index active rules by the node kinds they visit, so each visited node dispatches
+        // only to its registered rules instead of scanning every rule. Unknown open-enum kinds
+        // (`>= NodeKind::COUNT`) go into `other_kind_rules` to preserve forward compatibility.
+        const KIND_COUNT: usize = tzlint_ast::NodeKind::COUNT as usize;
+        let mut by_kind: [Vec<usize>; KIND_COUNT] = core::array::from_fn(|_| Vec::new());
+        let mut other_kind_rules: Vec<usize> = Vec::new();
+        let mut kind_mask: u64 = 0;
+        for (index, meta) in metas.iter().enumerate() {
+            if !active[index] {
+                continue;
+            }
+            for &kind in &meta.node_kinds {
+                let raw = kind.as_u32() as usize;
+                if raw < KIND_COUNT {
+                    let bucket = &mut by_kind[raw];
+                    if !bucket.contains(&index) {
+                        bucket.push(index);
+                    }
+                    kind_mask |= 1u64 << raw;
+                } else if !other_kind_rules.contains(&index) {
+                    other_kind_rules.push(index);
                 }
-            })
-            .collect();
+            }
+        }
 
-        // Single pre-order walk. A `visited` bitmap makes it cycle-safe and bounds total
-        // work to the node count, so a malformed archive — whose links `access` validates as
-        // bytes but not as a graph — can neither loop nor OOM here.
+        // Single left-to-right pre-order walk, collecting the document order once. A `visited`
+        // bitmap makes it cycle-safe and bounds total work to the node count, so a malformed
+        // archive — whose links `access` validates as bytes but not as a graph — can neither
+        // loop nor OOM here. The collected order also feeds the shared [`DocIndex`].
+        let mut preorder: Vec<tzlint_ast::NodeId> = Vec::with_capacity(ast.len());
         if let Some(root) = NodeRef::root(ast) {
             let mut visited = vec![false; ast.len()];
             if let Some(slot) = visited.get_mut(root.id().0 as usize) {
@@ -67,18 +81,54 @@ impl Engine {
             }
             let mut stack = vec![root];
             while let Some(node) = stack.pop() {
-                let kind = node.kind();
-                for (index, cx) in contexts.iter_mut().enumerate() {
-                    if active[index] && metas[index].visits(kind) {
-                        rules[index].check(node, cx);
-                    }
-                }
+                preorder.push(node.id());
+                let start = stack.len();
                 for child in node.children() {
                     if let Some(slot) = visited.get_mut(child.id().0 as usize)
                         && !*slot
                     {
                         *slot = true;
                         stack.push(child);
+                    }
+                }
+                // Reverse just the newly pushed siblings so the LIFO stack pops them
+                // left-to-right (true pre-order traversal).
+                stack[start..].reverse();
+            }
+        }
+        let doc_index = DocIndex::build(ast, preorder);
+
+        // One context per rule. Morphology is attached only to the rules that asked for it
+        // (capability-scoped): a rule that did not declare it never sees the table. Every rule
+        // also receives the shared document index for zero-copy line/order lookups.
+        let mut contexts: Vec<Context> = metas
+            .iter()
+            .map(|meta| {
+                let cx = Context::new(ast, meta.id.clone(), meta.default_severity)
+                    .with_doc_index(&doc_index);
+                match morphology {
+                    Some(table) if meta.needs_morphology() => cx.with_morphology(table),
+                    _ => cx,
+                }
+            })
+            .collect();
+
+        for &id in doc_index.preorder() {
+            let Some(node) = NodeRef::at(ast, id) else {
+                continue;
+            };
+            let kind = node.kind();
+            let raw = kind.as_u32() as usize;
+            if raw < KIND_COUNT {
+                if kind_mask & (1u64 << raw) != 0 {
+                    for &index in &by_kind[raw] {
+                        rules[index].check(node, &mut contexts[index]);
+                    }
+                }
+            } else {
+                for &index in &other_kind_rules {
+                    if metas[index].visits(kind) {
+                        rules[index].check(node, &mut contexts[index]);
                     }
                 }
             }
@@ -321,6 +371,63 @@ mod tests {
         let ast = tzlint_ast::access(&bytes).unwrap();
         let rule = FlagKind::new("flag-text", NodeKind::TEXT, "text");
         assert!(Engine::lint(ast, None, &[&rule]).is_empty());
+    }
+
+    #[test]
+    fn visits_sibling_paragraphs_in_left_to_right_preorder() {
+        use std::sync::Mutex;
+
+        struct RecordParagraphs {
+            meta: RuleMeta,
+            seen: Mutex<Vec<u32>>,
+        }
+        impl Rule for RecordParagraphs {
+            fn meta(&self) -> &RuleMeta {
+                &self.meta
+            }
+            fn check<'ast>(&self, node: NodeRef<'ast>, _cx: &mut Context<'ast>) {
+                if let Ok(mut seen) = self.seen.lock() {
+                    seen.push(node.span().start);
+                }
+            }
+        }
+
+        let bytes = archive("first\n\nsecond");
+        let ast = tzlint_ast::access(&bytes).unwrap();
+        let rule = RecordParagraphs {
+            meta: RuleMeta::new("record-para", Severity::Warning, vec![NodeKind::PARAGRAPH]),
+            seen: Mutex::new(Vec::new()),
+        };
+        let diags = Engine::lint(ast, None, &[&rule]);
+        assert!(diags.is_empty());
+        let seen = rule.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "two sibling paragraphs visited");
+        assert!(
+            seen[0] < seen[1],
+            "left paragraph visited before right: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_open_enum_node_kind_still_dispatches() {
+        let unknown = NodeKind::from_u32(999);
+        let ast = Ast {
+            nodes: vec![Node {
+                kind: unknown,
+                span: Span::new(0, 1),
+                parent: NodeId(0),
+                first_child: OptionNodeId::NONE,
+                next_sibling: OptionNodeId::NONE,
+            }],
+            text: "x".into(),
+            root: NodeId(0),
+        };
+        let bytes = tzlint_ast::to_archive(&ast).unwrap();
+        let archived = tzlint_ast::access(&bytes).unwrap();
+        let rule = FlagKind::new("unknown-kind", unknown, "unknown");
+        let diags = Engine::lint(archived, None, &[&rule]);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].message, "unknown");
     }
 
     #[test]

@@ -4,7 +4,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::nodes_of_kind;
+use crate::md_util::nodes_of_kind_cx;
 
 /// The rule id.
 pub const ID: &str = "code-block-style";
@@ -63,7 +63,7 @@ impl Rule for CodeBlockStyle {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let mut expected = self.style.clone();
-        for code in nodes_of_kind(root, NodeKind::CODE) {
+        for code in nodes_of_kind_cx(root, NodeKind::CODE, cx) {
             let actual = block_style(code.text());
             if expected == "consistent" {
                 expected = actual.to_string();

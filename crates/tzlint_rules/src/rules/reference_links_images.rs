@@ -12,7 +12,8 @@ use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use crate::md_util::{
-    LineMap, ReferenceKind, collect_definitions, find_references, nodes_of_kind, normalize_label,
+    LineMap, ReferenceKind, collect_definitions_cx, find_references, nodes_of_kind_cx,
+    normalize_label,
 };
 
 /// The rule id.
@@ -68,8 +69,8 @@ impl Rule for ReferenceLinksImages {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
-        let map = LineMap::new(text);
-        let definitions = collect_definitions(root, &map);
+        let map = LineMap::from_context(root, cx);
+        let definitions = collect_definitions_cx(root, &map, cx);
         let defined: Vec<String> = definitions.into_iter().map(|d| d.label).collect();
 
         // Scan the whole region text rather than per-TEXT-node runs: a reference whose
@@ -77,8 +78,8 @@ impl Rule for ReferenceLinksImages {
         // nodes, and only the joined scan sees the full reference. Hits overlapping code
         // spans are skipped; inline links produce no hits (their `[label]` is followed
         // by `(`), and defined references resolve through `defined` below.
-        let excluded: Vec<(usize, usize)> = nodes_of_kind(root, NodeKind::CODE)
-            .chain(nodes_of_kind(root, NodeKind::INLINE_CODE))
+        let excluded: Vec<(usize, usize)> = nodes_of_kind_cx(root, NodeKind::CODE, cx)
+            .chain(nodes_of_kind_cx(root, NodeKind::INLINE_CODE, cx))
             .map(|n| (n.span().start as usize, n.span().end as usize))
             .collect();
         let base = root.span().start as usize;

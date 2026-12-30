@@ -3,7 +3,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::heading_level;
+use crate::md_util::{heading_level, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "heading-increment";
@@ -34,17 +34,9 @@ impl Rule for HeadingIncrement {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let mut visited = vec![false; cx.ast().len()];
-        if let Some(slot) = visited.get_mut(root.id().0 as usize) {
-            *slot = true;
-        }
-        let mut stack = vec![root];
         let mut prev_level: Option<u32> = None;
-
-        while let Some(node) = stack.pop() {
-            if node.kind() == NodeKind::HEADING
-                && let Some(level) = heading_level(node.text())
-            {
+        for node in nodes_of_kind_cx(root, NodeKind::HEADING, cx) {
+            if let Some(level) = heading_level(node.text()) {
                 if let Some(prev) = prev_level
                     && level > prev + 1
                 {
@@ -58,17 +50,6 @@ impl Rule for HeadingIncrement {
                     );
                 }
                 prev_level = Some(level);
-            }
-
-            // Traverse children in reverse for pre-order stack processing
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
-                if let Some(slot) = visited.get_mut(child.id().0 as usize)
-                    && !*slot
-                {
-                    *slot = true;
-                    stack.push(child);
-                }
             }
         }
     }
