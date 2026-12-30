@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tzlint_abi::{
@@ -14,7 +15,7 @@ use tzlint_pdk::{Applicability, Diagnostic, Fix, RuleId, Severity};
 use crate::{
     AllocatorMode, CompiledPlugin, DEFAULT_MAX_FUEL, DEFAULT_MAX_MEMORY_BYTES,
     DEFAULT_MAX_TABLE_ELEMENTS, DEFAULT_TIMEOUT, EXPORT_ABI_VERSION, EXPORT_LINT, EXPORT_META,
-    MAX_META_BYTES, MAX_RESPONSE_BYTES, PluginHostError, PluginWorker, SandboxLimits,
+    MAX_META_BYTES, MAX_RESPONSE_BYTES, PluginHostError, PluginWorker, PoolConfig, SandboxLimits,
 };
 
 const META_PTR: u32 = 1024;
@@ -29,6 +30,7 @@ enum LintBehavior {
     Packed { ptr: u32, len: u32 },
     Trap,
     InfiniteLoop,
+    Spin { iterations: u32 },
     GrowBeforeReturn { pages: u32 },
 }
 
@@ -126,7 +128,7 @@ fn canonical_response() -> LintResponseV1 {
                 ],
             },
             WireDiagnostic {
-                rule_id: String::from("style"),
+                rule_id: String::from("acme/no-foo"),
                 severity: WireSeverity::Hint,
                 span: Span::new(2, 5),
                 message: String::from("bad"),
@@ -167,6 +169,13 @@ fn expected_diagnostics() -> Vec<Diagnostic> {
         },
         Diagnostic {
             rule_id: RuleId::new("acme/no-foo"),
+            severity: Severity::Hint,
+            message: String::from("bad"),
+            span: Span::new(2, 5),
+            fixes: Vec::new(),
+        },
+        Diagnostic {
+            rule_id: RuleId::new("acme/no-foo"),
             severity: Severity::Error,
             message: String::from("bad"),
             span: Span::new(2, 5),
@@ -174,13 +183,6 @@ fn expected_diagnostics() -> Vec<Diagnostic> {
                 span: Span::new(2, 5),
                 replacement: String::from("duplicate"),
             }],
-        },
-        Diagnostic {
-            rule_id: RuleId::new("style"),
-            severity: Severity::Hint,
-            message: String::from("bad"),
-            span: Span::new(2, 5),
-            fixes: Vec::new(),
         },
         Diagnostic {
             rule_id: RuleId::new("acme/no-foo"),
@@ -303,6 +305,16 @@ fn build_wat(spec: &GuestSpec) -> String {
         LintBehavior::InfiniteLoop => {
             String::from("    (loop $spin\n      (br $spin))\n    i64.const 0")
         }
+        LintBehavior::Spin { iterations } => format!(
+            "    (local.set $spin (i32.const {iterations}))\n\
+             \x20   (block $done\n\
+             \x20     (loop $tick\n\
+             \x20       (br_if $done (i32.eqz (local.get $spin)))\n\
+             \x20       (local.set $spin (i32.sub (local.get $spin) (i32.const 1)))\n\
+             \x20       (br $tick)))\n\
+             \x20   i64.const 0x{:016x}",
+            pack_ptr_len(RESPONSE_PTR, embedded_len)
+        ),
         LintBehavior::GrowBeforeReturn { pages } => format!(
             "    (if (i32.eq (memory.grow (i32.const {pages})) (i32.const -1))\n\
              \x20     (then unreachable))\n\
@@ -327,6 +339,7 @@ fn build_wat(spec: &GuestSpec) -> String {
          \x20 (func (export \"tzlint_free\") (param i32 i32))\n\
          \x20 (func (export \"tzlint_lint\") (param $dir_ptr i32) (param $dir_len i32) (result i64)\n\
          \x20   (local $ok i32)\n\
+         \x20   (local $spin i32)\n\
          {state_reset_check}\
          {checks}\n\
          {option_fault}\
@@ -336,7 +349,7 @@ fn build_wat(spec: &GuestSpec) -> String {
     )
 }
 
-fn sample_ast() -> Ast {
+fn sample_ast_with_text(text: &str) -> Ast {
     Ast {
         nodes: vec![
             Node {
@@ -361,9 +374,13 @@ fn sample_ast() -> Ast {
                 next_sibling: OptionNodeId::NONE,
             },
         ],
-        text: String::from("Hi"),
+        text: String::from(text),
         root: NodeId(0),
     }
+}
+
+fn sample_ast() -> Ast {
+    sample_ast_with_text("Hello, world!")
 }
 
 fn compiled(spec: &GuestSpec) -> Result<CompiledPlugin, PluginHostError> {
@@ -603,7 +620,9 @@ fn unknown_or_incompatible_interface_requirements_are_rejected() {
         .err()
         .unwrap();
     match error {
-        PluginHostError::IncompatibleInterface { name, major, minor } => {
+        PluginHostError::IncompatibleInterface {
+            name, major, minor, ..
+        } => {
             assert_eq!(name, "future-interface");
             assert_eq!((major, minor), (1, 0));
         }
@@ -620,7 +639,9 @@ fn unknown_or_incompatible_interface_requirements_are_rejected() {
         .err()
         .unwrap();
     match error {
-        PluginHostError::IncompatibleInterface { name, major, minor } => {
+        PluginHostError::IncompatibleInterface {
+            name, major, minor, ..
+        } => {
             assert_eq!(name, IFACE_MORPHOLOGY);
             assert_eq!((major, minor), (MORPHOLOGY_MAJOR + 1, 3));
         }
@@ -1130,4 +1151,268 @@ fn pooling_and_on_demand_modes_have_identical_behavior() {
     let on_demand_diagnostics = on_demand.lint(ast_archive.as_slice(), None, None).unwrap();
     assert_eq!(pooling_diagnostics, expected_diagnostics());
     assert_eq!(pooling_diagnostics, on_demand_diagnostics);
+}
+
+#[test]
+fn morphology_requires_explicit_language_applicability() {
+    let mut universal = canonical_meta();
+    universal.applicability = WireApplicability::Universal;
+    let error = compiled(&GuestSpec::new(&universal, &canonical_response()))
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::IncompatibleInterface {
+            name,
+            major,
+            minor,
+            reason,
+        } => {
+            assert_eq!(name, IFACE_MORPHOLOGY);
+            assert_eq!((major, minor), (MORPHOLOGY_MAJOR, 0));
+            assert!(
+                reason.contains("language"),
+                "reason should mention language applicability: {reason}"
+            );
+        }
+        other => panic!("expected IncompatibleInterface, got {other:?}"),
+    }
+
+    let mut empty_languages = canonical_meta();
+    empty_languages.applicability = WireApplicability::Languages(Vec::new());
+    let error = compiled(&GuestSpec::new(&empty_languages, &canonical_response()))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, PluginHostError::IncompatibleInterface { .. }),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn invalid_diagnostic_rule_id_is_rejected() {
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+
+    let mut spoofed = canonical_response();
+    spoofed.diagnostics[0].rule_id = String::from("acme/spoofed");
+    let plugin = compiled(&GuestSpec::new(&canonical_meta(), &spoofed)).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, PluginHostError::InvalidDiagnostic(_)),
+        "got {error:?}"
+    );
+
+    let mut empty = canonical_response();
+    empty.diagnostics[0].rule_id = String::new();
+    let plugin = compiled(&GuestSpec::new(&canonical_meta(), &empty)).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, PluginHostError::InvalidDiagnostic(_)),
+        "got {error:?}"
+    );
+}
+
+fn single_diagnostic(span: Span, fixes: Vec<WireFix>) -> WireDiagnostic {
+    WireDiagnostic {
+        rule_id: String::from("acme/no-foo"),
+        severity: WireSeverity::Warning,
+        span,
+        message: String::from("bad"),
+        fixes,
+    }
+}
+
+fn response_with(diagnostic: WireDiagnostic) -> LintResponseV1 {
+    LintResponseV1 {
+        diagnostics: vec![diagnostic],
+        error: None,
+    }
+}
+
+#[test]
+fn invalid_diagnostic_and_fix_spans_are_rejected() {
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let cases = [
+        single_diagnostic(Span::new(5, 2), Vec::new()),
+        single_diagnostic(Span::new(0, 100), Vec::new()),
+        single_diagnostic(
+            Span::new(2, 5),
+            vec![WireFix {
+                span: Span::new(3, 99),
+                replacement: String::from("x"),
+            }],
+        ),
+        single_diagnostic(
+            Span::new(2, 5),
+            vec![WireFix {
+                span: Span::new(4, 1),
+                replacement: String::from("x"),
+            }],
+        ),
+    ];
+    for diagnostic in cases {
+        let response = response_with(diagnostic);
+        let plugin = compiled(&GuestSpec::new(&canonical_meta(), &response)).unwrap();
+        let error = plugin
+            .lint(ast_archive.as_slice(), None, None)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, PluginHostError::InvalidDiagnostic(_)),
+            "got {error:?}"
+        );
+    }
+
+    let utf8_archive = tzlint_ast::to_archive(&sample_ast_with_text("あいう")).unwrap();
+    let mid_char_cases = [
+        single_diagnostic(Span::new(0, 2), Vec::new()),
+        single_diagnostic(
+            Span::new(0, 3),
+            vec![WireFix {
+                span: Span::new(1, 3),
+                replacement: String::from("x"),
+            }],
+        ),
+    ];
+    for diagnostic in mid_char_cases {
+        let response = response_with(diagnostic);
+        let plugin = compiled(&GuestSpec::new(&canonical_meta(), &response)).unwrap();
+        let error = plugin
+            .lint(utf8_archive.as_slice(), None, None)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, PluginHostError::InvalidDiagnostic(_)),
+            "got {error:?}"
+        );
+    }
+}
+
+#[test]
+fn pooling_semaphore_serializes_concurrency_beyond_pool_slots() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.expected_entries = Some(1);
+    spec.stateful_global = true;
+    let wat = build_wat(&spec);
+    let plugin = Arc::new(
+        CompiledPlugin::from_bytes_with_pool_config(
+            wat.as_bytes(),
+            SandboxLimits::default(),
+            AllocatorMode::Pooling,
+            PoolConfig { max_instances: 2 },
+        )
+        .unwrap(),
+    );
+    assert_eq!(plugin.pool_config().max_instances, 2);
+
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let ast_bytes: Arc<Vec<u8>> = Arc::new(ast_archive.as_slice().to_vec());
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let plugin = Arc::clone(&plugin);
+        let ast_bytes = Arc::clone(&ast_bytes);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..5 {
+                let diagnostics = plugin.lint(ast_bytes.as_slice(), None, None).unwrap();
+                assert_eq!(diagnostics, expected_diagnostics());
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn shared_epoch_ticker_isolates_timed_out_call_from_healthy_calls() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.option_fault = Some(OptionFault::InfiniteLoop);
+    spec.lint = LintBehavior::Spin {
+        iterations: 400_000,
+    };
+    let timeout = Duration::from_millis(80);
+    let limits = SandboxLimits {
+        max_fuel: u64::MAX,
+        timeout: Some(timeout),
+        ..SandboxLimits::default()
+    };
+    let wat = build_wat(&spec);
+    let plugin = Arc::new(CompiledPlugin::from_bytes_with_limits(wat.as_bytes(), limits).unwrap());
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let ast_bytes: Arc<Vec<u8>> = Arc::new(ast_archive.as_slice().to_vec());
+    let infinite_done = Arc::new(AtomicBool::new(false));
+
+    let infinite_plugin = Arc::clone(&plugin);
+    let infinite_ast = Arc::clone(&ast_bytes);
+    let infinite_done_flag = Arc::clone(&infinite_done);
+    let infinite_handle = std::thread::spawn(move || {
+        let result = infinite_plugin.lint(infinite_ast.as_slice(), None, Some("{}"));
+        infinite_done_flag.store(true, Ordering::SeqCst);
+        result
+    });
+
+    let mut healthy_handles = Vec::new();
+    for delay_ms in [30u64, 60, 70, 75] {
+        let plugin = Arc::clone(&plugin);
+        let ast = Arc::clone(&ast_bytes);
+        let done = Arc::clone(&infinite_done);
+        healthy_handles.push(std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            let mut completed = 0usize;
+            while !done.load(Ordering::SeqCst) || completed < 3 {
+                let diagnostics = plugin
+                    .lint(ast.as_slice(), None, None)
+                    .expect("healthy concurrent lint must not be interrupted");
+                assert_eq!(diagnostics, expected_diagnostics());
+                completed += 1;
+            }
+        }));
+    }
+
+    let infinite_result = infinite_handle.join().unwrap();
+    match infinite_result {
+        Err(PluginHostError::Timeout { timeout: reported }) => assert_eq!(reported, timeout),
+        other => panic!("expected infinite call to time out, got {other:?}"),
+    }
+    for handle in healthy_handles {
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn sequential_timed_calls_reuse_shared_ticker_and_leave_no_thread() {
+    let limits = SandboxLimits {
+        timeout: Some(Duration::from_millis(100)),
+        ..SandboxLimits::default()
+    };
+    let spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    let wat = build_wat(&spec);
+    let plugin = CompiledPlugin::from_bytes_with_limits(wat.as_bytes(), limits).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    for _ in 0..10 {
+        let diagnostics = plugin.lint(ast_archive.as_slice(), None, None).unwrap();
+        assert_eq!(diagnostics, expected_diagnostics());
+    }
+    let state = plugin.inner.epoch_ticker.state.lock().unwrap();
+    assert_eq!(state.active, 0);
+    assert!(state.handle.is_none());
+}
+
+#[test]
+fn metadata_rejects_control_characters_in_rule_id() {
+    let mut meta = canonical_meta();
+    meta.rule_id = String::from("acme/bad\x1b[31m");
+    let spec = GuestSpec::new(&meta, &canonical_response());
+    let wat = build_wat(&spec);
+    match CompiledPlugin::from_bytes(wat.as_bytes()).err() {
+        Some(PluginHostError::InvalidDiagnostic(message)) => {
+            assert!(message.contains("control characters"), "{message}");
+        }
+        other => panic!("expected InvalidDiagnostic, got {other:?}"),
+    }
 }

@@ -230,24 +230,6 @@ pub fn config_fingerprint(config: &Config) -> Result<[u8; 32], serde_json::Error
         }
     }
 
-    // Plugin configuration (path + optional pin). Folded only when non-empty so a plugin-free
-    // config keeps the exact pre-M3g byte image and cache key.
-    if !config.plugins.is_empty() {
-        hasher.update(&(config.plugins.len() as u64).to_le_bytes());
-        for plugin in &config.plugins {
-            put(&mut hasher, plugin.path.as_bytes());
-            match plugin.pin {
-                None => {
-                    hasher.update(&[0x00]);
-                }
-                Some(pin) => {
-                    hasher.update(&[0x01]);
-                    hasher.update(&pin);
-                }
-            }
-        }
-    }
-
     // Format settings: which columns are linted, with what parse mode and rule overlay.
     hasher.update(&(config.formats.len() as u64).to_le_bytes());
     for (fmt_id, fmt) in &config.formats {
@@ -295,6 +277,26 @@ pub fn config_fingerprint(config: &Config) -> Result<[u8; 32], serde_json::Error
                         }
                         put(&mut hasher, &serde_json::to_vec(options)?);
                     }
+                }
+            }
+        }
+    }
+
+    // Plugin configuration (path + optional pin). Folded only when non-empty so a plugin-free
+    // config keeps the exact pre-M3g byte image and cache key. Placed after the formats fold
+    // because BLAKE3 commits to the total input length: a trailing optional section cannot be
+    // re-segmented into an identical preimage for a different config shape.
+    if !config.plugins.is_empty() {
+        hasher.update(&(config.plugins.len() as u64).to_le_bytes());
+        for plugin in &config.plugins {
+            put(&mut hasher, plugin.path.as_bytes());
+            match plugin.pin {
+                None => {
+                    hasher.update(&[0x00]);
+                }
+                Some(pin) => {
+                    hasher.update(&[0x01]);
+                    hasher.update(&pin);
                 }
             }
         }
@@ -586,7 +588,7 @@ pub fn lint_cached(
         .into_iter()
         .map(|id| (id.to_string(), String::new()))
         .collect();
-    for plugin in rules.plugins() {
+    for plugin in rules.all_plugins() {
         rule_versions_owned.push((
             plugin.meta().id.as_str().to_string(),
             hex_digest(plugin.fingerprint()),
@@ -1804,6 +1806,78 @@ mod tests {
         .unwrap();
         assert_eq!(second[0].message, "fp-2");
         assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn plugin_and_format_sections_cannot_collide() {
+        use crate::config::{ColumnConfig, FormatConfig, PluginConfig};
+        use crate::processor::{ColumnSelector, ParseMode};
+        use std::collections::BTreeMap;
+
+        // Pin bytes chosen so the old plugin-before-formats preimage for Config A matched
+        // Config B's formats-only preimage byte-for-byte.
+        let pin: [u8; 32] = [
+            0x01, 1, 0, 0, 0, 0, 0, 0, 0, b'x', 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+            b'a', b'b', b'c', b'd', 0,
+        ];
+        let config_a = Config {
+            plugins: vec![PluginConfig {
+                path: "csv".to_string(),
+                pin: Some(pin),
+            }],
+            ..Config::default()
+        };
+        let mut formats = BTreeMap::new();
+        formats.insert(
+            "csv".to_string(),
+            FormatConfig {
+                has_header: true,
+                delimiter: Some('x'),
+                columns: vec![ColumnConfig {
+                    selector: ColumnSelector::Name("abcd".to_string()),
+                    parse_mode: ParseMode::Markdown,
+                    rules: BTreeMap::new(),
+                }],
+            },
+        );
+        let config_b = Config {
+            formats,
+            ..Config::default()
+        };
+        assert_ne!(
+            config_fingerprint(&config_a).unwrap(),
+            config_fingerprint(&config_b).unwrap(),
+            "plugin and format folds must not share an identical byte preimage"
+        );
+    }
+
+    #[test]
+    fn plugin_free_fingerprint_matches_pre_m3_golden() {
+        let config = cfg(r#"{
+                "language": "ja",
+                "message-language": "en",
+                "rules": {
+                    "no-todo": false,
+                    "max-ten": { "severity": "error", "options": { "max": 2 } }
+                },
+                "formats": {
+                    "csv": {
+                        "header": true,
+                        "columns": {
+                            "body": { "parse-mode": "plain", "rules": { "no-todo": true } }
+                        }
+                    }
+                }
+            }"#);
+        assert_eq!(
+            config_fingerprint(&config).unwrap(),
+            [
+                0x21, 0x27, 0x49, 0x12, 0xb4, 0x98, 0x72, 0xa1, 0xe9, 0x1e, 0xec, 0x50, 0x82, 0x8f,
+                0xba, 0x11, 0xe7, 0x95, 0x05, 0xdc, 0x0f, 0x3b, 0x0b, 0xbe, 0x90, 0xd9, 0x16, 0x59,
+                0xab, 0xe0, 0xea, 0x7d
+            ],
+            "a plugin-free config must keep the exact pre-M3 fingerprint bytes"
+        );
     }
 
     #[test]

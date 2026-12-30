@@ -30,15 +30,6 @@ struct FormatPlan {
     region_rules: RegionRules,
 }
 
-impl FormatPlan {
-    fn build(config: &Config, ext: Option<&str>, plugins: &[Arc<dyn PluginRule>]) -> Self {
-        FormatPlan {
-            processor_config: processor_config_for(config, ext),
-            region_rules: region_rules_for(config, ext).with_plugins(plugins.to_vec()),
-        }
-    }
-}
-
 /// A plugin wrapper that applies a configured severity override to the plugin's diagnostics (and
 /// reports the overridden default in its metadata). The CLI pre-applies this when loading plugins;
 /// keeping it in the server too means direct embedders of [`LspServer::new_with_plugins`] get the
@@ -71,14 +62,17 @@ impl PluginRule for SeverityOverridePlugin {
     }
 }
 
-/// Filter plugins to those active under `config` (not disabled by `rules`, applicable to the
-/// document language) and wrap any that carry a config severity override.
-fn active_plugins(config: &Config, plugins: &[Arc<dyn PluginRule>]) -> Vec<Arc<dyn PluginRule>> {
-    let lang = config.document_lang();
+/// Filter plugins to those active under a rule-settings map (not disabled by `rules`, applicable
+/// to the document language) and wrap any that carry a configured severity override.
+fn active_plugins_for(
+    rules: &BTreeMap<tzlint_pdk::RuleId, RuleSetting>,
+    lang: Option<tzlint_ast::morphology::Lang>,
+    plugins: &[Arc<dyn PluginRule>],
+) -> Vec<Arc<dyn PluginRule>> {
     let mut active: Vec<Arc<dyn PluginRule>> = Vec::new();
     for plugin in plugins {
         let meta = plugin.meta();
-        let setting = config.rules.get(&meta.id);
+        let setting = rules.get(&meta.id);
         if matches!(setting, Some(RuleSetting::Off)) || !meta.applies_to(lang) {
             continue;
         }
@@ -136,20 +130,32 @@ fn processor_config_for(config: &Config, ext: Option<&str>) -> ProcessorConfig {
 }
 
 /// Build the [`RegionRules`] for `ext` under `config` (mirrors the CLI resolver, including
-/// language scoping and per-column overlays).
-fn region_rules_for(config: &Config, ext: Option<&str>) -> RegionRules {
+/// language scoping, per-column rule overlays, and per-column plugin overlays).
+fn region_rules_for(
+    config: &Config,
+    ext: Option<&str>,
+    plugins: &[Arc<dyn PluginRule>],
+) -> RegionRules {
     let lang = config.document_lang();
-    let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang));
+    let base_plugins = active_plugins_for(&config.rules, lang, plugins);
+    let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang))
+        .with_plugins(base_plugins);
     if let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) {
         for col in &fmt.columns {
             let merged = merge_rule_settings(&config.rules, &col.rules);
             let rules = scope_to_language(resolve_rules_from_map(&merged), lang);
+            let column_plugins = active_plugins_for(&merged, lang, plugins);
             match &col.selector {
                 ColumnSelector::Index(one_based) => {
-                    rr.push_column(one_based.checked_sub(1), None, rules);
+                    rr.push_column_with_plugins(
+                        one_based.checked_sub(1),
+                        None,
+                        rules,
+                        column_plugins,
+                    );
                 }
                 ColumnSelector::Name(name) => {
-                    rr.push_column(None, Some(name.clone()), rules);
+                    rr.push_column_with_plugins(None, Some(name.clone()), rules, column_plugins);
                 }
             }
         }
@@ -278,16 +284,54 @@ impl LspServer {
     /// Construct the server with pre-loaded plugins, attaching each active plugin to every
     /// per-format plan's [`RegionRules`] so linting and autofix dispatch through the same
     /// `lint_document`/`fix` path as the CLI.
+    ///
+    /// # Plugin configuration contract
+    ///
+    /// The server automatically applies `Off`, language applicability, and `severity` overrides
+    /// from both `config.rules` and each format column's `formats.<fmt>.columns.<col>.rules`
+    /// overlay (the column wins). Pass every configured plugin, including ones disabled at the
+    /// top level, so a column overlay can re-enable them.
+    ///
+    /// `config.rules.<id>.options` must be **pre-baked** into each [`PluginRule`] adapter before
+    /// calling this constructor; the `PluginRule` trait has no way to supply or change options at
+    /// lint time, so the server cannot apply option overrides itself. Callers that already resolve
+    /// per-format [`RegionRules`] (including per-column plugin `options`, as `tzlint_cli` does)
+    /// should use [`Self::new_with_region_rules`] instead.
     #[must_use]
     pub fn new_with_plugins(
         config: Config,
         morphology: Option<MorphologyRegistry>,
         plugins: Vec<Arc<dyn PluginRule>>,
     ) -> Self {
-        let active = active_plugins(&config, &plugins);
-        let md_plan = FormatPlan::build(&config, None, &active);
-        let csv_plan = FormatPlan::build(&config, Some("csv"), &active);
-        let tsv_plan = FormatPlan::build(&config, Some("tsv"), &active);
+        let md_rules = region_rules_for(&config, None, &plugins);
+        let csv_rules = region_rules_for(&config, Some("csv"), &plugins);
+        let tsv_rules = region_rules_for(&config, Some("tsv"), &plugins);
+        Self::new_with_region_rules(config, morphology, md_rules, csv_rules, tsv_rules)
+    }
+
+    /// Construct the server with pre-resolved per-format [`RegionRules`], so CLI-resolved
+    /// per-column plugin `options` overrides, `Off`/`true` resets, and severities match
+    /// `tzlint lint` / `tzlint fix` identically.
+    #[must_use]
+    pub fn new_with_region_rules(
+        config: Config,
+        morphology: Option<MorphologyRegistry>,
+        md_rules: RegionRules,
+        csv_rules: RegionRules,
+        tsv_rules: RegionRules,
+    ) -> Self {
+        let md_plan = FormatPlan {
+            processor_config: processor_config_for(&config, None),
+            region_rules: md_rules,
+        };
+        let csv_plan = FormatPlan {
+            processor_config: processor_config_for(&config, Some("csv")),
+            region_rules: csv_rules,
+        };
+        let tsv_plan = FormatPlan {
+            processor_config: processor_config_for(&config, Some("tsv")),
+            region_rules: tsv_rules,
+        };
         LspServer {
             config,
             registry: Registry::with_builtins(),
@@ -370,7 +414,8 @@ impl LspServer {
         let items: Vec<Value> = diags
             .iter()
             .map(|diagnostic| {
-                let (start, end) = index.range(
+                let (start, end) = normalized_range(
+                    &index,
                     text,
                     diagnostic.span.start,
                     diagnostic.span.end,
@@ -429,19 +474,20 @@ impl LspServer {
         let mut actions = Vec::new();
         if let Some(diagnostics) = self.diags.get(&request.uri) {
             for diagnostic in diagnostics {
-                if diagnostic.fixes.is_empty() {
+                let selected = valid_non_overlapping_fixes(&diagnostic.fixes, text);
+                if selected.is_empty() {
                     continue;
                 }
-                let (start, end) = index.range(
+                let (start, end) = normalized_range(
+                    &index,
                     text,
                     diagnostic.span.start,
                     diagnostic.span.end,
                     self.encoding,
                 );
                 if start <= request.end && request.start <= end {
-                    let edits: Vec<Value> = diagnostic
-                        .fixes
-                        .iter()
+                    let edits: Vec<Value> = selected
+                        .into_iter()
                         .map(|fix| {
                             let (raw_start, raw_end, replacement) = expand_crlf_boundary(
                                 text,
@@ -725,6 +771,67 @@ fn parse_code_action_params(params: &Value) -> Option<CodeActionRequest> {
     let start = parse_position(range.get("start")?)?;
     let end = parse_position(range.get("end")?)?;
     Some(CodeActionRequest { uri, start, end })
+}
+
+/// Map a diagnostic span to a valid LSP range even if an untrusted plugin emits an inverted
+/// span: clamp `end` up to `start` so the published range is always zero-width-at-start rather
+/// than a reversed range.
+fn normalized_range(
+    index: &LspLineIndex,
+    text: &str,
+    start: u32,
+    end: u32,
+    encoding: PositionEncoding,
+) -> (Position, Position) {
+    index.range(text, start, end.max(start), encoding)
+}
+
+/// Filter a diagnostic's fixes with the same invariants as [`tzlint_core::apply_fixes`] and
+/// select a deterministic non-overlapping subset (longest wins on conflict, matching
+/// `apply_fixes`). The edits of one `quickfix` `WorkspaceEdit` must not overlap per LSP 3.17.
+fn valid_non_overlapping_fixes<'a>(
+    fixes: &'a [tzlint_pdk::Fix],
+    text: &str,
+) -> Vec<&'a tzlint_pdk::Fix> {
+    let mut valid: Vec<&tzlint_pdk::Fix> = fixes
+        .iter()
+        .filter(|fix| {
+            let start = fix.span.start as usize;
+            let end = fix.span.end as usize;
+            start <= end
+                && end <= text.len()
+                && text.is_char_boundary(start)
+                && text.is_char_boundary(end)
+        })
+        .collect();
+    valid.sort_by(|a, b| {
+        a.span
+            .start
+            .cmp(&b.span.start)
+            .then(b.span.end.cmp(&a.span.end))
+            .then_with(|| a.replacement.cmp(&b.replacement))
+    });
+    let mut selected = Vec::new();
+    let mut cursor = 0usize;
+    let mut expanded_cursor = 0usize;
+    for fix in valid {
+        let start = fix.span.start as usize;
+        let end = fix.span.end as usize;
+        if start < cursor {
+            continue;
+        }
+        // CRLF boundary expansion can widen an edit to touch its neighbour; keep the emitted
+        // LSP TextEdits non-overlapping as well.
+        let (expanded_start, expanded_end, _) =
+            expand_crlf_boundary(text, start, end, &fix.replacement);
+        if (expanded_start as usize) < expanded_cursor {
+            continue;
+        }
+        selected.push(fix);
+        cursor = end;
+        expanded_cursor = expanded_end as usize;
+    }
+    selected
 }
 
 /// Expand `[start, end)` and `replacement` so neither boundary splits a `\r\n` (CRLF) pair,
@@ -1514,6 +1621,104 @@ mod tests {
         let mut output = Vec::new();
         let code = run_streams(server_from_json("{}"), &mut empty, &mut output);
         assert_eq!(code, 1);
+    }
+
+    fn quickfix_action_for_fixes(text: &str, fixes: Vec<tzlint_pdk::Fix>) -> Option<Value> {
+        let mut server = initialized_server("{}");
+        let uri = "file:///tmp/a.md";
+        server.docs.insert(uri.to_string(), text.to_string());
+        let mut diagnostic = Diagnostic::new(
+            "acme/plugin",
+            Severity::Warning,
+            Span::new(0, 1),
+            "plugin diagnostic",
+        );
+        diagnostic.fixes = fixes;
+        server.diags.insert(uri.to_string(), vec![diagnostic]);
+        let request = CodeActionRequest {
+            uri: uri.to_string(),
+            start: Position {
+                line: 0,
+                character: 0,
+            },
+            end: Position {
+                line: 0,
+                character: 100,
+            },
+        };
+        server
+            .code_actions(&request)
+            .into_iter()
+            .find(|action| action["kind"] == "quickfix")
+    }
+
+    #[test]
+    fn code_actions_skip_inverted_out_of_bounds_and_mid_char_fixes() {
+        use tzlint_pdk::Fix;
+
+        let cases = [
+            ("abcdef", Fix::replace(Span::new(3, 1), "bad")),
+            ("abcdef", Fix::replace(Span::new(0, 999), "bad")),
+            ("あx", Fix::replace(Span::new(1, 2), "bad")),
+        ];
+        for (text, fix) in cases {
+            let action = quickfix_action_for_fixes(text, vec![fix]);
+            assert!(
+                action.is_none(),
+                "invalid fix must not produce a quickfix for text {text:?}: {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_actions_select_longest_non_overlapping_fixes() {
+        use tzlint_pdk::Fix;
+
+        let action = quickfix_action_for_fixes(
+            "abcdef",
+            vec![
+                Fix::replace(Span::new(0, 2), "short"),
+                Fix::replace(Span::new(0, 4), "LONG"),
+                Fix::replace(Span::new(2, 5), "overlap"),
+                Fix::replace(Span::new(5, 6), "Z"),
+            ],
+        )
+        .expect("valid non-overlapping subset must produce a quickfix");
+        let edits = action["edit"]["changes"]["file:///tmp/a.md"]
+            .as_array()
+            .expect("edits array");
+        assert_eq!(edits.len(), 2, "{edits:?}");
+        assert_eq!(edits[0]["newText"], "LONG");
+        assert_eq!(
+            edits[0]["range"],
+            json!({"start":{"line":0,"character":0},"end":{"line":0,"character":4}})
+        );
+        assert_eq!(edits[1]["newText"], "Z");
+        assert_eq!(
+            edits[1]["range"],
+            json!({"start":{"line":0,"character":5},"end":{"line":0,"character":6}})
+        );
+    }
+
+    #[test]
+    fn publish_diagnostics_clamps_inverted_span_to_non_reversed_range() {
+        let server = server_from_json("{}");
+        let diagnostic = Diagnostic::new(
+            "acme/plugin",
+            Severity::Warning,
+            Span::new(5, 2),
+            "inverted",
+        );
+        let published: Value = serde_json::from_str(&server.publish_diagnostics_json(
+            "file:///tmp/a.md",
+            "abcdef",
+            &[diagnostic],
+        ))
+        .unwrap();
+        assert_eq!(
+            published["params"]["diagnostics"][0]["range"],
+            json!({"start":{"line":0,"character":5},"end":{"line":0,"character":5}})
+        );
     }
 
     #[test]

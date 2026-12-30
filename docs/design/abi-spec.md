@@ -56,8 +56,11 @@
   `DEFAULT_MAX_MEMORY_BYTES = 64 MiB`, `DEFAULT_MAX_TABLE_ELEMENTS = 10_000`,
   `DEFAULT_TIMEOUT = 5s`, `MAX_META_BYTES = 1 MiB`, and `MAX_RESPONSE_BYTES = 16 MiB`. The
   module is pre-linked once through `wasmtime::InstancePre` and instantiated on the pooling
-  allocator (`DEFAULT_POOL_INSTANCES = 32`, with on-demand fallback); a `PluginWorker` reuses
-  host scratch buffers while each lint pass gets fresh, deterministically reset guest state.
+  allocator (`DEFAULT_POOL_INSTANCES = 32`). The `OnDemand` fallback triggers only when the
+  initial `Engine::new` pooling address-space reservation fails; at runtime, concurrency beyond
+  `DEFAULT_POOL_INSTANCES` waits on the host's pool semaphore instead of hard-failing. A
+  `PluginWorker` reuses host scratch buffers while each lint pass gets fresh, deterministically
+  reset guest state.
   See [`plugin-abi-benchmarks.md`](../research/plugin-abi-benchmarks.md) for the dispatch
   measurements.
 - **Boundary safety — reads are checked by default.** Every read of bytes the host did
@@ -69,16 +72,17 @@
   hand-written `unsafe`.
 
   The **only** carve-out is `access_unchecked`, permitted strictly under this precondition:
-  - **Who may call it:** only a plugin (guest) reading the **host-written `Ast` archive**
-    (the frozen `AstCoreV1` core plus any additive tables) that the host handed it for the
-    current file.
+  - **Who may call it:** only a plugin (guest) reading the **host-written `ast-core`
+    archive** (the frozen `AstCoreV1` core) that the host handed it for the current file.
+    The unchecked carve-out currently covers `ast-core` only; additive tables such as
+    `morphology` stay on checked `rkyv::access` via `morphology_checked()`.
   - **What validation stands in for the check:** none is re-run on the guest — the host
     produced those exact bytes in-process with `rkyv::to_bytes` from a valid `Ast`, so the
     layout is correct **by construction**. A corruption there would be a host bug, not
     attacker input; the host's own serialization is the validation.
-  - **Which data it covers:** **only** that host-produced AST/table payload. It does **not**
-    extend to plugin output, cached archives, or any bytes crossing an untrusted boundary —
-    those stay on the checked `rkyv::access` path above.
+  - **Which data it covers:** **only** that host-produced `ast-core` payload. It does **not**
+    cover additive tables (which stay checked), plugin output, cached archives, or any bytes
+    crossing an untrusted boundary — those stay on the checked `rkyv::access` path above.
   - **Why:** it skips an O(N)-per-plugin re-validation of an already-trusted archive.
 
   Encoding (rkyv) was confirmed by the M0 spike.

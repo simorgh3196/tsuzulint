@@ -255,10 +255,20 @@ pub unsafe fn access_host_ast_unchecked(bytes: &[u8]) -> Result<&ArchivedAst, Bo
     }
     let required_align = core::mem::align_of::<ArchivedAst>();
     let addr = bytes.as_ptr() as usize;
-    if !addr.is_multiple_of(required_align) {
+    // `rkyv::access_unchecked` places the root at the end of the buffer, so both the
+    // buffer base and the root address (`addr + (len - size_of::<ArchivedAst>())`) must
+    // satisfy the archived type's alignment; a non-multiple length can misalign the root
+    // even when the base is aligned.
+    let root_addr = addr.wrapping_add(actual - required);
+    if !addr.is_multiple_of(required_align) || !root_addr.is_multiple_of(required_align) {
+        let offending = if !addr.is_multiple_of(required_align) {
+            addr
+        } else {
+            root_addr
+        };
         return Err(BoundaryError::Misaligned {
             required: required_align,
-            addr,
+            addr: offending,
         });
     }
     // SAFETY: The caller guarantees `bytes` is a valid host-produced `AstCoreV1` archive,
@@ -336,7 +346,8 @@ mod tests {
         let aligned = to_archive(&ast).unwrap();
         let required = core::mem::size_of::<ArchivedAst>();
 
-        // A 1-byte-shifted slice is misaligned for the archived AST.
+        // A 1-byte-shifted base is misaligned even when the trailing root happens to remain
+        // aligned; the offending base address is reported.
         let shifted = aligned.get(1..).unwrap();
         let err = expect_err(unsafe { access_host_ast_unchecked(shifted) });
         match err {
@@ -348,6 +359,24 @@ mod tests {
                 assert_eq!(addr, shifted.as_ptr() as usize);
             }
             other => panic!("expected Misaligned, got {other:?}"),
+        }
+
+        // An aligned base with a length that leaves the root misaligned (size + 1) must be
+        // rejected before `access_unchecked`.
+        let mut misaligned_root = crate::AlignedVec::<16>::with_capacity(required + 1);
+        misaligned_root.resize(required + 1, 0);
+        assert_eq!(misaligned_root.as_ptr() as usize % 16, 0);
+        let base = misaligned_root.as_ptr() as usize;
+        let err = expect_err(unsafe { access_host_ast_unchecked(misaligned_root.as_slice()) });
+        match err {
+            BoundaryError::Misaligned {
+                required: req,
+                addr,
+            } => {
+                assert_eq!(req, core::mem::align_of::<ArchivedAst>());
+                assert_eq!(addr, base + 1);
+            }
+            other => panic!("expected Misaligned root, got {other:?}"),
         }
 
         // Short buffers fail the minimum-size guard before the alignment check.

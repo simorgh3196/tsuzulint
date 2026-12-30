@@ -44,11 +44,27 @@ pub fn any_effective_rules(config: &Config) -> bool {
     })
 }
 
-/// Like [`any_effective_rules`], also counting loaded plugins that are active for this run. A run
-/// with only plugin rules must not be mistaken for an all-disabled pipeline.
+/// Like [`any_effective_rules`], also counting loaded plugins active for this run in the base
+/// set or any column overlay. A run with only plugin rules must not be mistaken for an
+/// all-disabled pipeline.
 #[must_use]
-pub fn any_effective_rules_with_plugins(config: &Config, active_plugins: usize) -> bool {
-    active_plugins > 0 || any_effective_rules(config)
+pub fn any_effective_rules_with_plugins(
+    config: &Config,
+    plugins: &crate::plugins::LoadedPlugins,
+) -> bool {
+    if any_effective_rules(config) {
+        return true;
+    }
+    let lang = config.document_lang();
+    if plugins.has_active(&config.rules, lang) {
+        return true;
+    }
+    config.formats.values().any(|fmt| {
+        fmt.columns.iter().any(|col| {
+            let merged = merge_rule_settings(&config.rules, &col.rules);
+            plugins.has_active(&merged, lang)
+        })
+    })
 }
 
 /// The [`ProcessorConfig`] for a file with extension `ext` under `config`: the matching
@@ -93,6 +109,7 @@ fn scope_to_language(rules: Vec<Box<dyn Rule>>, lang: Option<Lang>) -> Vec<Box<d
 /// `config.rules`, plus one set per configured column (its overlay layered over the base). Both
 /// are scoped to the document language ([`Config::document_lang`]): a JA-only rule does not run on
 /// non-Japanese (or untagged) text.
+#[cfg(test)]
 #[must_use]
 pub fn region_rules_for(config: &Config, ext: Option<&str>) -> RegionRules {
     let lang = config.document_lang();
@@ -113,6 +130,48 @@ pub fn region_rules_for(config: &Config, ext: Option<&str>) -> RegionRules {
         }
     }
     rr
+}
+
+/// The [`RegionRules`] for a file with extension `ext` under `config`, including plugins
+/// resolved against the base `config.rules` and each column's merged overlay (base ⊕ column).
+///
+/// Column plugin overlays honor `Off` (disables a base plugin for that column), `On` (re-enables
+/// a base-disabled plugin for that column), and severity/options overrides. The shared compiled
+/// plugins are re-wrapped per column without recompiling WASM.
+///
+/// # Errors
+///
+/// Returns an error if a plugin's configured options cannot be serialized.
+pub fn region_rules_for_with_plugins(
+    config: &Config,
+    ext: Option<&str>,
+    plugins: &crate::plugins::LoadedPlugins,
+) -> Result<RegionRules, String> {
+    let lang = config.document_lang();
+    let base_plugins = plugins.rules_for_settings(&config.rules, lang)?;
+    let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang))
+        .with_plugins(base_plugins);
+    if let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) {
+        for col in &fmt.columns {
+            let merged = merge_rule_settings(&config.rules, &col.rules);
+            let rules = scope_to_language(resolve_rules_from_map(&merged), lang);
+            let column_plugins = plugins.rules_for_settings(&merged, lang)?;
+            match &col.selector {
+                tzlint_core::processor::ColumnSelector::Index(one_based) => {
+                    rr.push_column_with_plugins(
+                        one_based.checked_sub(1),
+                        None,
+                        rules,
+                        column_plugins,
+                    );
+                }
+                tzlint_core::processor::ColumnSelector::Name(name) => {
+                    rr.push_column_with_plugins(None, Some(name.clone()), rules, column_plugins);
+                }
+            }
+        }
+    }
+    Ok(rr)
 }
 
 /// The effective state of one built-in rule under a resolved [`Config`] — what the `rules`

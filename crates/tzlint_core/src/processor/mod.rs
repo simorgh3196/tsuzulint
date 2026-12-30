@@ -152,6 +152,9 @@ struct ColumnRuleSet {
     /// Header name to match against `RegionTag.name`, if this column was selected by name.
     name: Option<String>,
     rules: Vec<Box<dyn Rule>>,
+    /// Plugins resolved for this column overlay (`None` inherits the base `RegionRules::plugins`
+    /// dynamically at lookup time; `Some(vec![])` explicitly disables plugins for this column).
+    plugins: Option<Vec<Arc<dyn PluginRule>>>,
 }
 
 impl RegionRules {
@@ -184,13 +187,57 @@ impl RegionRules {
     }
 
     /// Register the rule set for a column selected by 0-based `index` and/or header `name`.
+    ///
+    /// The column inherits this rule set's base plugins dynamically at lookup time, so plugins
+    /// attached via [`with_plugins`](RegionRules::with_plugins) or
+    /// [`push_plugin`](RegionRules::push_plugin) run for every inheriting region regardless of
+    /// registration order. Use [`push_column_with_plugins`](RegionRules::push_column_with_plugins)
+    /// to attach a column-specific plugin list (pass `vec![]` to disable plugins in that column).
     pub fn push_column(
         &mut self,
         index: Option<u32>,
         name: Option<String>,
         rules: Vec<Box<dyn Rule>>,
     ) {
-        self.columns.push(ColumnRuleSet { index, name, rules });
+        self.columns.push(ColumnRuleSet {
+            index,
+            name,
+            rules,
+            plugins: None,
+        });
+    }
+
+    /// Register the rule set and an explicit plugin list for a column selected by 0-based `index`
+    /// and/or header `name`.
+    pub fn push_column_with_plugins(
+        &mut self,
+        index: Option<u32>,
+        name: Option<String>,
+        rules: Vec<Box<dyn Rule>>,
+        plugins: Vec<Arc<dyn PluginRule>>,
+    ) {
+        self.columns.push(ColumnRuleSet {
+            index,
+            name,
+            rules,
+            plugins: Some(plugins),
+        });
+    }
+
+    /// Find the column set matching `tag` (name first, then index).
+    fn column_for_tag(&self, tag: &RegionTag) -> Option<&ColumnRuleSet> {
+        if let Some(name) = tag.name.as_deref()
+            && let Some(set) = self
+                .columns
+                .iter()
+                .find(|set| set.name.as_deref() == Some(name))
+        {
+            return Some(set);
+        }
+        if let Some(index) = tag.index {
+            return self.columns.iter().find(|set| set.index == Some(index));
+        }
+        None
     }
 
     /// The rules to run for a region with `tag`: a matching column set, else the base set.
@@ -202,20 +249,32 @@ impl RegionRules {
     /// pushed.
     #[must_use]
     pub fn for_tag(&self, tag: &RegionTag) -> Vec<&dyn Rule> {
-        if let Some(name) = tag.name.as_deref()
-            && let Some(set) = self
-                .columns
+        match self.column_for_tag(tag) {
+            Some(set) => set.rules.iter().map(|r| r.as_ref()).collect(),
+            None => self.base.iter().map(|r| r.as_ref()).collect(),
+        }
+    }
+
+    /// The plugins to run for a region with `tag`: the matching column's explicit plugin list,
+    /// else the base plugin list (for unmatched tags and inheriting columns).
+    #[must_use]
+    pub fn plugins_for_tag(&self, tag: &RegionTag) -> &[Arc<dyn PluginRule>] {
+        match self
+            .column_for_tag(tag)
+            .and_then(|set| set.plugins.as_deref())
+        {
+            Some(plugins) => plugins,
+            None => &self.plugins,
+        }
+    }
+
+    /// Every plugin attached to this rule set: the base list plus every column's explicit list.
+    pub fn all_plugins(&self) -> impl Iterator<Item = &Arc<dyn PluginRule>> {
+        self.plugins.iter().chain(
+            self.columns
                 .iter()
-                .find(|set| set.name.as_deref() == Some(name))
-        {
-            return set.rules.iter().map(|r| r.as_ref()).collect();
-        }
-        if let Some(index) = tag.index
-            && let Some(set) = self.columns.iter().find(|set| set.index == Some(index))
-        {
-            return set.rules.iter().map(|r| r.as_ref()).collect();
-        }
-        self.base.iter().map(|r| r.as_ref()).collect()
+                .flat_map(|set| set.plugins.as_deref().unwrap_or(&[]).iter()),
+        )
     }
 
     /// The ids of every rule across the base and all column sets — for the cache key.
@@ -249,6 +308,15 @@ impl RegionRules {
                 .iter()
                 .filter_map(|plugin| plugin.meta().required_lang()),
         );
+        for set in &self.columns {
+            if let Some(plugins) = set.plugins.as_deref() {
+                langs.extend(
+                    plugins
+                        .iter()
+                        .filter_map(|plugin| plugin.meta().required_lang()),
+                );
+            }
+        }
         langs
     }
 
@@ -338,14 +406,16 @@ pub fn lint_document(
     let mut diagnostics = Vec::new();
     match parsed {
         Parsed::Ast(ast) => {
-            let region_rules = rules.for_tag(&RegionTag::whole());
+            let tag = RegionTag::whole();
+            let region_rules = rules.for_tag(&tag);
+            let region_plugins = rules.plugins_for_tag(&tag);
             let plan = EnginePlan::new(&region_rules);
             let mut scratch = EngineScratch::default();
             let before = diagnostics.len();
             lint_ast_into(
                 &ast,
                 &plan,
-                rules.plugins(),
+                region_plugins,
                 morphology,
                 &mut scratch,
                 &mut diagnostics,
@@ -359,6 +429,7 @@ pub fn lint_document(
         Parsed::Regions(regions) => {
             for region in &regions {
                 let region_rules = rules.for_tag(&region.tag);
+                let region_plugins = rules.plugins_for_tag(&region.tag);
                 // Build the dispatch plan and walk scratch once per region, then reuse both for
                 // every cell in the region instead of rebuilding them per cell.
                 let plan = EnginePlan::new(&region_rules);
@@ -378,7 +449,7 @@ pub fn lint_document(
                     lint_ast_into(
                         &ast,
                         &plan,
-                        rules.plugins(),
+                        region_plugins,
                         morphology,
                         &mut scratch,
                         &mut diagnostics,
@@ -1401,6 +1472,111 @@ mod tests {
     }
 
     #[test]
+    fn column_plugin_overlay_dispatches_only_for_matching_column() {
+        let base_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let body_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let base_plugin = MockPlugin {
+            meta: RuleMeta::new("acme/base", Severity::Warning, vec![NodeKind::TEXT]),
+            calls: Arc::clone(&base_calls),
+            saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fingerprint: Vec::new(),
+            diagnostics: vec![Diagnostic::new(
+                "acme/base",
+                Severity::Warning,
+                tzlint_ast::Span::new(0, 1),
+                "base-hit",
+            )],
+            error: None,
+        };
+        let body_plugin = MockPlugin {
+            meta: RuleMeta::new("acme/body", Severity::Warning, vec![NodeKind::TEXT]),
+            calls: Arc::clone(&body_calls),
+            saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fingerprint: Vec::new(),
+            diagnostics: vec![Diagnostic::new(
+                "acme/body",
+                Severity::Warning,
+                tzlint_ast::Span::new(0, 1),
+                "body-hit",
+            )],
+            error: None,
+        };
+        let mut rr = RegionRules::base_only(vec![])
+            .with_plugins(vec![Arc::new(base_plugin) as Arc<dyn PluginRule>]);
+        rr.push_column_with_plugins(
+            Some(0),
+            Some("title".to_string()),
+            vec![],
+            vec![], // title column disables the base plugin
+        );
+        rr.push_column_with_plugins(
+            Some(1),
+            Some("body".to_string()),
+            vec![],
+            vec![Arc::new(body_plugin) as Arc<dyn PluginRule>],
+        );
+        let pcfg = ProcessorConfig {
+            delimited: Some(DelimitedConfig {
+                delimiter: 0,
+                has_header: true,
+                columns: vec![
+                    ColumnTarget {
+                        selector: ColumnSelector::Name("title".to_string()),
+                        parse_mode: ParseMode::PlainText,
+                    },
+                    ColumnTarget {
+                        selector: ColumnSelector::Name("body".to_string()),
+                        parse_mode: ParseMode::PlainText,
+                    },
+                ],
+            }),
+        };
+        let diagnostics = lint_document(
+            Some("csv"),
+            "title,body
+foo,foo
+",
+            &Registry::with_builtins(),
+            &pcfg,
+            &rr,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|d| (d.rule_id.as_str(), d.span.start, d.span.end))
+                .collect::<Vec<_>>(),
+            vec![("acme/body", 15, 16)]
+        );
+        assert_eq!(base_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(body_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn required_langs_includes_column_plugins() {
+        use tzlint_ast::morphology::Lang;
+
+        let plugin = MockPlugin {
+            meta: RuleMeta::new("acme/morph-col", Severity::Warning, vec![NodeKind::TEXT])
+                .with_morphology(Lang::JA),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fingerprint: Vec::new(),
+            diagnostics: Vec::new(),
+            error: None,
+        };
+        let mut rr = RegionRules::base_only(vec![]);
+        rr.push_column_with_plugins(
+            Some(0),
+            None,
+            vec![],
+            vec![Arc::new(plugin) as Arc<dyn PluginRule>],
+        );
+        assert!(rr.required_morphology_langs().contains(&Lang::JA));
+    }
+
+    #[test]
     fn plugin_runs_once_per_cell_for_delimited_regions() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let plugin = MockPlugin {
@@ -1544,5 +1720,34 @@ mod tests {
         .unwrap_err();
         assert!(err.message.contains("kaput"), "{}", err.message);
         assert!(err.message.contains("acme/boom"), "{}", err.message);
+    }
+
+    #[test]
+    fn inheriting_column_sees_plugins_added_after_push_column() {
+        let plugin = Arc::new(MockPlugin {
+            meta: RuleMeta::new("acme/late", Severity::Warning, vec![NodeKind::TEXT]),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fingerprint: Vec::new(),
+            diagnostics: Vec::new(),
+            error: None,
+        });
+        let mut rr = RegionRules::base_only(vec![]);
+        rr.push_column(Some(0), Some("inherit".to_string()), vec![]);
+        rr.push_column_with_plugins(Some(1), Some("disabled".to_string()), vec![], vec![]);
+        rr.push_plugin(plugin);
+
+        let inherit_tag = RegionTag {
+            kind: Some("column"),
+            index: Some(0),
+            name: Some("inherit".to_string()),
+        };
+        let disabled_tag = RegionTag {
+            kind: Some("column"),
+            index: Some(1),
+            name: Some("disabled".to_string()),
+        };
+        assert_eq!(rr.plugins_for_tag(&inherit_tag).len(), 1);
+        assert_eq!(rr.plugins_for_tag(&disabled_tag).len(), 0);
     }
 }
