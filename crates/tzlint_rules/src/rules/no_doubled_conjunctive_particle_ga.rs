@@ -12,11 +12,10 @@ use tzlint_ast::NodeKind;
 use tzlint_ast::morphology::{ArchivedMorphologyV1, ArchivedToken, FeatureKey, Lang};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::{MORPHOLOGY_SENTENCE_TERMINATORS, SentenceCursor};
+
 /// The rule id.
 pub const ID: &str = "no-doubled-conjunctive-particle-ga";
-
-/// Sentence terminators that reset the per-sentence count.
-const TERMINATORS: [char; 7] = ['。', '．', '.', '！', '？', '!', '?'];
 
 /// Flags the conjunctive「が」repeated within one sentence.
 pub struct NoDoubledConjunctiveParticleGa {
@@ -63,21 +62,8 @@ impl Rule for NoDoubledConjunctiveParticleGa {
 
         // Single linear sweep: the sentence index of a byte offset is the number of terminators
         // before it in the block.
-        let mut cursor = 0usize;
-        let mut sentence = 0usize;
-        let mut sentence_idx = |start: u32| -> usize {
-            let upto = (start.saturating_sub(base) as usize).min(text.len());
-            while cursor < upto {
-                let Some(ch) = text.get(cursor..).and_then(|s| s.chars().next()) else {
-                    break;
-                };
-                if TERMINATORS.contains(&ch) {
-                    sentence += 1;
-                }
-                cursor += ch.len_utf8();
-            }
-            sentence
-        };
+        let mut cursor =
+            SentenceCursor::with_terminators(text, base, &MORPHOLOGY_SENTENCE_TERMINATORS);
 
         // Walk source-ordered tokens; per sentence, the first conjunctive が is allowed and every
         // later one is reported.
@@ -87,7 +73,7 @@ impl Rule for NoDoubledConjunctiveParticleGa {
             if !is_conjunctive_ga(tok, table, ast) {
                 continue;
             }
-            let idx = sentence_idx(tok.surface().start);
+            let idx = cursor.sentence_of(tok.surface().start);
             if current_sentence != Some(idx) {
                 current_sentence = Some(idx);
                 seen_in_sentence = 0;

@@ -8,6 +8,8 @@ use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::collect_non_code_text_runs;
+
 /// The rule id.
 pub const ID: &str = "ja-no-mixed-period";
 
@@ -84,30 +86,7 @@ impl Rule for JaNoMixedPeriod {
                     // Collect the block's non-code text runs in document order so a `.` directly
                     // before inline markup sees the following prose char (not end-of-node).
                     let mut runs: Vec<(u32, &str)> = Vec::new();
-                    let mut block_stack = vec![node];
-                    while let Some(cur) = block_stack.pop() {
-                        match cur.kind() {
-                            NodeKind::CODE | NodeKind::INLINE_CODE => continue,
-                            NodeKind::TEXT => {
-                                runs.push((cur.span().start, cur.text()));
-                                continue;
-                            }
-                            _ => {}
-                        }
-                        let start = block_stack.len();
-                        for child in cur.children() {
-                            let idx = child.id().0 as usize;
-                            if let Some(slot) = visited.get_mut(idx)
-                                && !*slot
-                            {
-                                *slot = true;
-                                block_stack.push(child);
-                            }
-                        }
-                        if let Some(tail) = block_stack.get_mut(start..) {
-                            tail.reverse();
-                        }
-                    }
+                    collect_non_code_text_runs(node, &mut runs);
                     Self::collect_runs(&runs, &mut ja_hits, &mut en_hits);
                 }
                 _ => {
