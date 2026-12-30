@@ -346,7 +346,6 @@ mod tests {
         let aligned = to_archive(&ast).unwrap();
         let required = core::mem::size_of::<ArchivedAst>();
 
-        // A 1-byte-shifted slice has a misaligned base even though its root address is
         // A 1-byte-shifted base is misaligned even when the trailing root happens to remain
         // aligned; the offending base address is reported.
         let shifted = aligned.get(1..).unwrap();

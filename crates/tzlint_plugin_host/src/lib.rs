@@ -1096,9 +1096,11 @@ fn run_epoch_ticker(ticker: Weak<EpochTicker>, engine: Engine, generation: u64) 
         if !wait.timed_out() {
             continue;
         }
+        // Increment while holding `state` so a stale tick cannot fire after the next
+        // generation acquires the lock and configures a fresh store deadline.
+        engine.increment_epoch();
         drop(state);
         drop(ticker);
-        engine.increment_epoch();
     }
 }
 

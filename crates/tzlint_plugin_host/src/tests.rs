@@ -1402,3 +1402,17 @@ fn sequential_timed_calls_reuse_shared_ticker_and_leave_no_thread() {
     assert_eq!(state.active, 0);
     assert!(state.handle.is_none());
 }
+
+#[test]
+fn metadata_rejects_control_characters_in_rule_id() {
+    let mut meta = canonical_meta();
+    meta.rule_id = String::from("acme/bad\x1b[31m");
+    let spec = GuestSpec::new(&meta, &canonical_response());
+    let wat = build_wat(&spec);
+    match CompiledPlugin::from_bytes(wat.as_bytes()).err() {
+        Some(PluginHostError::InvalidDiagnostic(message)) => {
+            assert!(message.contains("control characters"), "{message}");
+        }
+        other => panic!("expected InvalidDiagnostic, got {other:?}"),
+    }
+}

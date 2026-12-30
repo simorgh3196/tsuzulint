@@ -702,7 +702,11 @@ fn fix(
                         }
                     }
                     Err(e) => {
-                        let _ = writeln!(stderr, "error: {STDIN_LABEL}: {e}");
+                        let _ = writeln!(
+                            stderr,
+                            "error: {STDIN_LABEL}: {}",
+                            output::sanitize_terminal_text(&e.to_string())
+                        );
                         had_error = true;
                     }
                 }
@@ -725,7 +729,12 @@ fn fix(
         let source = match host.read_to_string(path, MAX_FILE) {
             Ok(source) => source,
             Err(e) => {
-                let _ = writeln!(stderr, "error: {}: {e}", path.display());
+                let _ = writeln!(
+                    stderr,
+                    "error: {}: {}",
+                    path.display(),
+                    output::sanitize_terminal_text(&e.to_string())
+                );
                 had_error = true;
                 continue;
             }
@@ -744,7 +753,12 @@ fn fix(
         ) {
             Ok(fixed) => fixed,
             Err(e) => {
-                let _ = writeln!(stderr, "error: {}: {e}", path.display());
+                let _ = writeln!(
+                    stderr,
+                    "error: {}: {}",
+                    path.display(),
+                    output::sanitize_terminal_text(&e.to_string())
+                );
                 had_error = true;
                 continue;
             }
@@ -1133,7 +1147,8 @@ fn note_unknown_rules(config: &Config, known_plugin_ids: &[String], stderr: &mut
     for id in unknown_rule_ids_excluding(config, known_plugin_ids) {
         let _ = writeln!(
             stderr,
-            "note: config references unknown rule '{id}' (ignored)"
+            "note: config references unknown rule '{}' (ignored)",
+            output::sanitize_terminal_text(&id)
         );
     }
 }
