@@ -33,7 +33,8 @@ impl JaSpaceAroundCode {
     pub fn new() -> Self {
         Self {
             meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::INLINE_CODE])
-                .for_language(Lang::JA),
+                .for_language(Lang::JA)
+                .default_off(),
             before: false,
             after: false,
         }

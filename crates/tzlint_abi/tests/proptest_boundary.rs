@@ -15,13 +15,15 @@
 use proptest::prelude::*;
 
 use tzlint_abi::{
-    ArchivedLintResponseV1, ArchivedPluginMetaV1, InterfaceDirView, InterfaceDirectoryBuilder,
-    LintResponseV1, PluginMetaV1, WireApplicability, WireDiagnostic, WireFix, WireSeverity,
-    read_untrusted_ast, read_untrusted_meta, read_untrusted_morphology, read_untrusted_response,
-    to_archive_meta, to_archive_response,
+    ActiveRuleConfig, ArchivedLintResponseV1, ArchivedPluginMetaV1, ArchivedRunConfigV1,
+    InterfaceDirView, InterfaceDirectoryBuilder, LintResponseV1, PluginMetaV1, RunConfigV1,
+    WireApplicability, WireDiagnostic, WireFix, WireRuleMeta, WireSeverity, encode_meta_directory,
+    encode_response_directory, read_untrusted_ast, read_untrusted_meta, read_untrusted_morphology,
+    read_untrusted_response, read_untrusted_run_config, to_archive_meta, to_archive_response,
+    to_archive_run_config,
 };
-use tzlint_ast::morphology::{Lang, MorphologyBuilder, to_archive_morphology};
-use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span, morphology::Tagset};
+use tzlint_ast::morphology::{Lang, MorphologyBuilder, Tagset, to_archive_morphology};
+use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span};
 
 fn arb_string() -> impl Strategy<Value = String> {
     prop::collection::vec(any::<char>(), 0..=16)
@@ -57,36 +59,60 @@ fn arb_requirement() -> impl Strategy<Value = tzlint_abi::InterfaceRequirement> 
         .prop_map(|(name, major, minor)| tzlint_abi::InterfaceRequirement { name, major, minor })
 }
 
-fn arb_meta() -> impl Strategy<Value = PluginMetaV1> {
+fn arb_rule_meta() -> impl Strategy<Value = WireRuleMeta> {
     (
         arb_string(),
         arb_string(),
         arb_severity(),
+        any::<bool>(),
         prop::collection::vec(arb_requirement(), 0..=4),
         prop::collection::vec(any::<u32>(), 0..=4)
             .prop_map(|values| values.into_iter().map(NodeKind::from_u32).collect()),
         arb_applicability(),
-        arb_string(),
     )
         .prop_map(
             |(
                 rule_id,
                 description,
                 default_severity,
+                default_enabled,
                 requires_interfaces,
                 node_kinds,
                 applicability,
-                plugin_version,
-            )| PluginMetaV1 {
+            )| WireRuleMeta {
                 rule_id,
                 description,
                 default_severity,
+                default_enabled,
                 requires_interfaces,
                 node_kinds,
                 applicability,
-                plugin_version,
             },
         )
+}
+
+fn arb_meta() -> impl Strategy<Value = PluginMetaV1> {
+    (arb_string(), prop::collection::vec(arb_rule_meta(), 0..=3)).prop_map(
+        |(plugin_version, rules)| PluginMetaV1 {
+            plugin_version,
+            rules,
+        },
+    )
+}
+
+fn arb_active_rule() -> impl Strategy<Value = ActiveRuleConfig> {
+    (arb_string(), arb_severity(), prop::option::of(arb_string())).prop_map(
+        |(rule_id, severity, options_json)| ActiveRuleConfig {
+            rule_id,
+            severity,
+            options_json,
+        },
+    )
+}
+
+fn arb_run_config() -> impl Strategy<Value = RunConfigV1> {
+    prop::collection::vec(arb_active_rule(), 0..=3)
+        .prop_map(|active_rules| RunConfigV1 { active_rules })
 }
 
 fn arb_fix() -> impl Strategy<Value = WireFix> {
@@ -140,13 +166,14 @@ fn severity_matches(
     )
 }
 
-fn check_meta(expected: &PluginMetaV1, actual: &ArchivedPluginMetaV1) {
+fn check_rule_meta(expected: &WireRuleMeta, actual: &tzlint_abi::ArchivedWireRuleMeta) {
     assert_eq!(actual.rule_id.as_ref(), expected.rule_id.as_str());
     assert_eq!(actual.description.as_ref(), expected.description.as_str());
     assert!(severity_matches(
         expected.default_severity,
         &actual.default_severity
     ));
+    assert_eq!(actual.default_enabled, expected.default_enabled);
     assert_eq!(
         actual.requires_interfaces.len(),
         expected.requires_interfaces.len()
@@ -177,10 +204,39 @@ fn check_meta(expected: &PluginMetaV1, actual: &ArchivedPluginMetaV1) {
         }
         _ => panic!("applicability variant mismatch"),
     }
+}
+
+fn check_meta(expected: &PluginMetaV1, actual: &ArchivedPluginMetaV1) {
     assert_eq!(
         actual.plugin_version.as_ref(),
         expected.plugin_version.as_str()
     );
+    assert_eq!(actual.rules.len(), expected.rules.len());
+    for (expected_rule, actual_rule) in expected.rules.iter().zip(actual.rules.iter()) {
+        check_rule_meta(expected_rule, actual_rule);
+    }
+}
+
+fn check_run_config(expected: &RunConfigV1, actual: &ArchivedRunConfigV1) {
+    assert_eq!(actual.active_rules.len(), expected.active_rules.len());
+    for (expected_rule, actual_rule) in expected.active_rules.iter().zip(actual.active_rules.iter())
+    {
+        assert_eq!(actual_rule.rule_id.as_ref(), expected_rule.rule_id.as_str());
+        assert!(severity_matches(
+            expected_rule.severity,
+            &actual_rule.severity
+        ));
+        match (
+            &expected_rule.options_json,
+            actual_rule.options_json.as_ref(),
+        ) {
+            (None, None) => {}
+            (Some(expected_options), Some(actual_options)) => {
+                assert_eq!(actual_options.as_str(), expected_options.as_str());
+            }
+            _ => panic!("options_json presence mismatch"),
+        }
+    }
 }
 
 fn check_response(expected: &LintResponseV1, actual: &ArchivedLintResponseV1) {
@@ -242,11 +298,12 @@ fn canonical_ast() -> Ast {
     }
 }
 
-fn canonical_meta() -> PluginMetaV1 {
-    PluginMetaV1 {
+fn canonical_rule_meta() -> WireRuleMeta {
+    WireRuleMeta {
         rule_id: String::from("no-foo"),
         description: String::from("No foo"),
         default_severity: WireSeverity::Warning,
+        default_enabled: true,
         requires_interfaces: vec![tzlint_abi::InterfaceRequirement {
             name: String::from("ast-core"),
             major: 1,
@@ -254,7 +311,52 @@ fn canonical_meta() -> PluginMetaV1 {
         }],
         node_kinds: vec![NodeKind::TEXT],
         applicability: WireApplicability::Languages(vec![Lang::JA]),
+    }
+}
+
+fn canonical_meta() -> PluginMetaV1 {
+    PluginMetaV1 {
         plugin_version: String::from("0.1.0"),
+        rules: vec![
+            canonical_rule_meta(),
+            WireRuleMeta {
+                rule_id: String::from("no-bar"),
+                description: String::from("No bar"),
+                default_severity: WireSeverity::Error,
+                default_enabled: false,
+                requires_interfaces: vec![
+                    tzlint_abi::InterfaceRequirement {
+                        name: String::from("ast-core"),
+                        major: 1,
+                        minor: 0,
+                    },
+                    tzlint_abi::InterfaceRequirement {
+                        name: String::from("morphology"),
+                        major: 1,
+                        minor: 0,
+                    },
+                ],
+                node_kinds: vec![NodeKind::PARAGRAPH],
+                applicability: WireApplicability::Languages(vec![Lang::JA]),
+            },
+        ],
+    }
+}
+
+fn canonical_run_config() -> RunConfigV1 {
+    RunConfigV1 {
+        active_rules: vec![
+            ActiveRuleConfig {
+                rule_id: String::from("no-foo"),
+                severity: WireSeverity::Warning,
+                options_json: Some(String::from(r#"{"limit":3}"#)),
+            },
+            ActiveRuleConfig {
+                rule_id: String::from("no-bar"),
+                severity: WireSeverity::Hint,
+                options_json: None,
+            },
+        ],
     }
 }
 
@@ -296,13 +398,35 @@ fn canonical_morphology_bytes() -> Vec<u8> {
 
 fn valid_dir_bytes() -> Vec<u8> {
     let ast = tzlint_ast::to_archive(&canonical_ast()).unwrap();
+    let meta = to_archive_meta(&canonical_meta()).unwrap();
+    let config = to_archive_run_config(&canonical_run_config()).unwrap();
+    let response = to_archive_response(&canonical_response()).unwrap();
     let mut builder = InterfaceDirectoryBuilder::new();
     builder
         .add(tzlint_abi::IFACE_AST_CORE, 1, 0, ast.as_slice())
         .unwrap()
         .add(tzlint_abi::IFACE_MORPHOLOGY, 1, 0, b"morph")
         .unwrap()
-        .add(tzlint_abi::IFACE_RULE_OPTIONS, 1, 0, br#"{"x":1}"#)
+        .add(
+            tzlint_abi::IFACE_RUN_CONFIG,
+            tzlint_abi::RUN_CONFIG_MAJOR,
+            0,
+            config.as_slice(),
+        )
+        .unwrap()
+        .add(
+            tzlint_abi::IFACE_PLUGIN_META,
+            tzlint_abi::PLUGIN_META_MAJOR,
+            0,
+            meta.as_slice(),
+        )
+        .unwrap()
+        .add(
+            tzlint_abi::IFACE_LINT_RESPONSE,
+            tzlint_abi::LINT_RESPONSE_MAJOR,
+            0,
+            response.as_slice(),
+        )
         .unwrap();
     builder.finish_aligned().unwrap().as_slice().to_vec()
 }
@@ -326,7 +450,9 @@ fn exercise_dir(bytes: &[u8]) {
     if let Ok(view) = InterfaceDirView::parse(bytes) {
         let _ = view.ast_core_checked();
         let _ = view.morphology_checked();
-        let _ = view.rule_options_json();
+        let _ = view.run_config_checked();
+        let _ = view.plugin_meta_checked();
+        let _ = view.lint_response_checked();
     }
 }
 
@@ -337,6 +463,7 @@ proptest! {
     fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..=2048)) {
         exercise_dir(&bytes);
         let _ = read_untrusted_meta(&bytes);
+        let _ = read_untrusted_run_config(&bytes);
         let _ = read_untrusted_response(&bytes);
         let _ = read_untrusted_ast(&bytes);
         let _ = read_untrusted_morphology(&bytes);
@@ -350,10 +477,66 @@ proptest! {
     }
 
     #[test]
+    fn valid_run_config_roundtrips(config in arb_run_config()) {
+        let bytes = to_archive_run_config(&config).unwrap();
+        let archived = read_untrusted_run_config(&bytes).unwrap();
+        check_run_config(&config, archived);
+    }
+
+    #[test]
     fn valid_response_roundtrips(response in arb_response()) {
         let bytes = to_archive_response(&response).unwrap();
         let archived = read_untrusted_response(&bytes).unwrap();
         check_response(&response, archived);
+    }
+
+    #[test]
+    fn symmetric_meta_and_response_directories_roundtrip_including_extra_entries(
+        extra in arb_string()
+    ) {
+        let meta = canonical_meta();
+        let meta_dir = encode_meta_directory(&meta).unwrap();
+        let view = InterfaceDirView::parse(meta_dir.as_slice()).unwrap();
+        check_meta(&meta, view.plugin_meta_checked().unwrap());
+
+        let response = canonical_response();
+        let response_dir = encode_response_directory(&response).unwrap();
+        let view = InterfaceDirView::parse(response_dir.as_slice()).unwrap();
+        check_response(&response, view.lint_response_checked().unwrap());
+
+        // Extra unknown entries are ignored for forward compatibility, even with arbitrary
+        // payload bytes.
+        let meta_payload = to_archive_meta(&meta).unwrap();
+        let mut builder = InterfaceDirectoryBuilder::new();
+        builder
+            .add(
+                tzlint_abi::IFACE_PLUGIN_META,
+                tzlint_abi::PLUGIN_META_MAJOR,
+                0,
+                meta_payload.as_slice(),
+            )
+            .unwrap()
+            .add("future-entry", 9, 9, extra.as_bytes())
+            .unwrap();
+        let dir = builder.finish_aligned().unwrap();
+        let view = InterfaceDirView::parse(dir.as_slice()).unwrap();
+        check_meta(&meta, view.plugin_meta_checked().unwrap());
+
+        let response_payload = to_archive_response(&response).unwrap();
+        let mut builder = InterfaceDirectoryBuilder::new();
+        builder
+            .add(
+                tzlint_abi::IFACE_LINT_RESPONSE,
+                tzlint_abi::LINT_RESPONSE_MAJOR,
+                0,
+                response_payload.as_slice(),
+            )
+            .unwrap()
+            .add("future-entry", 9, 9, extra.as_bytes())
+            .unwrap();
+        let dir = builder.finish_aligned().unwrap();
+        let view = InterfaceDirView::parse(dir.as_slice()).unwrap();
+        check_response(&response, view.lint_response_checked().unwrap());
     }
 
     #[test]
@@ -364,7 +547,10 @@ proptest! {
     ) {
         let dir = valid_dir_bytes();
         let meta = to_archive_meta(&canonical_meta()).unwrap();
+        let meta_dir = encode_meta_directory(&canonical_meta()).unwrap();
+        let config = to_archive_run_config(&canonical_run_config()).unwrap();
         let response = to_archive_response(&canonical_response()).unwrap();
+        let response_dir = encode_response_directory(&canonical_response()).unwrap();
         let ast = tzlint_ast::to_archive(&canonical_ast()).unwrap();
         let morph = canonical_morphology_bytes();
 
@@ -381,10 +567,28 @@ proptest! {
             let _ = read_untrusted_meta(&mutated);
         }
         for mutated in [
+            flip_byte(meta_dir.as_slice(), position, mask),
+            truncate(meta_dir.as_slice(), cut_hint),
+        ] {
+            exercise_dir(&mutated);
+        }
+        for mutated in [
+            flip_byte(config.as_slice(), position, mask),
+            truncate(config.as_slice(), cut_hint),
+        ] {
+            let _ = read_untrusted_run_config(&mutated);
+        }
+        for mutated in [
             flip_byte(response.as_slice(), position, mask),
             truncate(response.as_slice(), cut_hint),
         ] {
             let _ = read_untrusted_response(&mutated);
+        }
+        for mutated in [
+            flip_byte(response_dir.as_slice(), position, mask),
+            truncate(response_dir.as_slice(), cut_hint),
+        ] {
+            exercise_dir(&mutated);
         }
         for mutated in [
             flip_byte(ast.as_slice(), position, mask),

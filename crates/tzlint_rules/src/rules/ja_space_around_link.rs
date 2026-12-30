@@ -32,7 +32,9 @@ impl JaSpaceAroundLink {
     /// Construct with the defaults: `before: false`, `after: false`.
     pub fn new() -> Self {
         Self {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::LINK]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::LINK])
+                .for_language(Lang::JA)
+                .default_off(),
             before: false,
             after: false,
         }

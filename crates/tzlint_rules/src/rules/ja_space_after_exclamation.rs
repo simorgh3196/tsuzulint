@@ -24,7 +24,9 @@ impl JaSpaceAfterExclamation {
     /// Construct the rule (no options).
     pub fn new() -> Self {
         Self {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT])
+                .for_language(Lang::JA)
+                .default_off(),
         }
     }
 }

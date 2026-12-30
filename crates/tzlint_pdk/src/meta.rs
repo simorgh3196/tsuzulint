@@ -89,6 +89,10 @@ pub struct RuleMeta {
     /// (every document). Private so the engine reads it only through
     /// [`applies_to`](RuleMeta::applies_to); set it with [`for_language`](RuleMeta::for_language).
     applicability: Applicability,
+    /// Whether this rule is active when configuration does not explicitly mention it. Defaults to
+    /// `true`; opt-in rules mark themselves with [`default_off`](RuleMeta::default_off) or
+    /// [`with_default_enabled`](RuleMeta::with_default_enabled).
+    default_enabled: bool,
 }
 
 impl RuleMeta {
@@ -105,7 +109,22 @@ impl RuleMeta {
             node_kinds: node_kinds.into(),
             requires: Requirements::default(),
             applicability: Applicability::Neutral,
+            default_enabled: true,
         }
+    }
+
+    /// Mark this rule as disabled by default (opt-in until explicitly enabled in configuration).
+    #[must_use]
+    pub fn default_off(mut self) -> Self {
+        self.default_enabled = false;
+        self
+    }
+
+    /// Set whether this rule is enabled by default when configuration does not mention it.
+    #[must_use]
+    pub fn with_default_enabled(mut self, enabled: bool) -> Self {
+        self.default_enabled = enabled;
+        self
     }
 
     /// Declare that this rule reads the morphology table, pinned to dictionary language `lang`.
@@ -173,6 +192,12 @@ impl RuleMeta {
     #[must_use]
     pub fn applicability(&self) -> &Applicability {
         &self.applicability
+    }
+
+    /// Whether this rule is enabled by default when configuration does not mention it.
+    #[must_use]
+    pub fn is_default_enabled(&self) -> bool {
+        self.default_enabled
     }
 
     /// Whether this rule applies to a document whose language is `doc_lang` (`None` = unset).
@@ -310,5 +335,17 @@ mod tests {
         assert!(meta.applies_to(Some(Lang::JA)));
         assert!(!meta.applies_to(Some(Lang::KO)));
         assert!(!meta.applies_to(None));
+    }
+
+    #[test]
+    fn default_enabled_defaults_to_true_and_can_opt_out() {
+        let on = RuleMeta::new("default-on", Severity::Warning, vec![NodeKind::TEXT]);
+        assert!(on.is_default_enabled());
+
+        let off = RuleMeta::new("opt-in", Severity::Warning, vec![NodeKind::TEXT]).default_off();
+        assert!(!off.is_default_enabled());
+
+        let toggled = off.with_default_enabled(true);
+        assert!(toggled.is_default_enabled());
     }
 }

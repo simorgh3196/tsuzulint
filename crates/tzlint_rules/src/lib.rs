@@ -913,4 +913,16 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn rule_meta_default_enabled_matches_is_default_off() {
+        for &id in RULE_IDS {
+            let rule = build_rule(id, &serde_json::Value::Null, None).unwrap();
+            assert_eq!(
+                rule.meta().is_default_enabled(),
+                !is_default_off(id),
+                "RuleMeta::is_default_enabled() disagrees with is_default_off() for {id}"
+            );
+        }
+    }
 }

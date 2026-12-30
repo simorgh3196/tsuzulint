@@ -32,23 +32,63 @@
   `tzlint_alloc(u32) -> u32`, `tzlint_free(u32, u32)`, and `tzlint_lint(u32, u32) -> u64`.
   A `(ptr, len)` pair is packed into one `u64` with `low 32 = ptr` and `high 32 = len`
   (`tzlint_abi::pack_ptr_len` / `unpack_ptr_len`). Guest allocations returned to the host
-  are 16-byte aligned (`GUEST_ALIGN = 16`). `tzlint_pdk::export_plugin!` emits these
-  exports for a Rust PDK rule.
-- **Interface directory (fixed layout, little-endian, non-rkyv):** a 16-byte header
-  (`magic = "TZLD"`, `abi_version`, `entry_count`, `flags = 0`) followed by 32-byte entries
-  (`name[16]` ASCII NUL-padded, `ver_major: u16`, `ver_minor: u16`, `off: u32`, `len: u32`,
-  `reserved = 0`) and payloads at 16-byte-aligned offsets with zero padding between them.
-  Well-known interfaces are `ast-core` v1, `morphology` v1, and `rule-options` v1 (UTF-8
-  JSON). `InterfaceDirView::parse` validates the header, names, reserved fields, alignment,
-  bounds, duplicates, and payload overlap; interface compatibility checks the major version
-  only.
-- **Wire envelopes & golden-byte locks:** `PluginMetaV1` (returned by `tzlint_meta`) and
-  `LintResponseV1` (returned by `tzlint_lint`) are rkyv records pinned with `little_endian` +
-  `aligned` + `pointer_width_32`, deriving `Archive`/`Serialize` only (**no `Deserialize`**).
-  `tzlint_abi` pins the archived record sizes and alignments with compile-time assertions and
-  golden-byte tests (`PluginMetaV1`, `LintResponseV1`, and the interface directory), and the
-  real `wasm32` conformance plugin lives in
-  `crates/tzlint_plugin_host/fixtures/conformance-plugin/` with golden vectors in
+  are 16-byte aligned (`GUEST_ALIGN = 16`). `tzlint_meta` returns a `"TZLD"` interface
+  directory carrying `plugin-meta`; `tzlint_lint` takes a `"TZLD"` request directory and
+  returns a `"TZLD"` response directory carrying `lint-response`. `tzlint_pdk::export_plugin!`
+  (single-rule shorthand) and `tzlint_pdk::export_plugin_pack!` (multi-rule pack) emit these
+  exports for Rust PDK rules.
+- **Symmetric `"TZLD"` interface directory (fixed layout, little-endian, non-rkyv):**
+  every boundary payload — `tzlint_meta` output, `tzlint_lint` input, and `tzlint_lint`
+  output — uses the same framing: a 16-byte header (`magic = "TZLD"`, `abi_version`,
+  `entry_count`, `flags = 0`) followed by 32-byte entries (`name[16]` ASCII NUL-padded,
+  `ver_major: u16`, `ver_minor: u16`, `off: u32`, `len: u32`, `reserved = 0`) and payloads
+  at 16-byte-aligned offsets with zero padding between them. `InterfaceDirView::parse`
+  validates the header, names, reserved fields, alignment, bounds, duplicates, and payload
+  overlap. All well-known interfaces are v1.0:
+
+  | Direction | Interface | Version | Payload |
+  | --- | --- | --- | --- |
+  | Request (`tzlint_lint` input) | `ast-core` | 1.0 | `AstCoreV1` |
+  | Request (`tzlint_lint` input) | `morphology` | 1.0 | `MorphologyV1`; sent only when at least one active rule in the pack requires it |
+  | Request (`tzlint_lint` input) | `run-config` | 1.0 | `RunConfigV1` carrying the active `rule_id`s, each rule's effective `severity`, and optional UTF-8 `options_json` per rule |
+  | Response (`tzlint_meta` output) | `plugin-meta` | 1.0 | `PluginMetaV1` |
+  | Response (`tzlint_lint` output) | `lint-response` | 1.0 | `LintResponseV1` |
+
+  **Forward compatibility works in both directions under `ABI_VERSION = 1`:** older guests
+  ignore newer additive request entries (for example a future `lint-context`), and older
+  hosts ignore newer additive response entries (for example a future `meta-ext` or
+  `diag-ext`).
+
+  **Interface compatibility checks** are deliberately asymmetric by layer:
+  - Directory payload readers check `major` only, so a newer minor payload is accepted by
+    an older reader.
+  - Host `requires_interfaces` validation checks `major == supported_major` **and**
+    `minor <= supported_minor`, rejecting plugins that require a newer minor interface
+    version than the host supports.
+- **Multi-rule WASM plugin packs (`1 .wasm` → `1..=N` rules):** a single `.wasm` module
+  may export one rule or an entire multi-rule preset pack. `PluginMetaV1` is
+  `{ plugin_version: String, rules: Vec<WireRuleMeta> }`; `rules` must be non-empty and
+  every `rule_id` must be unique. Each `WireRuleMeta` carries the per-rule `rule_id`,
+  `description`, `default_severity`, `default_enabled: bool` (supporting opt-in /
+  default-off plugin rules matching built-in rules), `requires_interfaces`, `node_kinds`,
+  and `applicability`.
+- **Single AST hand-off & single traversal per `.wasm` pack:** the host passes `ast-core`
+  plus `run-config` (listing only the active rules for that file/column, each with its
+  resolved `severity` and optional `options_json`) and optional `morphology` (only if at
+  least one active rule in the pack requires it). Inside WASM, `tzlint_pdk::guest` builds
+  one `DocIndex` and walks the AST once for all active rules in the pack. The host
+  validates that every returned `WireDiagnostic.rule_id` belongs to the `active_rules`
+  requested for that call, and validates all diagnostic and fix spans against `Ast.text`
+  UTF-8 boundaries.
+- **Wire envelopes & golden-byte locks:** `PluginMetaV1` (returned by `tzlint_meta`),
+  `RunConfigV1` (sent in the `run-config` request entry), and `LintResponseV1` (returned by
+  `tzlint_lint`) are rkyv records pinned with `little_endian` + `aligned` +
+  `pointer_width_32`, deriving `Archive`/`Serialize` only (**no `Deserialize`**).
+  `tzlint_abi` pins the archived record sizes and alignments with compile-time assertions
+  and golden-byte tests (`PluginMetaV1`, `RunConfigV1`, `LintResponseV1`, and the interface
+  directory), and the real `wasm32` conformance plugin lives in
+  `crates/tzlint_plugin_host/fixtures/conformance-plugin/` (`conformance/no-forbidden-word`
+  and `conformance/no-triple-bang`) with golden vectors in
   `crates/tzlint_plugin_host/tests/conformance.rs`.
 - **Native host sandbox & pooling (`tzlint_plugin_host`):** modules instantiate against an
   **empty** `wasmtime::Linker` (no WASI, no host imports). Every guest store runs under
@@ -75,7 +115,8 @@
   - **Who may call it:** only a plugin (guest) reading the **host-written `ast-core`
     archive** (the frozen `AstCoreV1` core) that the host handed it for the current file.
     The unchecked carve-out currently covers `ast-core` only; additive tables such as
-    `morphology` stay on checked `rkyv::access` via `morphology_checked()`.
+    `morphology` and `run-config` (`RunConfigV1`) stay on checked `rkyv::access` via
+    `morphology_checked()` and `run_config_checked()` (`read_untrusted_run_config()`).
   - **What validation stands in for the check:** none is re-run on the guest — the host
     produced those exact bytes in-process with `rkyv::to_bytes` from a valid `Ast`, so the
     layout is correct **by construction**. A corruption there would be a host bug, not

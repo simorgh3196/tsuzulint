@@ -16,9 +16,9 @@ use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map};
 use tzlint_ast::Span;
 use tzlint_core::{
     ColumnSelector, Config, MorphologyRegistry, PluginRule, ProcessorConfig, RegionRules, Registry,
-    RuleSetting, lint_document,
+    lint_document, resolve_plugins,
 };
-use tzlint_pdk::{Diagnostic, Rule, RuleMeta, Severity};
+use tzlint_pdk::{Diagnostic, Rule, Severity};
 
 use crate::framing::{encode_frame, parse_next_frame};
 use crate::position::{LspLineIndex, Position, PositionEncoding, severity_to_lsp};
@@ -28,73 +28,6 @@ use crate::position::{LspLineIndex, Position, PositionEncoding, severity_to_lsp}
 struct FormatPlan {
     processor_config: ProcessorConfig,
     region_rules: RegionRules,
-}
-
-/// A plugin wrapper that applies a configured severity override to the plugin's diagnostics (and
-/// reports the overridden default in its metadata). The CLI pre-applies this when loading plugins;
-/// keeping it in the server too means direct embedders of [`LspServer::new_with_plugins`] get the
-/// same config semantics without relying on the caller.
-struct SeverityOverridePlugin {
-    inner: Arc<dyn PluginRule>,
-    meta: RuleMeta,
-    severity: Severity,
-}
-
-impl PluginRule for SeverityOverridePlugin {
-    fn meta(&self) -> &RuleMeta {
-        &self.meta
-    }
-
-    fn lint_archive(
-        &self,
-        ast_archive: &[u8],
-        morphology_archive: Option<&[u8]>,
-    ) -> Result<Vec<Diagnostic>, String> {
-        let mut diagnostics = self.inner.lint_archive(ast_archive, morphology_archive)?;
-        for diagnostic in &mut diagnostics {
-            diagnostic.severity = self.severity;
-        }
-        Ok(diagnostics)
-    }
-
-    fn fingerprint(&self) -> &[u8] {
-        self.inner.fingerprint()
-    }
-}
-
-/// Filter plugins to those active under a rule-settings map (not disabled by `rules`, applicable
-/// to the document language) and wrap any that carry a configured severity override.
-fn active_plugins_for(
-    rules: &BTreeMap<tzlint_pdk::RuleId, RuleSetting>,
-    lang: Option<tzlint_ast::morphology::Lang>,
-    plugins: &[Arc<dyn PluginRule>],
-) -> Vec<Arc<dyn PluginRule>> {
-    let mut active: Vec<Arc<dyn PluginRule>> = Vec::new();
-    for plugin in plugins {
-        let meta = plugin.meta();
-        let setting = rules.get(&meta.id);
-        if matches!(setting, Some(RuleSetting::Off)) || !meta.applies_to(lang) {
-            continue;
-        }
-        let severity = match setting {
-            Some(RuleSetting::On { severity, .. }) => *severity,
-            _ => None,
-        };
-        let active_plugin: Arc<dyn PluginRule> = match severity {
-            Some(severity) => {
-                let mut overridden = meta.clone();
-                overridden.default_severity = severity;
-                Arc::new(SeverityOverridePlugin {
-                    inner: Arc::clone(plugin),
-                    meta: overridden,
-                    severity,
-                })
-            }
-            None => Arc::clone(plugin),
-        };
-        active.push(active_plugin);
-    }
-    active
 }
 
 /// Drop rules that do not apply to the document language (mirrors the CLI resolver).
@@ -137,14 +70,14 @@ fn region_rules_for(
     plugins: &[Arc<dyn PluginRule>],
 ) -> RegionRules {
     let lang = config.document_lang();
-    let base_plugins = active_plugins_for(&config.rules, lang, plugins);
+    let base_plugins = resolve_plugins(&config.rules, lang, plugins);
     let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang))
         .with_plugins(base_plugins);
     if let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) {
         for col in &fmt.columns {
             let merged = merge_rule_settings(&config.rules, &col.rules);
             let rules = scope_to_language(resolve_rules_from_map(&merged), lang);
-            let column_plugins = active_plugins_for(&merged, lang, plugins);
+            let column_plugins = resolve_plugins(&merged, lang, plugins);
             match &col.selector {
                 ColumnSelector::Index(one_based) => {
                     rr.push_column_with_plugins(
@@ -287,16 +220,17 @@ impl LspServer {
     ///
     /// # Plugin configuration contract
     ///
-    /// The server automatically applies `Off`, language applicability, and `severity` overrides
-    /// from both `config.rules` and each format column's `formats.<fmt>.columns.<col>.rules`
-    /// overlay (the column wins). Pass every configured plugin, including ones disabled at the
-    /// top level, so a column overlay can re-enable them.
+    /// The server automatically applies [`RuleMeta::is_default_enabled`](tzlint_pdk::RuleMeta::is_default_enabled),
+    /// `Off`, language applicability, `severity`, and `options` overrides from both `config.rules`
+    /// and each format column's `formats.<fmt>.columns.<col>.rules` overlay (the column wins) via
+    /// [`PluginRule::lint_archive_with_config`]. Pass every configured plugin, including ones
+    /// disabled at the top level or marked `default_off()`, so a column overlay can enable them.
     ///
-    /// `config.rules.<id>.options` must be **pre-baked** into each [`PluginRule`] adapter before
-    /// calling this constructor; the `PluginRule` trait has no way to supply or change options at
-    /// lint time, so the server cannot apply option overrides itself. Callers that already resolve
-    /// per-format [`RegionRules`] (including per-column plugin `options`, as `tzlint_cli` does)
-    /// should use [`Self::new_with_region_rules`] instead.
+    /// Adapters that override `lint_archive_with_config` execute only active rules with runtime
+    /// `options_json` and `severity`; adapters that rely on the default fallback post-filter
+    /// diagnostics and apply severity overrides (with pre-baked options). Callers that already
+    /// resolve per-format [`RegionRules`] (as `tzlint_cli` does) can also use
+    /// [`Self::new_with_region_rules`].
     #[must_use]
     pub fn new_with_plugins(
         config: Config,
@@ -983,7 +917,8 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    use tzlint_core::ConfigFormat;
+    use tzlint_core::{ConfigFormat, PluginRuleConfig};
+    use tzlint_pdk::RuleMeta;
 
     fn server_from_json(config_json: &str) -> LspServer {
         let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
@@ -1719,6 +1654,192 @@ mod tests {
             published["params"]["diagnostics"][0]["range"],
             json!({"start":{"line":0,"character":5},"end":{"line":0,"character":5}})
         );
+    }
+
+    #[test]
+    fn multi_rule_plugin_filters_disabled_rules_and_overrides_severity() {
+        struct MultiRulePlugin {
+            metas: Vec<RuleMeta>,
+        }
+        impl PluginRule for MultiRulePlugin {
+            fn metas(&self) -> &[RuleMeta] {
+                &self.metas
+            }
+            fn lint_archive(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+            ) -> Result<Vec<Diagnostic>, String> {
+                Ok(vec![
+                    Diagnostic::new("acme/keep", Severity::Warning, Span::new(0, 1), "keep"),
+                    Diagnostic::new("acme/off", Severity::Warning, Span::new(0, 1), "off"),
+                    Diagnostic::new("acme/err", Severity::Warning, Span::new(0, 1), "err"),
+                ])
+            }
+        }
+        let plugin = Arc::new(MultiRulePlugin {
+            metas: vec![
+                RuleMeta::new(
+                    "acme/keep",
+                    Severity::Warning,
+                    vec![tzlint_ast::NodeKind::TEXT],
+                ),
+                RuleMeta::new(
+                    "acme/off",
+                    Severity::Warning,
+                    vec![tzlint_ast::NodeKind::TEXT],
+                ),
+                RuleMeta::new(
+                    "acme/err",
+                    Severity::Warning,
+                    vec![tzlint_ast::NodeKind::TEXT],
+                ),
+            ],
+        });
+        let config = Config::parse(
+            r#"{
+                "rules": {
+                    "acme/off": false,
+                    "acme/err": { "severity": "error" }
+                }
+            }"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        let server = LspServer::new_with_plugins(config, None, vec![plugin]);
+        let diagnostics = server.lint_for_uri("file:///tmp/a.md", "# 見出し\n\n本文。\n");
+        let plugin_diags: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.rule_id.as_str().starts_with("acme/"))
+            .map(|d| (d.rule_id.as_str(), d.severity))
+            .collect();
+        assert_eq!(
+            plugin_diags,
+            vec![
+                ("acme/err", Severity::Error),
+                ("acme/keep", Severity::Warning),
+            ]
+        );
+    }
+
+    #[test]
+    fn new_with_plugins_honors_default_off_skips_disabled_and_propagates_column_options() {
+        struct ConfigAwarePack {
+            metas: Vec<RuleMeta>,
+        }
+        impl PluginRule for ConfigAwarePack {
+            fn metas(&self) -> &[RuleMeta] {
+                &self.metas
+            }
+            fn lint_archive(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+            ) -> Result<Vec<Diagnostic>, String> {
+                Err(String::from(
+                    "lint_archive fallback must not be called when lint_archive_with_config is overridden",
+                ))
+            }
+            fn lint_archive_with_config(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+                active: &[PluginRuleConfig],
+            ) -> Result<Vec<Diagnostic>, String> {
+                let mut out = Vec::new();
+                for cfg in active {
+                    if cfg.rule_id.as_str() == "acme/disabled-trap" {
+                        return Err(String::from("disabled rule must never execute"));
+                    }
+                    let msg = cfg
+                        .options_json
+                        .clone()
+                        .unwrap_or_else(|| String::from("none"));
+                    out.push(Diagnostic::new(
+                        cfg.rule_id.clone(),
+                        cfg.severity,
+                        Span::new(0, 1),
+                        msg,
+                    ));
+                }
+                Ok(out)
+            }
+        }
+
+        let pack = Arc::new(ConfigAwarePack {
+            metas: vec![
+                RuleMeta::new(
+                    "acme/on",
+                    Severity::Warning,
+                    vec![tzlint_ast::NodeKind::TEXT],
+                ),
+                RuleMeta::new(
+                    "acme/opt-in",
+                    Severity::Warning,
+                    vec![tzlint_ast::NodeKind::TEXT],
+                )
+                .default_off(),
+                RuleMeta::new(
+                    "acme/disabled-trap",
+                    Severity::Warning,
+                    vec![tzlint_ast::NodeKind::TEXT],
+                ),
+            ],
+        });
+
+        let config = Config::parse(
+            r#"{
+                "rules": {
+                    "acme/disabled-trap": false
+                },
+                "formats": {
+                    "csv": {
+                        "header": true,
+                        "columns": {
+                            "title": {
+                                "parse-mode": "plain",
+                                "rules": {
+                                    "acme/opt-in": {
+                                        "severity": "error",
+                                        "options": { "word": "BAR" }
+                                    }
+                                }
+                            },
+                            "body": {
+                                "parse-mode": "plain"
+                            }
+                        }
+                    }
+                }
+            }"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        let server = LspServer::new_with_plugins(config, None, vec![pack]);
+
+        // Markdown: only `acme/on` runs (`acme/opt-in` stays off, `acme/disabled-trap` never runs).
+        let md_diags: Vec<_> = server
+            .lint_for_uri("file:///tmp/a.md", "hello\n")
+            .into_iter()
+            .filter(|d| d.rule_id.as_str().starts_with("acme/"))
+            .collect();
+        assert_eq!(md_diags.len(), 1);
+        assert_eq!(md_diags[0].rule_id.as_str(), "acme/on");
+
+        // CSV: `title` column enables `acme/opt-in` with options + error severity;
+        // `body` column keeps `acme/opt-in` disabled.
+        let csv_diags: Vec<_> = server
+            .lint_for_uri("file:///tmp/a.csv", "title,body\nhello,world\n")
+            .into_iter()
+            .filter(|d| d.rule_id.as_str().starts_with("acme/"))
+            .collect();
+        let opt_in: Vec<_> = csv_diags
+            .iter()
+            .filter(|d| d.rule_id.as_str() == "acme/opt-in")
+            .collect();
+        assert_eq!(opt_in.len(), 1);
+        assert_eq!(opt_in[0].severity, Severity::Error);
+        assert_eq!(opt_in[0].message, r#"{"word":"BAR"}"#);
     }
 
     #[test]

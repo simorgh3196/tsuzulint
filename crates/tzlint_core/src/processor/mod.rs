@@ -306,14 +306,16 @@ impl RegionRules {
         langs.extend(
             self.plugins
                 .iter()
-                .filter_map(|plugin| plugin.meta().required_lang()),
+                .flat_map(|plugin| plugin.metas().iter())
+                .filter_map(|meta| meta.required_lang()),
         );
         for set in &self.columns {
             if let Some(plugins) = set.plugins.as_deref() {
                 langs.extend(
                     plugins
                         .iter()
-                        .filter_map(|plugin| plugin.meta().required_lang()),
+                        .flat_map(|plugin| plugin.metas().iter())
+                        .filter_map(|meta| meta.required_lang()),
                 );
             }
         }
@@ -501,7 +503,7 @@ fn lint_ast_into(
     let table = match morphology {
         Some(registry) if !plugins.is_empty() => {
             let mut metas: Vec<&RuleMeta> = plan.rules().iter().map(|rule| rule.meta()).collect();
-            metas.extend(plugins.iter().map(|plugin| plugin.meta()));
+            metas.extend(plugins.iter().flat_map(|plugin| plugin.metas().iter()));
             registry
                 .build_table_for_metas(archived, &metas)
                 .map_err(|e| ParseError {
@@ -534,16 +536,29 @@ fn lint_ast_into(
     };
     plan.lint_into(archived, morphology_table, scratch, out);
     // Hand each plugin the already-archived AST (and optional morphology archive) once for this
-    // document/cell — zero re-serialization. A morphology-requiring plugin is skipped when no
-    // morphology table was built, mirroring the native engine's capability gate.
+    // document/cell — zero re-serialization. A plugin pack whose rules all require morphology is
+    // skipped when no morphology table was built, mirroring the native engine's capability gate;
+    // a mixed pack still runs (with `None`) so its non-morphology rules can fire. The host/core
+    // gate never hands morphology bytes to a pack without a morphology rule.
     for plugin in plugins {
-        if plugin.meta().needs_morphology() && morph_bytes.is_none() {
+        let plugin_metas = plugin.metas();
+        if plugin_metas.is_empty() {
             continue;
         }
+        let any_needs_morphology = plugin_metas.iter().any(RuleMeta::needs_morphology);
+        let all_need_morphology = plugin_metas.iter().all(RuleMeta::needs_morphology);
+        if all_need_morphology && morph_bytes.is_none() {
+            continue;
+        }
+        let plugin_morph = if any_needs_morphology {
+            morph_bytes.as_deref()
+        } else {
+            None
+        };
         let diagnostics = plugin
-            .lint_archive(&bytes, morph_bytes.as_deref())
+            .lint_archive(&bytes, plugin_morph)
             .map_err(|message| ParseError {
-                message: format!("plugin `{}` failed: {message}", plugin.meta().id),
+                message: format!("plugin `{}` failed: {message}", plugin.name()),
             })?;
         out.extend(diagnostics);
     }
@@ -1389,7 +1404,7 @@ mod tests {
     }
 
     struct MockPlugin {
-        meta: RuleMeta,
+        metas: Vec<RuleMeta>,
         calls: Arc<std::sync::atomic::AtomicUsize>,
         saw_morphology: Arc<std::sync::atomic::AtomicBool>,
         fingerprint: Vec<u8>,
@@ -1398,8 +1413,8 @@ mod tests {
     }
 
     impl PluginRule for MockPlugin {
-        fn meta(&self) -> &RuleMeta {
-            &self.meta
+        fn metas(&self) -> &[RuleMeta] {
+            &self.metas
         }
 
         fn lint_archive(
@@ -1427,7 +1442,11 @@ mod tests {
     fn plugin_runs_once_alongside_native_rules_in_stable_order() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let plugin = MockPlugin {
-            meta: RuleMeta::new("acme/mock", Severity::Warning, vec![NodeKind::TEXT]),
+            metas: vec![RuleMeta::new(
+                "acme/mock",
+                Severity::Warning,
+                vec![NodeKind::TEXT],
+            )],
             calls: Arc::clone(&calls),
             saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fingerprint: vec![1, 2, 3],
@@ -1476,7 +1495,11 @@ mod tests {
         let base_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let body_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let base_plugin = MockPlugin {
-            meta: RuleMeta::new("acme/base", Severity::Warning, vec![NodeKind::TEXT]),
+            metas: vec![RuleMeta::new(
+                "acme/base",
+                Severity::Warning,
+                vec![NodeKind::TEXT],
+            )],
             calls: Arc::clone(&base_calls),
             saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fingerprint: Vec::new(),
@@ -1489,7 +1512,11 @@ mod tests {
             error: None,
         };
         let body_plugin = MockPlugin {
-            meta: RuleMeta::new("acme/body", Severity::Warning, vec![NodeKind::TEXT]),
+            metas: vec![RuleMeta::new(
+                "acme/body",
+                Severity::Warning,
+                vec![NodeKind::TEXT],
+            )],
             calls: Arc::clone(&body_calls),
             saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fingerprint: Vec::new(),
@@ -1558,8 +1585,10 @@ foo,foo
         use tzlint_ast::morphology::Lang;
 
         let plugin = MockPlugin {
-            meta: RuleMeta::new("acme/morph-col", Severity::Warning, vec![NodeKind::TEXT])
-                .with_morphology(Lang::JA),
+            metas: vec![
+                RuleMeta::new("acme/morph-col", Severity::Warning, vec![NodeKind::TEXT])
+                    .with_morphology(Lang::JA),
+            ],
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fingerprint: Vec::new(),
@@ -1580,7 +1609,11 @@ foo,foo
     fn plugin_runs_once_per_cell_for_delimited_regions() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let plugin = MockPlugin {
-            meta: RuleMeta::new("acme/cell", Severity::Warning, vec![NodeKind::TEXT]),
+            metas: vec![RuleMeta::new(
+                "acme/cell",
+                Severity::Warning,
+                vec![NodeKind::TEXT],
+            )],
             calls: Arc::clone(&calls),
             saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fingerprint: Vec::new(),
@@ -1604,7 +1637,11 @@ foo,foo
     #[test]
     fn plugin_fixes_are_applied_by_core_fix() {
         let plugin = MockPlugin {
-            meta: RuleMeta::new("acme/fix", Severity::Warning, vec![NodeKind::TEXT]),
+            metas: vec![RuleMeta::new(
+                "acme/fix",
+                Severity::Warning,
+                vec![NodeKind::TEXT],
+            )],
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fingerprint: Vec::new(),
@@ -1641,8 +1678,10 @@ foo,foo
         let calls = Arc::new(AtomicUsize::new(0));
         let saw = Arc::new(AtomicBool::new(false));
         let plugin = MockPlugin {
-            meta: RuleMeta::new("acme/morph", Severity::Warning, vec![NodeKind::TEXT])
-                .with_morphology(Lang::JA),
+            metas: vec![
+                RuleMeta::new("acme/morph", Severity::Warning, vec![NodeKind::TEXT])
+                    .with_morphology(Lang::JA),
+            ],
             calls: Arc::clone(&calls),
             saw_morphology: Arc::clone(&saw),
             fingerprint: Vec::new(),
@@ -1699,9 +1738,175 @@ foo,foo
     }
 
     #[test]
+    fn non_morphology_plugin_never_receives_morphology_archive() {
+        use crate::{DictId, MorphologyRegistry};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tzlint_ast::morphology::Lang;
+        use tzlint_pdk::WhitespaceProvider;
+
+        struct MorphCount(RuleMeta);
+        impl Rule for MorphCount {
+            fn meta(&self) -> &RuleMeta {
+                &self.0
+            }
+            fn check<'a>(&self, node: NodeRef<'a>, cx: &mut Context<'a>) {
+                let n = cx.tokens_of(node.id()).count();
+                cx.report(node.span(), format!("{n}"));
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw = Arc::new(AtomicBool::new(false));
+        let plugin = MockPlugin {
+            metas: vec![RuleMeta::new(
+                "acme/plain",
+                Severity::Warning,
+                vec![NodeKind::TEXT],
+            )],
+            calls: Arc::clone(&calls),
+            saw_morphology: Arc::clone(&saw),
+            fingerprint: Vec::new(),
+            diagnostics: vec![Diagnostic::new(
+                "acme/plain",
+                Severity::Warning,
+                tzlint_ast::Span::new(0, 2),
+                "plain-hit",
+            )],
+            error: None,
+        };
+        let rr = RegionRules::base_only(vec![Box::new(MorphCount(
+            RuleMeta::new("morph-count", Severity::Warning, vec![NodeKind::TEXT])
+                .with_morphology(Lang::JA),
+        ))])
+        .with_plugins(vec![Arc::new(plugin)]);
+
+        let mut registry = MorphologyRegistry::new();
+        registry.insert(
+            Box::new(WhitespaceProvider::new(Lang::JA)),
+            DictId::from_pin([5; 32]),
+        );
+        let diags = lint_document(
+            Some("md"),
+            "one two",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            Some(&registry),
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !saw.load(Ordering::SeqCst),
+            "non-morphology plugin must receive None even when another rule built a table"
+        );
+        assert!(diags.iter().any(|d| d.rule_id.as_str() == "morph-count"));
+        assert!(diags.iter().any(|d| d.message.as_str() == "plain-hit"));
+    }
+
+    #[test]
+    fn mixed_multi_rule_pack_runs_with_and_without_morphology() {
+        use crate::{DictId, MorphologyRegistry};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tzlint_ast::morphology::Lang;
+        use tzlint_pdk::WhitespaceProvider;
+
+        let plain = |id: &'static str| RuleMeta::new(id, Severity::Warning, vec![NodeKind::TEXT]);
+        let morph = |id: &'static str| {
+            RuleMeta::new(id, Severity::Warning, vec![NodeKind::TEXT]).with_morphology(Lang::JA)
+        };
+        let mixed = |calls: Arc<AtomicUsize>, saw: Arc<AtomicBool>| MockPlugin {
+            metas: vec![plain("acme/plain"), morph("acme/morph")],
+            calls,
+            saw_morphology: saw,
+            fingerprint: Vec::new(),
+            diagnostics: vec![Diagnostic::new(
+                "acme/plain",
+                Severity::Warning,
+                tzlint_ast::Span::new(0, 2),
+                "plain-hit",
+            )],
+            error: None,
+        };
+
+        // No morphology available: mixed pack still runs (with None) so its plain rule fires.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw = Arc::new(AtomicBool::new(false));
+        let rr = RegionRules::base_only(vec![])
+            .with_plugins(vec![Arc::new(mixed(Arc::clone(&calls), Arc::clone(&saw)))]);
+        let diags = lint_document(
+            Some("md"),
+            "hi",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            None,
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!saw.load(Ordering::SeqCst));
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].message.as_str(), "plain-hit");
+
+        // With morphology available: mixed pack runs once and receives the archive.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw = Arc::new(AtomicBool::new(false));
+        let rr = RegionRules::base_only(vec![])
+            .with_plugins(vec![Arc::new(mixed(Arc::clone(&calls), Arc::clone(&saw)))]);
+        let mut registry = MorphologyRegistry::new();
+        registry.insert(
+            Box::new(WhitespaceProvider::new(Lang::JA)),
+            DictId::from_pin([6; 32]),
+        );
+        let diags = lint_document(
+            Some("md"),
+            "hi",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            Some(&registry),
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(saw.load(Ordering::SeqCst));
+        assert_eq!(diags.len(), 1);
+
+        // All-morphology pack: skipped entirely when no morphology table is available.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw = Arc::new(AtomicBool::new(false));
+        let rr = RegionRules::base_only(vec![]).with_plugins(vec![Arc::new(MockPlugin {
+            metas: vec![morph("acme/morph-a"), morph("acme/morph-b")],
+            calls: Arc::clone(&calls),
+            saw_morphology: Arc::clone(&saw),
+            fingerprint: Vec::new(),
+            diagnostics: vec![Diagnostic::new(
+                "acme/morph-a",
+                Severity::Warning,
+                tzlint_ast::Span::new(0, 2),
+                "morph-hit",
+            )],
+            error: None,
+        })]);
+        let diags = lint_document(
+            Some("md"),
+            "hi",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            None,
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
     fn plugin_error_surfaces_as_parse_error() {
         let plugin = MockPlugin {
-            meta: RuleMeta::new("acme/boom", Severity::Warning, vec![NodeKind::TEXT]),
+            metas: vec![RuleMeta::new(
+                "acme/boom",
+                Severity::Warning,
+                vec![NodeKind::TEXT],
+            )],
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fingerprint: Vec::new(),
@@ -1725,7 +1930,11 @@ foo,foo
     #[test]
     fn inheriting_column_sees_plugins_added_after_push_column() {
         let plugin = Arc::new(MockPlugin {
-            meta: RuleMeta::new("acme/late", Severity::Warning, vec![NodeKind::TEXT]),
+            metas: vec![RuleMeta::new(
+                "acme/late",
+                Severity::Warning,
+                vec![NodeKind::TEXT],
+            )],
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fingerprint: Vec::new(),

@@ -33,6 +33,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -40,12 +41,14 @@ use std::time::Duration;
 
 use tzlint_abi::wire::{ArchivedWireApplicability, ArchivedWireDiagnostic, ArchivedWireSeverity};
 use tzlint_abi::{
-    AST_CORE_MAJOR, AlignedVec, BoundaryError, DIR_PAYLOAD_ALIGN, DirError, EXPORT_ABI_VERSION,
-    EXPORT_ALLOC, EXPORT_FREE, EXPORT_LINT, EXPORT_META, IFACE_AST_CORE, IFACE_MORPHOLOGY,
-    IFACE_RULE_OPTIONS, InterfaceDirectoryBuilder, InterfaceRequirement, MORPHOLOGY_MAJOR,
-    RULE_OPTIONS_MAJOR, read_untrusted_ast, read_untrusted_meta, read_untrusted_response,
-    unpack_ptr_len,
+    AST_CORE_MAJOR, AST_CORE_MINOR, AlignedVec, BoundaryError, DIR_PAYLOAD_ALIGN, DirError,
+    EXPORT_ABI_VERSION, EXPORT_ALLOC, EXPORT_FREE, EXPORT_LINT, EXPORT_META, IFACE_AST_CORE,
+    IFACE_MORPHOLOGY, IFACE_RUN_CONFIG, InterfaceDirView, InterfaceDirectoryBuilder,
+    InterfaceRequirement, MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR, RUN_CONFIG_MAJOR, RUN_CONFIG_MINOR,
+    RunConfigV1, read_untrusted_ast, to_archive_run_config, unpack_ptr_len,
 };
+
+pub use tzlint_abi::{ActiveRuleConfig, WireSeverity};
 use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Applicability, Diagnostic, Fix, RuleId, RuleMeta, Severity};
@@ -196,6 +199,8 @@ pub enum PluginHostError {
     PluginReportedError(String),
     /// The plugin returned a diagnostic whose rule id or span violates the host contract.
     InvalidDiagnostic(String),
+    /// The plugin metadata is structurally invalid (empty pack, duplicate rule id, ...).
+    InvalidMetadata(String),
     /// The guest exhausted its configured fuel budget.
     FuelExhausted {
         /// Configured fuel limit.
@@ -258,6 +263,9 @@ impl fmt::Display for PluginHostError {
             Self::InvalidDiagnostic(message) => {
                 write!(f, "plugin returned an invalid diagnostic: {message}")
             }
+            Self::InvalidMetadata(message) => {
+                write!(f, "plugin metadata is invalid: {message}")
+            }
             Self::FuelExhausted { limit } => {
                 write!(f, "guest exhausted its fuel limit of {limit}")
             }
@@ -287,6 +295,7 @@ impl std::error::Error for PluginHostError {
             | Self::PayloadTooLarge { .. }
             | Self::PluginReportedError(_)
             | Self::InvalidDiagnostic(_)
+            | Self::InvalidMetadata(_)
             | Self::FuelExhausted { .. }
             | Self::Timeout { .. }
             | Self::MemoryLimitExceeded { .. } => None,
@@ -306,29 +315,29 @@ impl From<BoundaryError> for PluginHostError {
     }
 }
 
-/// Owned, validated plugin metadata decoded from the guest's `tzlint_meta` archive.
+/// Owned, validated metadata for one rule inside a plugin pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginMetadata {
+pub struct PluginRuleMetadata {
     /// Stable rule identifier.
     pub rule_id: RuleId,
     /// Human-readable rule description.
     pub description: String,
     /// Severity used when configuration does not override it.
     pub default_severity: Severity,
-    /// Interfaces the plugin declared it requires (validated against the host's supported set).
+    /// Whether this rule is enabled when no explicit run configuration is supplied.
+    pub default_enabled: bool,
+    /// Interfaces this rule declared it requires (validated against the host's supported set).
     pub requires_interfaces: Vec<InterfaceRequirement>,
-    /// AST node kinds the plugin consumes or emits.
+    /// AST node kinds this rule consumes or emits.
     pub node_kinds: Vec<NodeKind>,
     /// Language applicability.
     pub applicability: Applicability,
-    /// Plugin version string.
-    pub plugin_version: String,
 }
 
-impl PluginMetadata {
+impl PluginRuleMetadata {
     /// Convert this wire metadata into the PDK [`RuleMeta`] the engine schedules with.
     ///
-    /// Language applicability is replayed through [`RuleMeta::for_language`]. When the plugin
+    /// Language applicability is replayed through [`RuleMeta::for_language`]. When the rule
     /// requires the `morphology` interface and declares at least one language, the first language
     /// pins the morphology requirement via [`RuleMeta::with_morphology`] and any remaining
     /// languages are added with [`RuleMeta::for_language`].
@@ -338,15 +347,13 @@ impl PluginMetadata {
             self.rule_id.clone(),
             self.default_severity,
             self.node_kinds.clone(),
-        );
+        )
+        .with_default_enabled(self.default_enabled);
         let languages: &[Lang] = match &self.applicability {
             Applicability::Neutral => &[],
             Applicability::Languages(languages) => languages.as_slice(),
         };
-        let requires_morphology = self
-            .requires_interfaces
-            .iter()
-            .any(|requirement| requirement.name == IFACE_MORPHOLOGY);
+        let requires_morphology = self.needs_morphology();
         match (requires_morphology, languages.first()) {
             (true, Some(&first)) => {
                 meta = meta.with_morphology(first);
@@ -361,6 +368,31 @@ impl PluginMetadata {
             }
         }
         meta
+    }
+
+    /// Whether this rule declared a requirement on the `morphology` interface.
+    #[must_use]
+    pub fn needs_morphology(&self) -> bool {
+        self.requires_interfaces
+            .iter()
+            .any(|requirement| requirement.name == IFACE_MORPHOLOGY)
+    }
+}
+
+/// Owned, validated plugin metadata decoded from the guest's `tzlint_meta` directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginMetadata {
+    /// Plugin version string.
+    pub plugin_version: String,
+    /// Rules provided by this plugin pack.
+    pub rules: Vec<PluginRuleMetadata>,
+}
+
+impl PluginMetadata {
+    /// Look up one rule by its stable id.
+    #[must_use]
+    pub fn rule(&self, id: &str) -> Option<&PluginRuleMetadata> {
+        self.rules.iter().find(|rule| rule.rule_id.as_str() == id)
     }
 }
 
@@ -554,14 +586,17 @@ impl CompiledPlugin {
         }
     }
 
-    /// Run one lint pass over `ast_archive` (plus optional morphology and rule-options payloads).
+    /// Run one lint pass over `ast_archive` for the given active rule configurations.
     ///
-    /// Builds the interface directory, instantiates a fresh guest from the pre-linked module
-    /// through the pooling allocator, hands the directory over through the guest allocator, and
-    /// decodes the checked response. On success the response bytes are copied out before the
+    /// Builds the interface directory (including the serialized `run-config` and, when at
+    /// least one active rule needs morphology, the optional morphology archive), instantiates
+    /// a fresh guest from the pre-linked module through the pooling allocator, hands the
+    /// directory over through the guest allocator, and decodes the checked symmetric
+    /// `lint-response` directory. On success the response bytes are copied out before the
     /// guest buffers are freed best-effort; a trapping lint call drops the store without
-    /// re-entering the guest. Returned diagnostics are validated against the plugin rule id and
-    /// host AST spans, then sorted stably by [`Diagnostic::sort_key`].
+    /// re-entering the guest. Returned diagnostics are validated against the active rule ids
+    /// and host AST spans, their severity is forced to the configured active-rule severity,
+    /// and they are sorted stably by [`Diagnostic::sort_key`].
     ///
     /// # Errors
     ///
@@ -580,14 +615,14 @@ impl CompiledPlugin {
         &self,
         ast_archive: &[u8],
         morphology_archive: Option<&[u8]>,
-        rule_options_json: Option<&str>,
+        active_rules: &[ActiveRuleConfig],
     ) -> Result<Vec<Diagnostic>, PluginHostError> {
         let mut response_buffer = AlignedVec::new();
         self.lint_with_scratch(
             &mut response_buffer,
             ast_archive,
             morphology_archive,
-            rule_options_json,
+            active_rules,
         )
     }
 
@@ -596,18 +631,50 @@ impl CompiledPlugin {
         response_buffer: &mut AlignedVec,
         ast_archive: &[u8],
         morphology_archive: Option<&[u8]>,
-        rule_options_json: Option<&str>,
+        active_rules: &[ActiveRuleConfig],
     ) -> Result<Vec<Diagnostic>, PluginHostError> {
-        let directory =
-            build_request_directory(ast_archive, morphology_archive, rule_options_json)?;
+        if active_rules.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inner = &self.inner;
+        let mut active_by_id: HashMap<&str, &ActiveRuleConfig> =
+            HashMap::with_capacity(active_rules.len());
+        for config in active_rules {
+            if inner.metadata.rule(config.rule_id.as_str()).is_none() {
+                return Err(PluginHostError::InvalidDiagnostic(format!(
+                    "active rule '{}' is not declared by plugin",
+                    config.rule_id
+                )));
+            }
+            if active_by_id
+                .insert(config.rule_id.as_str(), config)
+                .is_some()
+            {
+                return Err(PluginHostError::InvalidDiagnostic(format!(
+                    "duplicate active rule '{}' in run configuration",
+                    config.rule_id
+                )));
+            }
+        }
+        let include_morphology = morphology_archive.is_some()
+            && active_rules.iter().any(|config| {
+                inner
+                    .metadata
+                    .rule(config.rule_id.as_str())
+                    .is_some_and(PluginRuleMetadata::needs_morphology)
+            });
+        let directory = build_request_directory(
+            ast_archive,
+            morphology_archive,
+            active_rules,
+            include_morphology,
+        )?;
         let directory_len =
             u32::try_from(directory.len()).map_err(|_| PluginHostError::PayloadTooLarge {
                 kind: "request",
                 len: directory.len(),
                 max: u32::MAX as usize,
             })?;
-
-        let inner = &self.inner;
         // Hold a pooling slot until the store is dropped; the permit is declared before the
         // store so reverse drop order drops the store first.
         let _pool_permit = inner
@@ -652,7 +719,10 @@ impl CompiledPlugin {
         };
 
         let (response_ptr, response_len) = unpack_ptr_len(packed_response);
-        let read_result = read_guest_buffer_into(
+        // Validate and copy the response out of linear memory before calling `tzlint_free`.
+        // On read failure, drop the store immediately without passing an unvalidated slice
+        // back into guest code.
+        read_guest_buffer_into(
             &store,
             &exports.memory,
             response_ptr,
@@ -660,28 +730,46 @@ impl CompiledPlugin {
             "response",
             inner.limits.max_response_bytes,
             response_buffer,
-        );
-        // Copy the response out of linear memory before best-effort freeing either guest buffer.
-        let _ = exports.free.call(&mut store, (response_ptr, response_len));
-        let _ = exports
-            .free
-            .call(&mut store, (directory_ptr, directory_len));
-        read_result?;
+        )?;
+        free_guest_buffer(
+            &exports.free,
+            &mut store,
+            response_ptr,
+            response_len,
+            &inner.limits,
+        )?;
+        free_guest_buffer(
+            &exports.free,
+            &mut store,
+            directory_ptr,
+            directory_len,
+            &inner.limits,
+        )?;
 
-        let response = read_untrusted_response(response_buffer.as_slice())?;
+        let response_view = InterfaceDirView::parse(response_buffer.as_slice())?;
+        let response = response_view.lint_response_checked()?;
         if let Some(error) = response.error.as_ref() {
             return Err(PluginHostError::PluginReportedError(
                 error.as_str().to_owned(),
             ));
         }
+        let mut diagnostics = Vec::with_capacity(response.diagnostics.len());
         if !response.diagnostics.is_empty() {
             let ast = read_untrusted_ast(ast_archive)?;
+            let text = ast.text();
             for diagnostic in response.diagnostics.iter() {
-                validate_diagnostic(diagnostic, inner.metadata.rule_id.as_str(), ast.text())?;
+                let rule_id = diagnostic.rule_id.as_str();
+                let config = active_by_id.get(rule_id).copied().ok_or_else(|| {
+                    PluginHostError::InvalidDiagnostic(format!(
+                        "diagnostic rule_id '{rule_id}' is not active for this call"
+                    ))
+                })?;
+                validate_diagnostic(diagnostic, rule_id, text)?;
+                let mut decoded = decode_diagnostic(diagnostic);
+                decoded.severity = decode_wire_severity(config.severity);
+                diagnostics.push(decoded);
             }
         }
-        let mut diagnostics: Vec<Diagnostic> =
-            response.diagnostics.iter().map(decode_diagnostic).collect();
         diagnostics.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
         Ok(diagnostics)
     }
@@ -736,13 +824,13 @@ impl PluginWorker {
         &mut self,
         ast_archive: &[u8],
         morphology_archive: Option<&[u8]>,
-        rule_options_json: Option<&str>,
+        active_rules: &[ActiveRuleConfig],
     ) -> Result<Vec<Diagnostic>, PluginHostError> {
         self.plugin.lint_with_scratch(
             &mut self.response_buffer,
             ast_archive,
             morphology_archive,
-            rule_options_json,
+            active_rules,
         )
     }
 }
@@ -799,21 +887,30 @@ fn build_engine(
 fn build_request_directory(
     ast_archive: &[u8],
     morphology_archive: Option<&[u8]>,
-    rule_options_json: Option<&str>,
+    active_rules: &[ActiveRuleConfig],
+    include_morphology: bool,
 ) -> Result<AlignedVec, PluginHostError> {
     let mut builder = InterfaceDirectoryBuilder::new();
-    builder.add(IFACE_AST_CORE, AST_CORE_MAJOR, 0, ast_archive)?;
-    if let Some(morphology) = morphology_archive {
-        builder.add(IFACE_MORPHOLOGY, MORPHOLOGY_MAJOR, 0, morphology)?;
-    }
-    if let Some(options) = rule_options_json {
+    builder.add(IFACE_AST_CORE, AST_CORE_MAJOR, AST_CORE_MINOR, ast_archive)?;
+    if include_morphology && let Some(morphology) = morphology_archive {
         builder.add(
-            IFACE_RULE_OPTIONS,
-            RULE_OPTIONS_MAJOR,
-            0,
-            options.as_bytes(),
+            IFACE_MORPHOLOGY,
+            MORPHOLOGY_MAJOR,
+            MORPHOLOGY_MINOR,
+            morphology,
         )?;
     }
+    let run_config = RunConfigV1 {
+        active_rules: active_rules.to_vec(),
+    };
+    let config_bytes = to_archive_run_config(&run_config)
+        .map_err(|error| PluginHostError::Boundary(BoundaryError::Abi(error)))?;
+    builder.add(
+        IFACE_RUN_CONFIG,
+        RUN_CONFIG_MAJOR,
+        RUN_CONFIG_MINOR,
+        config_bytes.as_slice(),
+    )?;
     Ok(builder.finish_aligned()?)
 }
 
@@ -856,9 +953,10 @@ fn load_metadata(
         "metadata",
         limits.max_meta_bytes,
     )?;
-    let _ = exports.free.call(&mut store, (meta_ptr, meta_len));
+    free_guest_buffer(&exports.free, &mut store, meta_ptr, meta_len, &limits)?;
 
-    let archived = read_untrusted_meta(meta_bytes.as_slice())?;
+    let view = InterfaceDirView::parse(meta_bytes.as_slice())?;
+    let archived = view.plugin_meta_checked()?;
     decode_metadata(archived)
 }
 
@@ -1229,6 +1327,27 @@ fn validate_allocated_slice(
     Ok(())
 }
 
+/// Call `tzlint_free` on a validated guest buffer, propagating sandbox resource-limit traps
+/// (`FuelExhausted`, `Timeout`, `MemoryLimitExceeded`) while remaining best-effort for other
+/// errors because the store is dropped immediately afterwards.
+fn free_guest_buffer(
+    free: &TypedFunc<(u32, u32), ()>,
+    store: &mut Store<HostState>,
+    ptr: u32,
+    len: u32,
+    limits: &SandboxLimits,
+) -> Result<(), PluginHostError> {
+    match free.call(store, (ptr, len)) {
+        Ok(()) => Ok(()),
+        Err(error) => match map_guest_error(error, limits) {
+            err @ (PluginHostError::FuelExhausted { .. }
+            | PluginHostError::Timeout { .. }
+            | PluginHostError::MemoryLimitExceeded { .. }) => Err(err),
+            _ => Ok(()),
+        },
+    }
+}
+
 fn read_guest_buffer(
     store: &Store<HostState>,
     memory: &Memory,
@@ -1297,83 +1416,112 @@ fn read_guest_buffer_into(
 fn decode_metadata(
     archived: &tzlint_abi::ArchivedPluginMetaV1,
 ) -> Result<PluginMetadata, PluginHostError> {
-    let requires_interfaces: Vec<InterfaceRequirement> = archived
-        .requires_interfaces
-        .iter()
-        .map(|requirement| InterfaceRequirement {
-            name: requirement.name.as_str().to_owned(),
-            major: requirement.major.to_native(),
-            minor: requirement.minor.to_native(),
-        })
-        .collect();
-    for requirement in &requires_interfaces {
-        let supported_major = match requirement.name.as_str() {
-            IFACE_AST_CORE => AST_CORE_MAJOR,
-            IFACE_MORPHOLOGY => MORPHOLOGY_MAJOR,
-            IFACE_RULE_OPTIONS => RULE_OPTIONS_MAJOR,
-            _ => {
+    if archived.rules.is_empty() {
+        return Err(PluginHostError::InvalidMetadata(
+            "plugin metadata declares no rules".to_owned(),
+        ));
+    }
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(archived.rules.len());
+    let mut rules = Vec::with_capacity(archived.rules.len());
+    for rule in archived.rules.iter() {
+        let rule_id_str = rule.rule_id.as_str();
+        if rule_id_str.trim().is_empty() {
+            return Err(PluginHostError::InvalidMetadata(
+                "plugin metadata rule_id is empty or whitespace".to_owned(),
+            ));
+        }
+        if rule_id_str
+            .chars()
+            .any(|ch| matches!(ch, '\u{00}'..='\u{1f}' | '\u{7f}'..='\u{9f}'))
+        {
+            return Err(PluginHostError::InvalidMetadata(
+                "plugin metadata rule_id contains control characters".to_owned(),
+            ));
+        }
+        if !seen_ids.insert(rule_id_str.to_owned()) {
+            return Err(PluginHostError::InvalidMetadata(format!(
+                "duplicate rule_id '{rule_id_str}' in plugin pack"
+            )));
+        }
+        let requires_interfaces: Vec<InterfaceRequirement> = rule
+            .requires_interfaces
+            .iter()
+            .map(|requirement| InterfaceRequirement {
+                name: requirement.name.as_str().to_owned(),
+                major: requirement.major.to_native(),
+                minor: requirement.minor.to_native(),
+            })
+            .collect();
+        for requirement in &requires_interfaces {
+            let (supported_major, supported_minor) = match requirement.name.as_str() {
+                IFACE_AST_CORE => (AST_CORE_MAJOR, AST_CORE_MINOR),
+                IFACE_MORPHOLOGY => (MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR),
+                IFACE_RUN_CONFIG => (RUN_CONFIG_MAJOR, RUN_CONFIG_MINOR),
+                _ => {
+                    return Err(PluginHostError::IncompatibleInterface {
+                        name: requirement.name.clone(),
+                        major: requirement.major,
+                        minor: requirement.minor,
+                        reason: "unknown interface",
+                    });
+                }
+            };
+            if requirement.major != supported_major {
                 return Err(PluginHostError::IncompatibleInterface {
                     name: requirement.name.clone(),
                     major: requirement.major,
                     minor: requirement.minor,
-                    reason: "unknown interface",
+                    reason: "unsupported major version",
                 });
             }
+            if requirement.minor > supported_minor {
+                return Err(PluginHostError::IncompatibleInterface {
+                    name: requirement.name.clone(),
+                    major: requirement.major,
+                    minor: requirement.minor,
+                    reason: "unsupported minor version",
+                });
+            }
+        }
+
+        let applicability = match &rule.applicability {
+            ArchivedWireApplicability::Universal => Applicability::Neutral,
+            ArchivedWireApplicability::Languages(languages) => {
+                Applicability::Languages(languages.iter().map(|language| language.get()).collect())
+            }
         };
-        if requirement.major != supported_major {
+        let has_declared_languages = match &applicability {
+            Applicability::Neutral => false,
+            Applicability::Languages(languages) => !languages.is_empty(),
+        };
+        if !has_declared_languages
+            && let Some(morphology) = requires_interfaces
+                .iter()
+                .find(|requirement| requirement.name == IFACE_MORPHOLOGY)
+        {
             return Err(PluginHostError::IncompatibleInterface {
-                name: requirement.name.clone(),
-                major: requirement.major,
-                minor: requirement.minor,
-                reason: "unsupported major version",
+                name: morphology.name.clone(),
+                major: morphology.major,
+                minor: morphology.minor,
+                reason: "morphology requires explicit non-empty language applicability",
             });
         }
-    }
 
-    let applicability = match &archived.applicability {
-        ArchivedWireApplicability::Universal => Applicability::Neutral,
-        ArchivedWireApplicability::Languages(languages) => {
-            Applicability::Languages(languages.iter().map(|language| language.get()).collect())
-        }
-    };
-    let has_declared_languages = match &applicability {
-        Applicability::Neutral => false,
-        Applicability::Languages(languages) => !languages.is_empty(),
-    };
-    let morphology_without_languages = if has_declared_languages {
-        None
-    } else {
-        requires_interfaces
-            .iter()
-            .find(|requirement| requirement.name == IFACE_MORPHOLOGY)
-    };
-    if let Some(morphology) = morphology_without_languages {
-        return Err(PluginHostError::IncompatibleInterface {
-            name: morphology.name.clone(),
-            major: morphology.major,
-            minor: morphology.minor,
-            reason: "morphology requires explicit non-empty language applicability",
+        let node_kinds = rule.node_kinds.iter().map(|kind| kind.get()).collect();
+        let default_severity = decode_severity(&rule.default_severity);
+        rules.push(PluginRuleMetadata {
+            rule_id: RuleId::new(rule_id_str),
+            description: rule.description.as_str().to_owned(),
+            default_severity,
+            default_enabled: rule.default_enabled,
+            requires_interfaces,
+            node_kinds,
+            applicability,
         });
     }
-    let node_kinds = archived.node_kinds.iter().map(|kind| kind.get()).collect();
-    let default_severity = decode_severity(&archived.default_severity);
-    let rule_id = archived.rule_id.as_str();
-    if rule_id
-        .chars()
-        .any(|ch| matches!(ch, '\u{00}'..='\u{1f}' | '\u{7f}'..='\u{9f}'))
-    {
-        return Err(PluginHostError::InvalidDiagnostic(
-            "plugin metadata rule_id contains control characters".to_owned(),
-        ));
-    }
     Ok(PluginMetadata {
-        rule_id: RuleId::new(rule_id),
-        description: archived.description.as_str().to_owned(),
-        default_severity,
-        requires_interfaces,
-        node_kinds,
-        applicability,
         plugin_version: archived.plugin_version.as_str().to_owned(),
+        rules,
     })
 }
 
@@ -1446,6 +1594,15 @@ fn decode_severity(severity: &ArchivedWireSeverity) -> Severity {
         ArchivedWireSeverity::Warning => Severity::Warning,
         ArchivedWireSeverity::Info => Severity::Info,
         ArchivedWireSeverity::Hint => Severity::Hint,
+    }
+}
+
+fn decode_wire_severity(severity: WireSeverity) -> Severity {
+    match severity {
+        WireSeverity::Error => Severity::Error,
+        WireSeverity::Warning => Severity::Warning,
+        WireSeverity::Info => Severity::Info,
+        WireSeverity::Hint => Severity::Hint,
     }
 }
 

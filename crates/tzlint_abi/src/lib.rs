@@ -57,19 +57,24 @@ pub mod dir;
 pub mod wire;
 
 pub use boundary::{
-    AST_CORE_MAJOR, BoundaryError, MORPHOLOGY_MAJOR, RULE_OPTIONS_MAJOR, access_host_ast_unchecked,
+    AST_CORE_MAJOR, AST_CORE_MINOR, BoundaryError, LINT_RESPONSE_MAJOR, LINT_RESPONSE_MINOR,
+    MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR, PLUGIN_META_MAJOR, PLUGIN_META_MINOR, RUN_CONFIG_MAJOR,
+    RUN_CONFIG_MINOR, access_host_ast_unchecked, encode_meta_directory, encode_response_directory,
     read_untrusted_ast, read_untrusted_meta, read_untrusted_morphology, read_untrusted_response,
+    read_untrusted_run_config,
 };
 pub use dir::{
     DIR_ENTRY_SIZE, DIR_HEADER_SIZE, DIR_MAGIC, DIR_NAME_LEN, DIR_PAYLOAD_ALIGN, DirError,
-    IFACE_AST_CORE, IFACE_MORPHOLOGY, IFACE_RULE_OPTIONS, InterfaceDirEntry, InterfaceDirHeader,
-    InterfaceDirView, InterfaceDirectoryBuilder,
+    IFACE_AST_CORE, IFACE_LINT_RESPONSE, IFACE_MORPHOLOGY, IFACE_PLUGIN_META, IFACE_RUN_CONFIG,
+    InterfaceDirEntry, InterfaceDirHeader, InterfaceDirView, InterfaceDirectoryBuilder,
 };
 pub use rkyv::util::AlignedVec;
 pub use wire::{
-    AbiError, ArchivedLintResponseV1, ArchivedPluginMetaV1, InterfaceRequirement, LintResponseV1,
-    PluginMetaV1, WireApplicability, WireDiagnostic, WireFix, WireSeverity, access_meta,
-    access_response, to_archive_meta, to_archive_response,
+    AbiError, ActiveRuleConfig, ArchivedActiveRuleConfig, ArchivedLintResponseV1,
+    ArchivedPluginMetaV1, ArchivedRunConfigV1, ArchivedWireRuleMeta, InterfaceRequirement,
+    LintResponseV1, PluginMetaV1, RunConfigV1, WireApplicability, WireDiagnostic, WireFix,
+    WireRuleMeta, WireSeverity, access_meta, access_response, access_run_config, to_archive_meta,
+    to_archive_response, to_archive_run_config,
 };
 
 #[cfg(test)]

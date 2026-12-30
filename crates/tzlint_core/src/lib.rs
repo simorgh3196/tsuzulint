@@ -54,7 +54,9 @@ pub use io::{DirEntry, EntryKind, Host, IoError};
 pub use morphology::{DictId, MorphologyRegistry};
 pub use net::{UrlPolicyError, is_blocked_ip, validate_dictionary_url};
 pub use parse::{ParseError, parse};
-pub use plugin::{MAX_PLUGIN_BYTES, PluginRule};
+pub use plugin::{
+    MAX_PLUGIN_BYTES, PluginRule, PluginRuleConfig, is_plugin_rule_active, resolve_plugins,
+};
 pub use position::LineIndex;
 pub use prh::{
     PrhDictionary, PrhError, PrhIgnoreRule, PrhImport, PrhPattern, PrhRule, PrhSpec,

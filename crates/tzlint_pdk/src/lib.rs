@@ -29,3 +29,13 @@ pub use rule::{Context, DocIndex, Rule};
 /// Re-export of the ABI crate for macro hygiene. Not part of the public API.
 #[doc(hidden)]
 pub use tzlint_abi as __abi;
+
+/// Internal re-exports used by the exported plugin macros. Not part of the public API.
+#[doc(hidden)]
+pub mod __private {
+    pub use alloc::boxed::Box;
+    pub use alloc::string::String;
+    pub use alloc::vec::Vec;
+
+    pub use crate::guest::box_rule;
+}

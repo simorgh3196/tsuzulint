@@ -48,23 +48,50 @@ pub struct InterfaceRequirement {
     pub minor: u16,
 }
 
-/// Plugin metadata returned by the `tzlint_meta` export.
+/// Metadata for one rule inside a multi-rule plugin pack.
 #[derive(Archive, Serialize, Debug, Clone, PartialEq, Eq)]
-pub struct PluginMetaV1 {
+pub struct WireRuleMeta {
     /// Stable rule identifier.
     pub rule_id: String,
     /// Human-readable rule description.
     pub description: String,
     /// Severity used when configuration does not override it.
     pub default_severity: WireSeverity,
-    /// Interfaces this plugin requires.
+    /// Whether this rule is enabled when no explicit run configuration is supplied.
+    pub default_enabled: bool,
+    /// Interfaces this rule requires.
     pub requires_interfaces: Vec<InterfaceRequirement>,
-    /// AST node kinds this plugin consumes or emits.
+    /// AST node kinds this rule consumes or emits.
     pub node_kinds: Vec<NodeKind>,
     /// Language applicability.
     pub applicability: WireApplicability,
+}
+
+/// Plugin metadata returned by the `tzlint_meta` export.
+#[derive(Archive, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct PluginMetaV1 {
     /// Plugin version string.
     pub plugin_version: String,
+    /// Rules provided by this plugin pack.
+    pub rules: Vec<WireRuleMeta>,
+}
+
+/// One active rule configuration supplied by the host for a lint pass.
+#[derive(Archive, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRuleConfig {
+    /// Rule identifier to run.
+    pub rule_id: String,
+    /// Effective severity requested by host configuration.
+    pub severity: WireSeverity,
+    /// Optional JSON options for this rule.
+    pub options_json: Option<String>,
+}
+
+/// Run configuration returned by the `run-config` interface in a request directory.
+#[derive(Archive, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct RunConfigV1 {
+    /// Active rules to run for this pass.
+    pub active_rules: Vec<ActiveRuleConfig>,
 }
 
 /// A suggested replacement for a diagnostic span.
@@ -101,6 +128,7 @@ pub struct LintResponseV1 {
 }
 
 /// Errors from encoding or checked decoding of an ABI archive.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum AbiError {
     /// Serialization failed.
@@ -136,6 +164,16 @@ pub fn access_meta(bytes: &[u8]) -> Result<&ArchivedPluginMetaV1, AbiError> {
     rkyv::access::<ArchivedPluginMetaV1, rkyv::rancor::Error>(bytes).map_err(AbiError::Decode)
 }
 
+/// Serialize a run configuration into its frozen archive layout.
+pub fn to_archive_run_config(config: &RunConfigV1) -> Result<AlignedVec, AbiError> {
+    rkyv::to_bytes::<rkyv::rancor::Error>(config).map_err(AbiError::Encode)
+}
+
+/// Checked in-place access to an archived run configuration.
+pub fn access_run_config(bytes: &[u8]) -> Result<&ArchivedRunConfigV1, AbiError> {
+    rkyv::access::<ArchivedRunConfigV1, rkyv::rancor::Error>(bytes).map_err(AbiError::Decode)
+}
+
 /// Serialize a lint response into its frozen archive layout.
 pub fn to_archive_response(response: &LintResponseV1) -> Result<AlignedVec, AbiError> {
     rkyv::to_bytes::<rkyv::rancor::Error>(response).map_err(AbiError::Encode)
@@ -157,10 +195,19 @@ const _: () = {
     assert!(align_of::<ArchivedWireApplicability>() == 4);
     assert!(size_of::<ArchivedInterfaceRequirement>() == 12);
     assert!(align_of::<ArchivedInterfaceRequirement>() == 4);
-    // rule_id(8) + description(8) + severity(1)+pad(3) + requires(8) + node_kinds(8)
-    // + applicability(12) + plugin_version(8) = 56.
-    assert!(size_of::<ArchivedPluginMetaV1>() == 56);
+    // rule_id(8) + description(8) + severity(1)+default_enabled(1)+pad(2)
+    // + requires(8) + node_kinds(8) + applicability(12) = 48.
+    assert!(size_of::<ArchivedWireRuleMeta>() == 48);
+    assert!(align_of::<ArchivedWireRuleMeta>() == 4);
+    // plugin_version(8) + rules(8) = 16.
+    assert!(size_of::<ArchivedPluginMetaV1>() == 16);
     assert!(align_of::<ArchivedPluginMetaV1>() == 4);
+    // rule_id(8) + severity(1)+pad(3) + options_json(12) = 24.
+    assert!(size_of::<ArchivedActiveRuleConfig>() == 24);
+    assert!(align_of::<ArchivedActiveRuleConfig>() == 4);
+    // active_rules(8) = 8.
+    assert!(size_of::<ArchivedRunConfigV1>() == 8);
+    assert!(align_of::<ArchivedRunConfigV1>() == 4);
     // span(8) + replacement(8) = 16.
     assert!(size_of::<ArchivedWireFix>() == 16);
     assert!(align_of::<ArchivedWireFix>() == 4);
@@ -178,17 +225,59 @@ mod tests {
 
     fn canonical_meta() -> PluginMetaV1 {
         PluginMetaV1 {
-            rule_id: String::from("no-foo"),
-            description: String::from("No foo"),
-            default_severity: WireSeverity::Warning,
-            requires_interfaces: vec![InterfaceRequirement {
-                name: String::from("ast-core"),
-                major: 1,
-                minor: 0,
-            }],
-            node_kinds: vec![NodeKind::TEXT],
-            applicability: WireApplicability::Languages(vec![Lang::JA]),
             plugin_version: String::from("0.1.0"),
+            rules: vec![
+                WireRuleMeta {
+                    rule_id: String::from("no-foo"),
+                    description: String::from("No foo"),
+                    default_severity: WireSeverity::Warning,
+                    default_enabled: true,
+                    requires_interfaces: vec![InterfaceRequirement {
+                        name: String::from("ast-core"),
+                        major: 1,
+                        minor: 0,
+                    }],
+                    node_kinds: vec![NodeKind::TEXT],
+                    applicability: WireApplicability::Languages(vec![Lang::JA]),
+                },
+                WireRuleMeta {
+                    rule_id: String::from("no-bar"),
+                    description: String::from("No bar"),
+                    default_severity: WireSeverity::Info,
+                    default_enabled: false,
+                    requires_interfaces: vec![
+                        InterfaceRequirement {
+                            name: String::from("ast-core"),
+                            major: 1,
+                            minor: 0,
+                        },
+                        InterfaceRequirement {
+                            name: String::from("morphology"),
+                            major: 1,
+                            minor: 0,
+                        },
+                    ],
+                    node_kinds: vec![NodeKind::PARAGRAPH],
+                    applicability: WireApplicability::Languages(vec![Lang::JA]),
+                },
+            ],
+        }
+    }
+
+    fn canonical_run_config() -> RunConfigV1 {
+        RunConfigV1 {
+            active_rules: vec![
+                ActiveRuleConfig {
+                    rule_id: String::from("no-foo"),
+                    severity: WireSeverity::Warning,
+                    options_json: Some(String::from(r#"{"limit":3}"#)),
+                },
+                ActiveRuleConfig {
+                    rule_id: String::from("no-bar"),
+                    severity: WireSeverity::Error,
+                    options_json: None,
+                },
+            ],
         }
     }
 
@@ -222,13 +311,40 @@ mod tests {
         let meta = canonical_meta();
         let bytes = to_archive_meta(&meta).unwrap();
         let archived = access_meta(&bytes).unwrap();
-        assert_eq!(archived.rule_id.as_ref(), "no-foo");
+        assert_eq!(archived.plugin_version.as_ref(), "0.1.0");
+        assert_eq!(archived.rules.len(), 2);
+        let first = archived.rules.first().unwrap();
+        assert_eq!(first.rule_id.as_ref(), "no-foo");
         assert!(matches!(
-            archived.default_severity,
+            first.default_severity,
             ArchivedWireSeverity::Warning
         ));
-        assert_eq!(archived.requires_interfaces.len(), 1);
-        assert_eq!(archived.node_kinds.len(), 1);
+        assert!(first.default_enabled);
+        assert_eq!(first.requires_interfaces.len(), 1);
+        assert_eq!(first.node_kinds.len(), 1);
+        let second = archived.rules.get(1).unwrap();
+        assert_eq!(second.rule_id.as_ref(), "no-bar");
+        assert!(!second.default_enabled);
+        assert_eq!(second.requires_interfaces.len(), 2);
+    }
+
+    #[test]
+    fn run_config_roundtrips_through_checked_access() {
+        let config = canonical_run_config();
+        let bytes = to_archive_run_config(&config).unwrap();
+        let archived = access_run_config(&bytes).unwrap();
+        assert_eq!(archived.active_rules.len(), 2);
+        let first = archived.active_rules.first().unwrap();
+        assert_eq!(first.rule_id.as_ref(), "no-foo");
+        assert!(matches!(first.severity, ArchivedWireSeverity::Warning));
+        assert_eq!(
+            first.options_json.as_ref().map(|value| value.as_str()),
+            Some(r#"{"limit":3}"#)
+        );
+        let second = archived.active_rules.get(1).unwrap();
+        assert_eq!(second.rule_id.as_ref(), "no-bar");
+        assert!(matches!(second.severity, ArchivedWireSeverity::Error));
+        assert!(second.options_json.as_ref().is_none());
     }
 
     #[test]
@@ -237,19 +353,26 @@ mod tests {
         let bytes = to_archive_response(&response).unwrap();
         let archived = access_response(&bytes).unwrap();
         assert_eq!(archived.diagnostics.len(), 2);
-        assert_eq!(archived.diagnostics[0].fixes.len(), 1);
+        assert_eq!(archived.diagnostics.first().unwrap().fixes.len(), 1);
         assert_eq!(archived.error.as_ref().unwrap().as_ref(), "partial");
     }
 
     #[test]
     fn checked_access_rejects_malformed_and_truncated_buffers() {
         assert!(access_meta(&[0xFFu8; 16]).is_err());
+        assert!(access_run_config(&[0xFFu8; 16]).is_err());
         assert!(access_response(&[0xFFu8; 16]).is_err());
 
         let meta = canonical_meta();
         let meta_bytes = to_archive_meta(&meta).unwrap();
         for cut in [0, 1, 4, 8, meta_bytes.len() / 2, meta_bytes.len() - 1] {
             assert!(access_meta(&meta_bytes[..cut]).is_err());
+        }
+
+        let config = canonical_run_config();
+        let config_bytes = to_archive_run_config(&config).unwrap();
+        for cut in [0, 1, 4, 8, config_bytes.len() / 2, config_bytes.len() - 1] {
+            assert!(access_run_config(&config_bytes[..cut]).is_err());
         }
 
         let response = canonical_response();
@@ -273,40 +396,58 @@ mod tests {
     #[test]
     fn golden_plugin_meta_layout_is_frozen() {
         let bytes = to_archive_meta(&canonical_meta()).unwrap();
-        // The frozen PluginMetaV1 wire image of `canonical_meta()`. Regenerate ONLY on a
-        // deliberate ABI change; accidental layout drift (field reorder, rkyv upgrade) fails.
+        // The frozen PluginMetaV1 wire image of `canonical_meta()` (a two-rule pack).
+        // Regenerate ONLY on a deliberate ABI change; accidental layout drift fails here.
         //
-        // Out-of-line data first: InterfaceRequirement("ast-core",1,0) [12], NodeKind::TEXT
-        // (17) [4], Lang::JA (0) [4]. Root ArchivedPluginMetaV1 (56 bytes) starts at 20:
-        // rule_id inline "no-foo" (8), description inline "No foo" (8), severity Warning=1
-        // + 3 pad, requires_interfaces ArchivedVec rel=-40 len=1, node_kinds ArchivedVec
-        // rel=-36 len=1, applicability Languages tag=1 + ArchivedVec rel=-44 len=1,
-        // plugin_version inline "0.1.0" (8). All relative pointers are 32-bit LE.
+        // Out-of-line data first: shared interface/kind/language tables, then the two
+        // ArchivedWireRuleMeta records (48 bytes each: rule_id, description, severity,
+        // default_enabled, requires_interfaces vec, node_kinds vec, applicability), then the
+        // ArchivedPluginMetaV1 root (16 bytes: plugin_version, rules vec).
         #[rustfmt::skip]
         const EXPECTED: &[u8] = &[
-            // InterfaceRequirement { name: "ast-core", major: 1, minor: 0 }
-            97, 115, 116, 45, 99, 111, 114, 101, 1, 0, 0, 0,
-            // NodeKind::TEXT = 17, Lang::JA = 0
-            17, 0, 0, 0, 0, 0, 0, 0,
-            // root: rule_id "no-foo" (inline, 0xFF sentinel), description "No foo"
-            110, 111, 45, 102, 111, 111, 255, 255,
-            78, 111, 32, 102, 111, 111, 255, 255,
-            // default_severity = Warning(1) + 3 pad bytes
-            1, 0, 0, 0,
-            // requires_interfaces: rel=-40 (→ offset 0), len=1
-            216, 255, 255, 255, 1, 0, 0, 0,
-            // node_kinds: rel=-36 (→ offset 12), len=1
-            220, 255, 255, 255, 1, 0, 0, 0,
-            // applicability: Languages tag=1, vec rel=-44 (→ offset 16), len=1
-            1, 0, 0, 0, 212, 255, 255, 255, 1, 0, 0, 0,
-            // plugin_version "0.1.0" inline (0xFF padding)
-            48, 46, 49, 46, 48, 255, 255, 255,
+            97, 115, 116, 45, 99, 111, 114, 101, 1, 0, 0, 0, 17, 0, 0, 0,
+            0, 0, 0, 0, 109, 111, 114, 112, 104, 111, 108, 111, 103, 121, 0, 0,
+            97, 115, 116, 45, 99, 111, 114, 101, 1, 0, 0, 0, 138, 0, 0, 0,
+            232, 255, 255, 255, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            110, 111, 45, 102, 111, 111, 255, 255, 78, 111, 32, 102, 111, 111, 255, 255,
+            1, 1, 0, 0, 172, 255, 255, 255, 1, 0, 0, 0, 176, 255, 255, 255,
+            1, 0, 0, 0, 1, 0, 0, 0, 168, 255, 255, 255, 1, 0, 0, 0,
+            110, 111, 45, 98, 97, 114, 255, 255, 78, 111, 32, 98, 97, 114, 255, 255,
+            2, 0, 0, 0, 156, 255, 255, 255, 2, 0, 0, 0, 172, 255, 255, 255,
+            1, 0, 0, 0, 1, 0, 0, 0, 164, 255, 255, 255, 1, 0, 0, 0,
+            48, 46, 49, 46, 48, 255, 255, 255, 152, 255, 255, 255, 2, 0, 0, 0,
         ];
 
         assert_eq!(
             bytes.as_slice(),
             EXPECTED,
             "PluginMetaV1 wire layout changed — actual ({} bytes) = {:?}",
+            bytes.len(),
+            bytes.as_slice(),
+        );
+    }
+
+    #[test]
+    fn golden_run_config_layout_is_frozen() {
+        let bytes = to_archive_run_config(&canonical_run_config()).unwrap();
+        // The frozen RunConfigV1 wire image of `canonical_run_config()`.
+        // Regenerate ONLY on a deliberate ABI change; accidental layout drift fails here.
+        //
+        // Out-of-line options string first, then the two ArchivedActiveRuleConfig records
+        // (24 bytes each: rule_id, severity, options_json) and the 8-byte root vec header.
+        #[rustfmt::skip]
+        const EXPECTED: &[u8] = &[
+            123, 34, 108, 105, 109, 105, 116, 34, 58, 51, 125, 0, 110, 111, 45, 102,
+            111, 111, 255, 255, 1, 0, 0, 0, 1, 0, 0, 0, 139, 0, 0, 0,
+            228, 255, 255, 255, 110, 111, 45, 98, 97, 114, 255, 255, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 208, 255, 255, 255,
+            2, 0, 0, 0,
+        ];
+
+        assert_eq!(
+            bytes.as_slice(),
+            EXPECTED,
+            "RunConfigV1 wire layout changed — actual ({} bytes) = {:?}",
             bytes.len(),
             bytes.as_slice(),
         );
