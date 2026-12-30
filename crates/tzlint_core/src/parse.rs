@@ -123,40 +123,39 @@ fn estimate_max_nesting_depth(source: &str) -> usize {
             open_fence = Some((fence_char, fence_len));
             continue;
         }
+        let is_blank = |byte: Option<&u8>| byte.is_some_and(|&b| b == b' ' || b == b'\t');
         let mut i = 0usize;
         // Leading indentation = ancestor container depth (>= 2 columns per list level).
         let mut indent_cols = 0usize;
-        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-            indent_cols += if bytes[i] == b'\t' { 4 } else { 1 };
+        while let Some(&byte) = bytes.get(i) {
+            if byte != b' ' && byte != b'\t' {
+                break;
+            }
+            indent_cols += if byte == b'\t' { 4 } else { 1 };
             i += 1;
         }
         let mut depth = indent_cols / 2;
         // Container openers on this line (spaces between markers are allowed).
         loop {
-            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            while is_blank(bytes.get(i)) {
                 i += 1;
             }
-            if i >= bytes.len() {
+            let Some(&b) = bytes.get(i) else {
                 break;
-            }
-            let b = bytes[i];
+            };
             if b == b'>' {
                 depth += 1;
                 i += 1;
-            } else if matches!(b, b'-' | b'+' | b'*')
-                && i + 1 < bytes.len()
-                && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\t')
-            {
+            } else if matches!(b, b'-' | b'+' | b'*') && is_blank(bytes.get(i + 1)) {
                 depth += 1;
                 i += 2;
             } else if b.is_ascii_digit() {
                 let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                while bytes.get(j).is_some_and(|b| b.is_ascii_digit()) {
                     j += 1;
                 }
-                if j + 1 < bytes.len()
-                    && matches!(bytes[j], b'.' | b')')
-                    && (bytes[j + 1] == b' ' || bytes[j + 1] == b'\t')
+                if bytes.get(j).is_some_and(|&b| b == b'.' || b == b')')
+                    && is_blank(bytes.get(j + 1))
                 {
                     depth += 1;
                     i = j + 2;
@@ -179,7 +178,7 @@ fn estimate_max_nesting_depth(source: &str) -> usize {
 /// tildes, return the fence character and run length.
 fn fence_run(line: &[u8]) -> Option<(u8, usize)> {
     let mut i = 0usize;
-    while i < line.len() && i < 3 && line[i] == b' ' {
+    while i < line.len() && i < 3 && line.get(i) == Some(&b' ') {
         i += 1;
     }
     let ch = *line.get(i)?;
@@ -256,10 +255,11 @@ fn span_of(node: &mdast::Node, fallback: Span) -> Span {
 fn transform(root: &mdast::Node, text: &str) -> Ast {
     let mut nodes: Vec<Node> = Vec::new();
     let root_span = Span::new(0, text.len() as u32);
+    let root_node_span = span_of(root, root_span);
     // The root's parent is itself, by the AstCoreV1 convention.
     nodes.push(Node {
         kind: map_kind(root),
-        span: span_of(root, root_span),
+        span: root_node_span,
         parent: NodeId(0),
         first_child: OptionNodeId::NONE,
         next_sibling: OptionNodeId::NONE,
@@ -279,7 +279,7 @@ fn transform(root: &mdast::Node, text: &str) -> Ast {
         stack.push(Frame {
             children: children.iter(),
             parent: NodeId(0),
-            parent_span: nodes[0].span,
+            parent_span: root_node_span,
             last_child: None,
         });
     }
@@ -308,8 +308,16 @@ fn transform(root: &mdast::Node, text: &str) -> Ast {
             next_sibling: OptionNodeId::NONE,
         });
         match prev {
-            Some(p) => nodes[p.0 as usize].next_sibling = OptionNodeId::some(id),
-            None => nodes[parent.0 as usize].first_child = OptionNodeId::some(id),
+            Some(p) => {
+                if let Some(node) = nodes.get_mut(p.0 as usize) {
+                    node.next_sibling = OptionNodeId::some(id);
+                }
+            }
+            None => {
+                if let Some(node) = nodes.get_mut(parent.0 as usize) {
+                    node.first_child = OptionNodeId::some(id);
+                }
+            }
         }
         if let Some(frame) = stack.last_mut() {
             frame.last_child = Some(id);

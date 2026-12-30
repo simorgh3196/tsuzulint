@@ -36,7 +36,7 @@ fn ordered_marker_len(text: &str) -> Option<usize> {
     if digits == 0 {
         return None;
     }
-    let sep = trimmed[digits..].chars().next()?;
+    let sep = trimmed.get(digits..)?.chars().next()?;
     if matches!(sep, '.' | ')') {
         Some(digits + sep.len_utf8())
     } else {
@@ -59,7 +59,9 @@ impl Rule for ListIndent {
         }
         let list_text = list.text();
         let expected_indent = leading_ws(list_text);
-        let ordered = first_non_ws(items[0].text()).is_some_and(|c| c.is_ascii_digit());
+        let ordered = items
+            .first()
+            .is_some_and(|item| first_non_ws(item.text()).is_some_and(|c| c.is_ascii_digit()));
         if !ordered {
             for item in &items {
                 let actual_indent = leading_ws(item.text());

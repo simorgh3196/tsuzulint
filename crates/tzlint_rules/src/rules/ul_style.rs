@@ -112,24 +112,30 @@ impl Rule for UlStyle {
                         .checked_sub(1)
                         .and_then(|i| nesting_styles.get(i))
                         .and_then(|s| s.clone());
-                    if nesting_styles[nesting].is_none() {
-                        nesting_styles[nesting] =
-                            Some(if parent_style.as_deref() == Some(actual) {
-                                next_style(actual).to_string()
-                            } else {
-                                actual.to_string()
-                            });
-                    } else if let (Some(existing), Some(parent)) =
-                        (nesting_styles[nesting].clone(), parent_style.clone())
+                    let current = nesting_styles.get(nesting).cloned().flatten();
+                    if current.is_none() {
+                        let style = if parent_style.as_deref() == Some(actual) {
+                            next_style(actual).to_string()
+                        } else {
+                            actual.to_string()
+                        };
+                        if let Some(slot) = nesting_styles.get_mut(nesting) {
+                            *slot = Some(style);
+                        }
+                    } else if let (Some(existing), Some(parent)) = (current, parent_style.clone())
                         && existing == parent
                     {
                         // The depth was recorded before its parent style was known; now
                         // that the parent is known, a stored style equal to the parent's
                         // violates the differs-from-parent requirement.
-                        nesting_styles[nesting] = Some(next_style(&parent).to_string());
+                        if let Some(slot) = nesting_styles.get_mut(nesting) {
+                            *slot = Some(next_style(&parent).to_string());
+                        }
                     }
-                    expected_style = nesting_styles[nesting]
-                        .clone()
+                    expected_style = nesting_styles
+                        .get(nesting)
+                        .cloned()
+                        .flatten()
                         .unwrap_or_else(|| actual.to_string());
                 } else if expected_style == "consistent" {
                     expected_style = actual.to_string();

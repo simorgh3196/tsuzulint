@@ -92,9 +92,7 @@ fn strip_jsonc(text: &str) -> String {
     let mut in_string = false;
     let mut escaped = false;
 
-    while i < chars.len() {
-        let c = chars[i];
-
+    while let Some(&c) = chars.get(i) {
         if in_string {
             out.push(c);
             if escaped {
@@ -116,13 +114,15 @@ fn strip_jsonc(text: &str) -> String {
             }
             '/' if chars.get(i + 1) == Some(&'/') => {
                 i += 2;
-                while i < chars.len() && chars[i] != '\n' {
+                while chars.get(i).is_some_and(|&ch| ch != '\n') {
                     i += 1;
                 }
             }
             '/' if chars.get(i + 1) == Some(&'*') => {
                 i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                while i + 1 < chars.len()
+                    && !(chars.get(i) == Some(&'*') && chars.get(i + 1) == Some(&'/'))
+                {
                     i += 1;
                 }
                 // Skip the closing `*/`, clamped so an unterminated comment lands at EOF and
@@ -173,8 +173,7 @@ pub(crate) fn reject_yaml_anchors(text: &str) -> Result<(), String> {
     let mut prev: Option<char> = None;
     let mut i = 0;
 
-    while i < chars.len() {
-        let c = chars[i];
+    while let Some(&c) = chars.get(i) {
         match state {
             State::Double => {
                 if escaped {

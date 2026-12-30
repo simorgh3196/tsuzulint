@@ -60,21 +60,25 @@ impl Rule for NoDuplicateHeading {
             if self.siblings_only {
                 while last_level < level {
                     last_level += 1;
-                    known[last_level].clear();
+                    if let Some(slot) = known.get_mut(last_level) {
+                        slot.clear();
+                    }
                 }
                 while last_level > level {
-                    known[last_level].clear();
+                    if let Some(slot) = known.get_mut(last_level) {
+                        slot.clear();
+                    }
                     last_level -= 1;
                 }
                 active = level;
             }
-            if known[active].contains(&text) {
+            if known.get(active).is_some_and(|seen| seen.contains(&text)) {
                 cx.report(
                     heading.span(),
                     format!("Multiple headings with the same content: \"{text}\"."),
                 );
-            } else {
-                known[active].push(text);
+            } else if let Some(slot) = known.get_mut(active) {
+                slot.push(text);
             }
         }
     }

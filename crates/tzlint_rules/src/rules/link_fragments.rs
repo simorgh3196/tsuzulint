@@ -69,50 +69,50 @@ fn find_attr(attrs: &str, name: &str) -> Option<String> {
     let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
     let mut quote: Option<u8> = None;
     let mut i = 0usize;
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         match quote {
-            Some(q) if bytes[i] == q => {
+            Some(q) if byte == q => {
                 quote = None;
                 i += 1;
             }
             Some(_) => i += 1,
-            None if bytes[i] == b'"' || bytes[i] == b'\'' => {
-                quote = Some(bytes[i]);
+            None if byte == b'"' || byte == b'\'' => {
+                quote = Some(byte);
                 i += 1;
             }
             None => {
-                let preceded_by_ws = i == 0 || is_ws(bytes[i - 1]);
+                let preceded_by_ws = i == 0 || bytes.get(i - 1).is_some_and(|&prev| is_ws(prev));
                 if preceded_by_ws
-                    && bytes.len() - i >= name.len()
-                    && bytes[i..i + name.len()].eq_ignore_ascii_case(name.as_bytes())
+                    && bytes
+                        .get(i..i + name.len())
+                        .is_some_and(|slice| slice.eq_ignore_ascii_case(name.as_bytes()))
                 {
                     let mut j = i + name.len();
-                    while j < bytes.len() && is_ws(bytes[j]) {
+                    while bytes.get(j).is_some_and(|&b| is_ws(b)) {
                         j += 1;
                     }
                     if bytes.get(j) == Some(&b'=') {
                         j += 1;
-                        while j < bytes.len() && is_ws(bytes[j]) {
+                        while bytes.get(j).is_some_and(|&b| is_ws(b)) {
                             j += 1;
                         }
-                        if j >= bytes.len() {
+                        let Some(&quote_byte) = bytes.get(j) else {
                             return Some(String::new());
-                        }
-                        if bytes[j] == b'"' || bytes[j] == b'\'' {
-                            let q = bytes[j];
+                        };
+                        if quote_byte == b'"' || quote_byte == b'\'' {
                             let value_start = j + 1;
                             let mut k = value_start;
-                            while k < bytes.len() && bytes[k] != q {
+                            while k < bytes.len() && bytes.get(k) != Some(&quote_byte) {
                                 k += 1;
                             }
-                            return Some(attrs[value_start..k].to_string());
+                            return Some(attrs.get(value_start..k).unwrap_or("").to_string());
                         }
                         let value_start = j;
                         let mut k = value_start;
-                        while k < bytes.len() && !is_ws(bytes[k]) && bytes[k] != b'>' {
+                        while bytes.get(k).is_some_and(|&b| !is_ws(b) && b != b'>') {
                             k += 1;
                         }
-                        return Some(attrs[value_start..k].to_string());
+                        return Some(attrs.get(value_start..k).unwrap_or("").to_string());
                     }
                 }
                 i += 1;
@@ -144,19 +144,19 @@ fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'%'
             && i + 2 < bytes.len()
             && let (Some(h), Some(l)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
+                bytes.get(i + 1).and_then(|&b| (b as char).to_digit(16)),
+                bytes.get(i + 2).and_then(|&b| (b as char).to_digit(16)),
             )
         {
             out.push((h * 16 + l) as u8);
             i += 3;
             continue;
         }
-        out.push(bytes[i]);
+        out.push(byte);
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -169,8 +169,12 @@ fn html_anchor_fragments(text: &str) -> Vec<String> {
         if close {
             continue;
         }
-        let tag = &text[start..end];
-        let attrs = &tag[name.len() + 1..];
+        let Some(tag) = text.get(start..end) else {
+            continue;
+        };
+        let Some(attrs) = tag.get(name.len() + 1..) else {
+            continue;
+        };
         if let Some(value) = find_attr(attrs, "id")
             && !value.is_empty()
         {
@@ -190,9 +194,11 @@ fn html_anchor_fragments(text: &str) -> Vec<String> {
 fn custom_anchors(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
-    while let Some(rel) = text[pos..].find('{') {
+    while let Some(rel) = text.get(pos..).and_then(|tail| tail.find('{')) {
         let start = pos + rel;
-        let rest = &text[start + 1..];
+        let Some(rest) = text.get(start + 1..) else {
+            break;
+        };
         let Some(body) = rest.strip_prefix('#') else {
             pos = start + 1;
             continue;
@@ -203,8 +209,9 @@ fn custom_anchors(text: &str) -> Vec<String> {
             pos = start + 1;
             continue;
         }
-        let consumed = body.len() - body[name.len()..].len();
-        if body[name.len()..].starts_with('}') {
+        let after_name = body.get(name.len()..).unwrap_or("");
+        let consumed = body.len() - after_name.len();
+        if after_name.starts_with('}') {
             out.push(format!("#{name}"));
             pos = start + 1 + consumed + 1;
         } else {

@@ -75,7 +75,10 @@ impl<'a> LineMap<'a> {
             .get(line + 1)
             .copied()
             .unwrap_or(self.text.len());
-        self.text[start..end].trim_end_matches(['\n', '\r'])
+        self.text
+            .get(start..end)
+            .unwrap_or("")
+            .trim_end_matches(['\n', '\r'])
     }
 
     /// Whether `line` exists and is blank (empty or whitespace-only, ignoring any blockquote
@@ -120,7 +123,7 @@ pub fn container_prefix_len(line: &str) -> usize {
 fn is_escaped(text: &str, idx: usize) -> bool {
     let mut count = 0usize;
     let mut i = idx;
-    while i > 0 && text.as_bytes()[i - 1] == b'\\' {
+    while i > 0 && text.as_bytes().get(i - 1) == Some(&b'\\') {
         count += 1;
         i -= 1;
     }
@@ -174,7 +177,7 @@ pub fn setext_heading_level(text: &str) -> Option<u32> {
     if lines.len() < 2 {
         return None;
     }
-    let underline = lines[lines.len() - 1];
+    let underline = lines.last().copied()?;
     let underline = underline.trim();
     if !underline.is_empty() && underline.bytes().all(|b| b == b'=') {
         Some(1)
@@ -198,7 +201,7 @@ pub fn heading_style(text: &str) -> Option<&'static str> {
     let trimmed = text.trim_start().trim_end();
     if trimmed.starts_with('#') {
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        let after = &trimmed[hashes..];
+        let after = trimmed.get(hashes..).unwrap_or("");
         let without_trailing = after.trim_end_matches('#');
         let closed =
             without_trailing.len() < after.len() && without_trailing.ends_with([' ', '\t']);
@@ -217,7 +220,7 @@ pub fn heading_inner_text(text: &str) -> String {
     let body = if text.contains('\n') {
         let lines: Vec<&str> = text.lines().collect();
         if lines.len() >= 2 {
-            lines[..lines.len() - 1].join(" ")
+            lines.get(..lines.len() - 1).unwrap_or(&[]).join(" ")
         } else {
             lines.join(" ")
         }
@@ -401,7 +404,8 @@ pub fn find_references(text: &str) -> Vec<ReferenceHit> {
             pos = bracket + 1;
             continue;
         }
-        let image = bracket > 0 && bytes[bracket - 1] == b'!' && !is_escaped(text, bracket - 1);
+        let image =
+            bracket > 0 && bytes.get(bracket - 1) == Some(&b'!') && !is_escaped(text, bracket - 1);
         let start = if image { bracket - 1 } else { bracket };
         let Some(close) = matching_bracket_close(text, bracket) else {
             break;
@@ -838,7 +842,9 @@ pub fn nodes_in_document_order<'ast>(root: NodeRef<'ast>) -> Vec<NodeRef<'ast>> 
         for child in node.children() {
             stack.push(child);
         }
-        stack[start..].reverse();
+        if let Some(tail) = stack.get_mut(start..) {
+            tail.reverse();
+        }
     }
     out
 }
@@ -884,8 +890,10 @@ pub fn code_lines<'ast>(root: NodeRef<'ast>, map: &LineMap<'_>) -> Vec<bool> {
         let start = map.line_of(node.span().start);
         let end = map.line_of(node.span().end.saturating_sub(1));
         let hi = end.min(map.count().saturating_sub(1));
-        for slot in &mut set[start..=hi] {
-            *slot = true;
+        if let Some(slice) = set.get_mut(start..=hi) {
+            for slot in slice {
+                *slot = true;
+            }
         }
     }
     set

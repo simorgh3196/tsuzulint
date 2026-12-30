@@ -221,7 +221,9 @@ impl Rule for NoUnmatchedPair {
                     stack.push(child);
                 }
             }
-            stack[start..].reverse();
+            if let Some(tail) = stack.get_mut(start..) {
+                tail.reverse();
+            }
         }
 
         // Per-pair-type context: `(PAIRS index, byte offset of the opener)`. At most one entry per

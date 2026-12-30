@@ -83,7 +83,10 @@ pub trait MorphologyProvider: Send + Sync {
             let end = start
                 .saturating_add(token.features_len as usize)
                 .min(table.features.len());
-            let features: Vec<_> = table.features[start..end]
+            let features: Vec<_> = table
+                .features
+                .get(start..end)
+                .unwrap_or_default()
                 .iter()
                 .filter_map(|feature| feature.value.get(pool).map(|value| (feature.key, value)))
                 .collect();

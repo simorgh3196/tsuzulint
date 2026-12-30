@@ -104,7 +104,9 @@ impl Rule for JaNoMixedPeriod {
                                 block_stack.push(child);
                             }
                         }
-                        block_stack[start..].reverse();
+                        if let Some(tail) = block_stack.get_mut(start..) {
+                            tail.reverse();
+                        }
                     }
                     Self::collect_runs(&runs, &mut ja_hits, &mut en_hits);
                 }
@@ -119,7 +121,9 @@ impl Rule for JaNoMixedPeriod {
                             stack.push(child);
                         }
                     }
-                    stack[start..].reverse();
+                    if let Some(tail) = stack.get_mut(start..) {
+                        tail.reverse();
+                    }
                 }
             }
         }

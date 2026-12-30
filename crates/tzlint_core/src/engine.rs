@@ -52,13 +52,12 @@ impl Engine {
         let mut other_kind_rules: Vec<usize> = Vec::new();
         let mut kind_mask: u64 = 0;
         for (index, meta) in metas.iter().enumerate() {
-            if !active[index] {
+            if !active.get(index).copied().unwrap_or(false) {
                 continue;
             }
             for &kind in &meta.node_kinds {
                 let raw = kind.as_u32() as usize;
-                if raw < KIND_COUNT {
-                    let bucket = &mut by_kind[raw];
+                if let Some(bucket) = by_kind.get_mut(raw) {
                     if !bucket.contains(&index) {
                         bucket.push(index);
                     }
@@ -93,7 +92,9 @@ impl Engine {
                 }
                 // Reverse just the newly pushed siblings so the LIFO stack pops them
                 // left-to-right (true pre-order traversal).
-                stack[start..].reverse();
+                if let Some(tail) = stack.get_mut(start..) {
+                    tail.reverse();
+                }
             }
         }
         let doc_index = DocIndex::build(ast, preorder);
@@ -120,15 +121,24 @@ impl Engine {
             let kind = node.kind();
             let raw = kind.as_u32() as usize;
             if raw < KIND_COUNT {
-                if kind_mask & (1u64 << raw) != 0 {
-                    for &index in &by_kind[raw] {
-                        rules[index].check(node, &mut contexts[index]);
+                if kind_mask & (1u64 << raw) != 0
+                    && let Some(bucket) = by_kind.get(raw)
+                {
+                    for &index in bucket {
+                        if let (Some(rule), Some(cx)) =
+                            (rules.get(index).copied(), contexts.get_mut(index))
+                        {
+                            rule.check(node, cx);
+                        }
                     }
                 }
             } else {
                 for &index in &other_kind_rules {
-                    if metas[index].visits(kind) {
-                        rules[index].check(node, &mut contexts[index]);
+                    if metas.get(index).is_some_and(|meta| meta.visits(kind))
+                        && let (Some(rule), Some(cx)) =
+                            (rules.get(index).copied(), contexts.get_mut(index))
+                    {
+                        rule.check(node, cx);
                     }
                 }
             }
@@ -137,8 +147,10 @@ impl Engine {
         // Cross-node finalize, then aggregate and sort into the stable total order. A skipped
         // (inactive) rule's `finish` is skipped too, so it stays entirely dormant.
         for (index, cx) in contexts.iter_mut().enumerate() {
-            if active[index] {
-                rules[index].finish(cx);
+            if active.get(index).copied().unwrap_or(false)
+                && let Some(rule) = rules.get(index).copied()
+            {
+                rule.finish(cx);
             }
         }
         let mut diagnostics: Vec<Diagnostic> = Vec::new();

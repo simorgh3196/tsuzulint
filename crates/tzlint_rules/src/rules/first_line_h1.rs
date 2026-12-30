@@ -45,20 +45,24 @@ impl Rule for FirstLineH1 {
             offset += chunk.len();
         }
         let first_idx = if lines.first().is_some_and(|(_, l)| l.trim() == "---") {
-            let Some(close) = lines[1..].iter().position(|(_, l)| l.trim() == "---") else {
+            let Some(close) = lines
+                .get(1..)
+                .and_then(|tail| tail.iter().position(|(_, l)| l.trim() == "---"))
+            else {
                 return; // unterminated frontmatter: nothing to check
             };
-            lines[(close + 2)..]
-                .iter()
-                .position(|(_, l)| !l.trim().is_empty())
-                .map(|i| i + close + 2)
+            lines.get(close + 2..).and_then(|tail| {
+                tail.iter()
+                    .position(|(_, l)| !l.trim().is_empty())
+                    .map(|i| i + close + 2)
+            })
         } else {
             lines.iter().position(|(_, l)| !l.trim().is_empty())
         };
-        let Some(first_idx) = first_idx else {
+        let Some((line_start, line_text)) = first_idx.and_then(|idx| lines.get(idx).copied())
+        else {
             return;
         };
-        let (line_start, line_text) = lines[first_idx];
 
         // The line is an H1 only when a top-level HEADING node of level 1 covers it
         // (setext included, indented-code `#` lines excluded).

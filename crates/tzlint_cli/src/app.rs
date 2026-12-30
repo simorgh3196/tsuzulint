@@ -318,13 +318,17 @@ fn lint(
         let source = match host.read_to_string(path, MAX_FILE) {
             Ok(source) => source,
             Err(e) => {
-                outcomes[idx] = Some(Err((path.clone(), e.to_string())));
+                if let Some(slot) = outcomes.get_mut(idx) {
+                    *slot = Some(Err((path.clone(), e.to_string())));
+                }
                 continue;
             }
         };
         let ext = normalized_ext(extension_of(path));
         let Some(plan) = plans.get(&ext) else {
-            outcomes[idx] = Some(Err((path.clone(), "missing lint plan".to_string())));
+            if let Some(slot) = outcomes.get_mut(idx) {
+                *slot = Some(Err((path.clone(), "missing lint plan".to_string())));
+            }
             continue;
         };
         let key = if let (Some(cache), Some(fp)) = (cache.as_mut(), config_fp.as_ref()) {
@@ -348,11 +352,13 @@ fn lint(
                 &plan.morphology_fingerprint,
             );
             if let Some(diagnostics) = cache.get(&key) {
-                outcomes[idx] = Some(Ok(FileReport {
-                    path: path.clone(),
-                    source,
-                    diagnostics,
-                }));
+                if let Some(slot) = outcomes.get_mut(idx) {
+                    *slot = Some(Ok(FileReport {
+                        path: path.clone(),
+                        source,
+                        diagnostics,
+                    }));
+                }
                 continue;
             }
             Some(key)
@@ -481,14 +487,18 @@ fn lint(
                     if let (Some(cache), Some(key)) = (cache.as_mut(), miss.key) {
                         cache.insert(key, diagnostics.clone());
                     }
-                    outcomes[miss.idx] = Some(Ok(FileReport {
-                        path: miss.path.clone(),
-                        source: miss.source.clone(),
-                        diagnostics,
-                    }));
+                    if let Some(slot) = outcomes.get_mut(miss.idx) {
+                        *slot = Some(Ok(FileReport {
+                            path: miss.path.clone(),
+                            source: miss.source.clone(),
+                            diagnostics,
+                        }));
+                    }
                 }
                 Err(message) => {
-                    outcomes[miss.idx] = Some(Err((miss.path.clone(), message)));
+                    if let Some(slot) = outcomes.get_mut(miss.idx) {
+                        *slot = Some(Err((miss.path.clone(), message)));
+                    }
                 }
             }
         }
