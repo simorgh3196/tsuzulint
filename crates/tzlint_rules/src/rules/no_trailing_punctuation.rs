@@ -1,11 +1,10 @@
 //! `no-trailing-punctuation` (MD026) — flag headings ending in punctuation.
 
-use regex_lite::Regex;
 use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{heading_inner_text, nodes_of_kind};
+use crate::md_util::{heading_inner_text, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "no-trailing-punctuation";
@@ -13,6 +12,45 @@ pub const ID: &str = "no-trailing-punctuation";
 /// Default punctuation: ASCII sentence enders plus their full-width forms (question mark is
 /// allowed by default).
 const DEFAULT_PUNCTUATION: &str = ".,;:!。，；：！";
+
+/// Whether `s` ends with an HTML entity `&(?:[a-zA-Z][a-zA-Z\d]*|#\d+|#x[0-9a-fA-F]+);$`
+/// (the regex is unanchored at the start, so the last `&` begins the candidate suffix).
+fn ends_with_html_entity(s: &str) -> bool {
+    let Some(amp) = s.rfind('&') else {
+        return false;
+    };
+    let Some(body) = s[amp + 1..].strip_suffix(';') else {
+        return false;
+    };
+    if let Some(num) = body.strip_prefix('#') {
+        if let Some(hex) = num.strip_prefix('x') {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+        }
+    } else {
+        let mut bytes = body.bytes();
+        match bytes.next() {
+            Some(first) if first.is_ascii_alphabetic() => bytes.all(|b| b.is_ascii_alphanumeric()),
+            _ => false,
+        }
+    }
+}
+
+/// Whether `s` ends with an emoji shortcode `:[a-zA-Z\d_-]+:$` (unanchored at the start).
+fn ends_with_emoji_shortcode(s: &str) -> bool {
+    let Some(body) = s.strip_suffix(':') else {
+        return false;
+    };
+    let Some(open) = body.rfind(':') else {
+        return false;
+    };
+    let inner = &body[open + 1..];
+    !inner.is_empty()
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 /// Flags headings whose content ends with a configured punctuation character.
 pub struct NoTrailingPunctuation {
@@ -63,17 +101,11 @@ impl Rule for NoTrailingPunctuation {
                 .next_back()
                 .is_some_and(|c| self.punctuation.contains(c))
         };
-        let Ok(entity_re) = Regex::new(r"&(?:[a-zA-Z][a-zA-Z\d]*|#\d+|#x[0-9a-fA-F]+);$") else {
-            return;
-        };
-        let Ok(emoji_re) = Regex::new(r":[a-zA-Z\d_-]+:$") else {
-            return;
-        };
-        for heading in nodes_of_kind(root, NodeKind::HEADING) {
+        for heading in nodes_of_kind_cx(root, NodeKind::HEADING, cx) {
             let inner = heading_inner_text(heading.text());
             if ends_with_punctuation(&inner)
-                && !entity_re.is_match(&inner)
-                && !emoji_re.is_match(&inner)
+                && !ends_with_html_entity(&inner)
+                && !ends_with_emoji_shortcode(&inner)
             {
                 cx.report(
                     heading.span(),
@@ -112,6 +144,20 @@ mod tests {
     fn html_entity_ending_is_exempt() {
         let input = "# Copyright &copy;\n";
         assert!(diagnose(&NoTrailingPunctuation::new(), input).is_empty());
+    }
+
+    #[test]
+    fn entity_and_shortcode_helpers_match_regex_semantics() {
+        assert!(ends_with_html_entity("foo&copy;"));
+        assert!(ends_with_html_entity("&#123;"));
+        assert!(ends_with_html_entity("&#x1aF;"));
+        assert!(!ends_with_html_entity("&;"));
+        assert!(!ends_with_html_entity("&copy"));
+        assert!(!ends_with_html_entity("&#x;"));
+        assert!(ends_with_emoji_shortcode("hello:smile:"));
+        assert!(ends_with_emoji_shortcode("a:b-c_d:"));
+        assert!(!ends_with_emoji_shortcode("::"));
+        assert!(!ends_with_emoji_shortcode(":smile"));
     }
 
     #[test]

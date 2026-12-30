@@ -121,7 +121,9 @@ impl Rule for NoDoubledJoshi {
         // 1. Collect this node's tokens, source-ordered. The `(node, surface.start)` emission order
         //    is a producer contract the builder does not enforce, so sort defensively.
         let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+            tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        }
 
         // 2. Extract particles, skipping OOV guesses, `allow`ed surfaces, and (non-strict) the
         //    idiomatic exceptions の/を/て.
@@ -182,13 +184,20 @@ impl Rule for NoDoubledJoshi {
 
         // 4+5. Group by (sentence index, key). The BTreeMap is deterministic and each group's Vec is
         //      source-ordered because `merged` is sorted by start.
-        let sentence_idx = |start: u32| -> usize {
-            let upto = start.saturating_sub(base) as usize;
-            text.get(..upto)
-                .unwrap_or("")
-                .chars()
-                .filter(|c| self.separator_characters.contains(c))
-                .count()
+        let mut cursor = 0usize;
+        let mut sentence = 0usize;
+        let mut sentence_idx = |start: u32| -> usize {
+            let upto = (start.saturating_sub(base) as usize).min(text.len());
+            while cursor < upto {
+                let Some(ch) = text.get(cursor..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
+                if self.separator_characters.contains(&ch) {
+                    sentence += 1;
+                }
+                cursor += ch.len_utf8();
+            }
+            sentence
         };
         let mut groups: BTreeMap<(usize, &str), Vec<usize>> = BTreeMap::new();
         for (i, particle) in merged.iter().enumerate() {

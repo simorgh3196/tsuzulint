@@ -51,7 +51,9 @@ impl Rule for NoDroppingTheRa {
         };
 
         let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+            tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        }
 
         // A 一段/カ変 verb immediately followed by the auxiliary れる (base form れる) is ら抜き.
         for pair in tokens.windows(2) {

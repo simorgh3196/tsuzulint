@@ -3,7 +3,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{matching_bracket_close, nodes_of_kind};
+use crate::md_util::{matching_bracket_close, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "no-space-in-links";
@@ -46,10 +46,10 @@ impl Rule for NoSpaceInLinks {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        for node in nodes_of_kind(root, NodeKind::LINK)
-            .chain(nodes_of_kind(root, NodeKind::IMAGE))
-            .chain(nodes_of_kind(root, NodeKind::LINK_REFERENCE))
-            .chain(nodes_of_kind(root, NodeKind::IMAGE_REFERENCE))
+        for node in nodes_of_kind_cx(root, NodeKind::LINK, cx)
+            .chain(nodes_of_kind_cx(root, NodeKind::IMAGE, cx))
+            .chain(nodes_of_kind_cx(root, NodeKind::LINK_REFERENCE, cx))
+            .chain(nodes_of_kind_cx(root, NodeKind::IMAGE_REFERENCE, cx))
         {
             let text = node.text();
             // Bare-URL autolinks (`https://…`, `<https://…>`) have no label; skip them.
@@ -73,7 +73,7 @@ impl Rule for NoSpaceInLinks {
                 .rev()
                 .take_while(|b| matches!(b, b' ' | b'\t'))
                 .count();
-            if ws_end > 0 {
+            if ws_end > 0 && ws_start < label.len() {
                 let label_end = label_start + label.len();
                 cx.report(
                     tzlint_ast::Span::new((label_end - ws_end) as u32, label_end as u32),
@@ -123,6 +123,12 @@ mod tests {
             diagnose(&NoSpaceInLinks::new(), "![ alt ][ref]\n\n[ref]: /target\n").len(),
             2
         );
+    }
+
+    #[test]
+    fn whitespace_only_label_reports_once() {
+        let input = "[ ](https://example.com)\n";
+        assert_eq!(diagnose(&NoSpaceInLinks::new(), input).len(), 1);
     }
 
     #[test]

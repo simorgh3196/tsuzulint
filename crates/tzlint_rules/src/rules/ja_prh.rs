@@ -115,12 +115,31 @@ impl Rule for JaPrh {
                 {
                     let off = from + rel;
                     from = off + pattern.len();
-                    // Skip a match that is already the start of the expected spelling (e.g. the
-                    // サーバ inside サーバー) — fixing it would re-introduce the very pattern.
-                    if text
-                        .get(off..)
-                        .is_some_and(|rest| rest.starts_with(term.expected.as_str()))
-                    {
+                    // Skip a match that already lies inside an occurrence of the expected spelling
+                    // (whether as prefix, suffix, or interior substring) — fixing it would
+                    // re-introduce the very pattern and break idempotence.
+                    let mut already_expected = false;
+                    let mut idx = 0usize;
+                    while idx < term.expected.len() {
+                        let Some(pos) = term.expected[idx..].find(pattern.as_str()) else {
+                            break;
+                        };
+                        let pos = idx + pos;
+                        if off >= pos
+                            && text
+                                .get(off - pos..)
+                                .is_some_and(|rest| rest.starts_with(term.expected.as_str()))
+                        {
+                            already_expected = true;
+                            break;
+                        }
+                        idx = pos
+                            + term.expected[pos..]
+                                .chars()
+                                .next()
+                                .map_or(1, char::len_utf8);
+                    }
+                    if already_expected {
                         continue;
                     }
                     let span = tzlint_ast::Span::new(
@@ -317,6 +336,14 @@ mod tests {
         let diags = diagnose(&rule, "このサーバが遅い。\n");
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].fixes[0].replacement, "サーバー");
+    }
+
+    #[test]
+    fn pattern_contained_in_expected_is_idempotent() {
+        let rule = rule_with(json!([{ "expected": "XJavaScript", "pattern": "JavaScript" }]));
+        assert!(diagnose(&rule, "XJavaScript\n").is_empty());
+        let rule = rule_with(json!([{ "expected": "aJavaScriptb", "pattern": "JavaScript" }]));
+        assert!(diagnose(&rule, "aJavaScriptb\n").is_empty());
     }
 
     #[test]

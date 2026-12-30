@@ -130,8 +130,8 @@ fn is_japanese(c: char) -> bool {
         'ぁ'..='ん' | 'ァ'..='ヶ' | 'ー' |
         // Japanese punctuation used in prose
         '。' | '、' | '・' | '−' |
-        // Halfwidth and Fullwidth Forms (includes full-width ASCII, half-width Kana)
-        '\u{FF00}'..='\u{FFEF}'
+        // Half-width Katakana block only (excludes full-width Latin ａ..ｚ / Ａ..Ｚ)
+        '\u{FF61}'..='\u{FF9F}'
     )
 }
 
@@ -294,6 +294,12 @@ mod tests {
         // English word — neighbours are ASCII, not Japanese
         assert!(diagnose(&rule(), "API\n").is_empty());
         assert!(diagnose(&rule(), "hello world\n").is_empty());
+    }
+
+    #[test]
+    fn fullwidth_latin_run_is_not_flagged() {
+        // Full-width Latin letters are not "Japanese neighbors", so a run of them is clean.
+        assert!(diagnose(&rule(), "日本語ａｂｃです。\n").is_empty());
     }
 
     #[test]

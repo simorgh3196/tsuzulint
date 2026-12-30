@@ -88,7 +88,7 @@ impl Rule for MaxTen {
         for (i, c) in text.char_indices() {
             if c == self.touten {
                 ten_count += 1;
-            } else if c == self.kuten {
+            } else if c == self.kuten || matches!(c, '!' | '?' | '！' | '？' | '\n') {
                 if ten_count > self.max {
                     let end = i + c.len_utf8(); // include the terminating 。
                     cx.report(
@@ -134,6 +134,13 @@ mod tests {
         assert!(diagnose(&MaxTen::new(), "あ、い、う。\n").is_empty());
         // Exactly max passes (strict >).
         assert!(diagnose(&MaxTen::new(), "あ、い、う、え。\n").is_empty());
+    }
+
+    #[test]
+    fn sentence_splits_on_exclamation_question_and_newline() {
+        assert!(diagnose(&MaxTen::new(), "あ、い、う！え、お、か。\n").is_empty());
+        assert!(diagnose(&MaxTen::new(), "あ、い、う？え、お、か。\n").is_empty());
+        assert!(diagnose(&MaxTen::new(), "あ、い、う\nえ、お、か。\n").is_empty());
     }
 
     #[test]

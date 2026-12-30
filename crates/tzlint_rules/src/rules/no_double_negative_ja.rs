@@ -59,15 +59,25 @@ impl Rule for NoDoubleNegativeJa {
         let text = node.text();
 
         let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+            tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        }
 
-        let sentence_idx = |start: u32| -> usize {
-            let upto = start.saturating_sub(base) as usize;
-            text.get(..upto)
-                .unwrap_or("")
-                .chars()
-                .filter(|c| TERMINATORS.contains(c))
-                .count()
+        // Single linear sweep over the block: count terminators before each token's offset.
+        let mut cursor = 0usize;
+        let mut sentence = 0usize;
+        let mut sentence_idx = |start: u32| -> usize {
+            let upto = (start.saturating_sub(base) as usize).min(text.len());
+            while cursor < upto {
+                let Some(ch) = text.get(cursor..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
+                if TERMINATORS.contains(&ch) {
+                    sentence += 1;
+                }
+                cursor += ch.len_utf8();
+            }
+            sentence
         };
 
         // Within each sentence, the closing 「は」+ negative is a double negative when an earlier

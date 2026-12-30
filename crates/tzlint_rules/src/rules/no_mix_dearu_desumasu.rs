@@ -163,17 +163,27 @@ fn classify_block<'ast>(
     let base = node.span().start;
     let text = node.text();
     let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-    // The `(node, surface.start)` emission order is a producer contract, not enforced — sort.
-    tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+    // The `(node, surface.start)` emission order is a producer contract, not enforced — sort
+    // only when needed.
+    if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+    }
 
-    // Sentence index of a byte offset = the number of terminators before it within the block.
-    let sentence_idx = |start: u32| -> usize {
-        let upto = start.saturating_sub(base) as usize;
-        text.get(..upto)
-            .unwrap_or("")
-            .chars()
-            .filter(|c| TERMINATORS.contains(c))
-            .count()
+    // Single linear sweep: sentence index of a byte offset = terminators before it in the block.
+    let mut cursor = 0usize;
+    let mut sentence = 0usize;
+    let mut sentence_idx = |start: u32| -> usize {
+        let upto = (start.saturating_sub(base) as usize).min(text.len());
+        while cursor < upto {
+            let Some(ch) = text.get(cursor..).and_then(|s| s.chars().next()) else {
+                break;
+            };
+            if TERMINATORS.contains(&ch) {
+                sentence += 1;
+            }
+            cursor += ch.len_utf8();
+        }
+        sentence
     };
 
     // Group source-ordered tokens by sentence, then classify each sentence's final predicate.
