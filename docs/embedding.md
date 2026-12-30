@@ -112,8 +112,9 @@ CI enforces parity in `crates/tzlint_cli/src/app.rs` with:
 - `lsp_matches_cli_diagnostics_and_fix_for_csv_fixture`
 - `lsp_command_runs_protocol_over_injected_streams`
 
-These tests verify that `tzlint lint` / `tzlint fix` and `tzlint lsp` agree on diagnostic
-rule IDs, severities, ranges, ordering, and autofix output.
+These tests verify that `tzlint lint` and `tzlint lsp` agree on diagnostic rule IDs,
+severities, ranges, and ordering, and that `source.fixAll.tzlint` matches `tzlint_core::fix`
+directly (note that CLI `tzlint fix` end-to-end parity is not asserted by these tests).
 
 ### Minimal editor setup
 
@@ -150,6 +151,7 @@ vim.api.nvim_create_autocmd("FileType", {
       name = "tzlint",
       cmd = { "tzlint", "lsp" },
       root_dir = root,
+      cmd_cwd = root,
       capabilities = capabilities,
     })
   end,
