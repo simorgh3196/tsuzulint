@@ -34,19 +34,20 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use tzlint_abi::wire::{ArchivedWireApplicability, ArchivedWireSeverity};
+use tzlint_abi::wire::{ArchivedWireApplicability, ArchivedWireDiagnostic, ArchivedWireSeverity};
 use tzlint_abi::{
     AST_CORE_MAJOR, AlignedVec, BoundaryError, DIR_PAYLOAD_ALIGN, DirError, EXPORT_ABI_VERSION,
     EXPORT_ALLOC, EXPORT_FREE, EXPORT_LINT, EXPORT_META, IFACE_AST_CORE, IFACE_MORPHOLOGY,
     IFACE_RULE_OPTIONS, InterfaceDirectoryBuilder, InterfaceRequirement, MORPHOLOGY_MAJOR,
-    RULE_OPTIONS_MAJOR, read_untrusted_meta, read_untrusted_response, unpack_ptr_len,
+    RULE_OPTIONS_MAJOR, read_untrusted_ast, read_untrusted_meta, read_untrusted_response,
+    unpack_ptr_len,
 };
-use tzlint_ast::NodeKind;
 use tzlint_ast::morphology::Lang;
+use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Applicability, Diagnostic, Fix, RuleId, RuleMeta, Severity};
 use wasmtime::{
     Config, Engine, Instance, InstanceAllocationStrategy, InstancePre, Linker, Memory, Module,
@@ -71,6 +72,8 @@ pub const DEFAULT_POOL_INSTANCES: u32 = 32;
 
 const WASM_PAGE_BYTES: u64 = 64 * 1024;
 const POOL_MEMORY_GUARD_BYTES: u64 = 64 * 1024;
+/// Interval at which the shared epoch ticker advances the engine epoch for timeout stores.
+const EPOCH_TICK: Duration = Duration::from_millis(10);
 
 /// Resource limits applied to every guest store (both load and lint passes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +149,8 @@ pub enum PluginHostError {
         /// ABI version reported by the plugin.
         found: u32,
     },
-    /// The plugin requires an unknown interface or an unsupported major version.
+    /// The plugin requires an unknown interface, an unsupported major version, or an
+    /// incompatible metadata combination.
     IncompatibleInterface {
         /// Interface name declared by the plugin.
         name: String,
@@ -154,6 +158,8 @@ pub enum PluginHostError {
         major: u16,
         /// Minor version declared by the plugin.
         minor: u16,
+        /// Why the declared requirement is incompatible with the host.
+        reason: &'static str,
     },
     /// A call into the guest trapped (e.g. `unreachable`, out-of-bounds access, or resource
     /// exhaustion).
@@ -188,6 +194,8 @@ pub enum PluginHostError {
     Boundary(BoundaryError),
     /// The plugin returned a structured lint response with a plugin-level error message.
     PluginReportedError(String),
+    /// The plugin returned a diagnostic whose rule id or span violates the host contract.
+    InvalidDiagnostic(String),
     /// The guest exhausted its configured fuel budget.
     FuelExhausted {
         /// Configured fuel limit.
@@ -217,9 +225,14 @@ impl fmt::Display for PluginHostError {
                 f,
                 "plugin ABI version mismatch: expected {expected}, found {found}"
             ),
-            Self::IncompatibleInterface { name, major, minor } => write!(
+            Self::IncompatibleInterface {
+                name,
+                major,
+                minor,
+                reason,
+            } => write!(
                 f,
-                "plugin requires unsupported interface '{name}' version {major}.{minor}"
+                "plugin interface '{name}' version {major}.{minor} is incompatible: {reason}"
             ),
             Self::GuestTrap(error) => write!(f, "guest call trapped: {error}"),
             Self::GuestAllocFailed { requested } => write!(
@@ -241,6 +254,9 @@ impl fmt::Display for PluginHostError {
             Self::Boundary(error) => write!(f, "plugin boundary error: {error}"),
             Self::PluginReportedError(message) => {
                 write!(f, "plugin reported error: {message}")
+            }
+            Self::InvalidDiagnostic(message) => {
+                write!(f, "plugin returned an invalid diagnostic: {message}")
             }
             Self::FuelExhausted { limit } => {
                 write!(f, "guest exhausted its fuel limit of {limit}")
@@ -270,6 +286,7 @@ impl std::error::Error for PluginHostError {
             | Self::InvalidGuestSlice { .. }
             | Self::PayloadTooLarge { .. }
             | Self::PluginReportedError(_)
+            | Self::InvalidDiagnostic(_)
             | Self::FuelExhausted { .. }
             | Self::Timeout { .. }
             | Self::MemoryLimitExceeded { .. } => None,
@@ -367,6 +384,8 @@ struct CompiledPluginInner {
     limits: SandboxLimits,
     allocator_mode: AllocatorMode,
     pool: PoolConfig,
+    epoch_ticker: Arc<EpochTicker>,
+    pool_semaphore: Option<Arc<PoolSemaphore>>,
 }
 
 impl CompiledPlugin {
@@ -468,7 +487,18 @@ impl CompiledPlugin {
                 .instantiate_pre(&module)
                 .map_err(|error| map_instantiate_error(error, &limits))?,
         );
-        let metadata = load_metadata(&engine, &instance_pre, limits)?;
+        let epoch_ticker = EpochTicker::new(engine.clone());
+        let pool_semaphore = match allocator_mode {
+            AllocatorMode::Pooling => Some(PoolSemaphore::new(pool.max_instances.max(1))),
+            AllocatorMode::OnDemand => None,
+        };
+        let metadata = load_metadata(
+            &engine,
+            &instance_pre,
+            limits,
+            &epoch_ticker,
+            pool_semaphore.as_ref(),
+        )?;
         Ok(Self {
             inner: Arc::new(CompiledPluginInner {
                 engine,
@@ -478,6 +508,8 @@ impl CompiledPlugin {
                 limits,
                 allocator_mode,
                 pool,
+                epoch_ticker,
+                pool_semaphore,
             }),
         })
     }
@@ -526,8 +558,10 @@ impl CompiledPlugin {
     ///
     /// Builds the interface directory, instantiates a fresh guest from the pre-linked module
     /// through the pooling allocator, hands the directory over through the guest allocator, and
-    /// decodes the checked response. Guest buffers are freed best-effort even when the lint call
-    /// fails. Returned diagnostics are sorted stably by [`Diagnostic::sort_key`].
+    /// decodes the checked response. On success the response bytes are copied out before the
+    /// guest buffers are freed best-effort; a trapping lint call drops the store without
+    /// re-entering the guest. Returned diagnostics are validated against the plugin rule id and
+    /// host AST spans, then sorted stably by [`Diagnostic::sort_key`].
     ///
     /// # Errors
     ///
@@ -536,10 +570,12 @@ impl CompiledPlugin {
     /// cannot be prepared, [`PluginHostError::GuestAllocFailed`] /
     /// [`PluginHostError::InvalidGuestSlice`] / [`PluginHostError::PayloadTooLarge`] for invalid
     /// guest buffers, [`PluginHostError::GuestTrap`] for a trapping guest call,
-    /// [`PluginHostError::Boundary`] for malformed output, and
-    /// [`PluginHostError::PluginReportedError`] when the guest returns a structured error, and
-    /// the sandbox faults [`PluginHostError::FuelExhausted`], [`PluginHostError::Timeout`], and
-    /// [`PluginHostError::MemoryLimitExceeded`] when a limit is hit.
+    /// [`PluginHostError::Boundary`] for malformed output,
+    /// [`PluginHostError::PluginReportedError`] when the guest returns a structured error,
+    /// [`PluginHostError::InvalidDiagnostic`] when a diagnostic has a spoofed rule id or an
+    /// invalid span, and the sandbox faults [`PluginHostError::FuelExhausted`],
+    /// [`PluginHostError::Timeout`], and [`PluginHostError::MemoryLimitExceeded`] when a limit
+    /// is hit.
     pub fn lint(
         &self,
         ast_archive: &[u8],
@@ -572,8 +608,14 @@ impl CompiledPlugin {
             })?;
 
         let inner = &self.inner;
+        // Hold a pooling slot until the store is dropped; the permit is declared before the
+        // store so reverse drop order drops the store first.
+        let _pool_permit = inner
+            .pool_semaphore
+            .as_ref()
+            .map(|semaphore| semaphore.acquire());
         let mut store = create_store(&inner.engine, inner.limits)?;
-        let _watchdog = EpochWatchdog::new(&inner.engine, inner.limits.timeout)?;
+        let _epoch_guard = inner.acquire_epoch_guard(&mut store)?;
         let instance = inner
             .instance_pre
             .instantiate(&mut store)
@@ -600,15 +642,17 @@ impl CompiledPlugin {
         let lint_result = exports
             .lint
             .call(&mut store, (directory_ptr, directory_len));
-        // Release the request buffer regardless of the lint outcome; a free failure must not mask
-        // the real result.
-        let _ = exports
-            .free
-            .call(&mut store, (directory_ptr, directory_len));
-        let packed_response = lint_result.map_err(|error| map_guest_error(error, &inner.limits))?;
+        let packed_response = match lint_result {
+            Ok(packed) => packed,
+            Err(error) => {
+                // Do not re-enter a potentially trapped or corrupted guest; the store is
+                // dropped immediately after this error is returned.
+                return Err(map_guest_error(error, &inner.limits));
+            }
+        };
 
         let (response_ptr, response_len) = unpack_ptr_len(packed_response);
-        read_guest_buffer_into(
+        let read_result = read_guest_buffer_into(
             &store,
             &exports.memory,
             response_ptr,
@@ -616,15 +660,25 @@ impl CompiledPlugin {
             "response",
             inner.limits.max_response_bytes,
             response_buffer,
-        )?;
-        // Release the response buffer once the host has copied it out of linear memory.
+        );
+        // Copy the response out of linear memory before best-effort freeing either guest buffer.
         let _ = exports.free.call(&mut store, (response_ptr, response_len));
+        let _ = exports
+            .free
+            .call(&mut store, (directory_ptr, directory_len));
+        read_result?;
 
         let response = read_untrusted_response(response_buffer.as_slice())?;
         if let Some(error) = response.error.as_ref() {
             return Err(PluginHostError::PluginReportedError(
                 error.as_str().to_owned(),
             ));
+        }
+        if !response.diagnostics.is_empty() {
+            let ast = read_untrusted_ast(ast_archive)?;
+            for diagnostic in response.diagnostics.iter() {
+                validate_diagnostic(diagnostic, inner.metadata.rule_id.as_str(), ast.text())?;
+            }
         }
         let mut diagnostics: Vec<Diagnostic> =
             response.diagnostics.iter().map(decode_diagnostic).collect();
@@ -642,6 +696,15 @@ impl CompiledPlugin {
 pub struct PluginWorker {
     plugin: CompiledPlugin,
     response_buffer: AlignedVec,
+}
+
+impl CompiledPluginInner {
+    fn acquire_epoch_guard(
+        &self,
+        store: &mut Store<HostState>,
+    ) -> Result<Option<EpochGuard>, PluginHostError> {
+        acquire_epoch_guard(&self.epoch_ticker, self.limits.timeout, store)
+    }
 }
 
 impl PluginWorker {
@@ -758,9 +821,12 @@ fn load_metadata(
     engine: &Engine,
     instance_pre: &InstancePre<HostState>,
     limits: SandboxLimits,
+    epoch_ticker: &Arc<EpochTicker>,
+    pool_semaphore: Option<&Arc<PoolSemaphore>>,
 ) -> Result<PluginMetadata, PluginHostError> {
+    let _pool_permit = pool_semaphore.map(|semaphore| semaphore.acquire());
     let mut store = create_store(engine, limits)?;
-    let _watchdog = EpochWatchdog::new(engine, limits.timeout)?;
+    let _epoch_guard = acquire_epoch_guard(epoch_ticker, limits.timeout, &mut store)?;
     let instance = instance_pre
         .instantiate(&mut store)
         .map_err(|error| map_instantiate_error(error, &limits))?;
@@ -822,7 +888,6 @@ fn create_store(
     store.set_fuel(limits.max_fuel).map_err(|error| {
         PluginHostError::Instantiate(format!("failed to configure guest fuel: {error}"))
     })?;
-    store.set_epoch_deadline(1);
     Ok(store)
 }
 
@@ -882,97 +947,206 @@ fn map_instantiate_error(error: wasmtime::Error, limits: &SandboxLimits) -> Plug
     PluginHostError::Instantiate(error.to_string())
 }
 
-struct WatchdogState {
-    cancelled: Mutex<bool>,
-    wake: Condvar,
+fn acquire_epoch_guard(
+    ticker: &Arc<EpochTicker>,
+    timeout: Option<Duration>,
+    store: &mut Store<HostState>,
+) -> Result<Option<EpochGuard>, PluginHostError> {
+    let Some(timeout) = timeout else {
+        store.set_epoch_deadline(u64::MAX);
+        return Ok(None);
+    };
+    let guard = ticker.acquire()?;
+    store.set_epoch_deadline(epoch_deadline(timeout));
+    Ok(Some(guard))
 }
 
-/// RAII epoch watchdog: cancels and joins its helper thread on drop so no thread leaks.
-struct EpochWatchdog {
-    state: Option<Arc<WatchdogState>>,
+/// Convert a wall-clock timeout into per-store epoch deadline ticks.
+fn epoch_deadline(timeout: Duration) -> u64 {
+    let tick_nanos = EPOCH_TICK.as_nanos();
+    let ticks = timeout
+        .as_nanos()
+        .div_ceil(tick_nanos)
+        .max(1)
+        .saturating_add(1);
+    u64::try_from(ticks).unwrap_or(u64::MAX)
+}
+
+struct TickerState {
+    active: usize,
+    generation: u64,
     handle: Option<JoinHandle<()>>,
 }
 
-impl EpochWatchdog {
-    fn new(engine: &Engine, timeout: Option<Duration>) -> Result<Self, PluginHostError> {
-        let Some(timeout) = timeout else {
-            return Ok(Self {
-                state: None,
+/// Shared per-engine epoch ticker: one background thread advances the engine epoch every
+/// [`EPOCH_TICK`] while at least one timed store is active, and exits when the last guard drops.
+struct EpochTicker {
+    engine: Engine,
+    state: Mutex<TickerState>,
+    wake: Condvar,
+}
+
+impl EpochTicker {
+    fn new(engine: Engine) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            state: Mutex::new(TickerState {
+                active: 0,
+                generation: 0,
                 handle: None,
-            });
-        };
-        let state = Arc::new(WatchdogState {
-            cancelled: Mutex::new(false),
+            }),
             wake: Condvar::new(),
-        });
-        let worker_state = Arc::clone(&state);
-        let engine = engine.clone();
-        let handle = thread::Builder::new()
-            .name(String::from("tzlint-epoch-watchdog"))
-            .spawn(move || run_watchdog(&engine, &worker_state, timeout))
-            .map_err(|error| {
-                PluginHostError::Instantiate(format!(
-                    "failed to spawn epoch watchdog thread: {error}"
-                ))
-            })?;
-        Ok(Self {
-            state: Some(state),
-            handle: Some(handle),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> Result<EpochGuard, PluginHostError> {
+        let mut state = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.active = state.active.saturating_add(1);
+        if state.active == 1 {
+            state.generation = state.generation.wrapping_add(1);
+            let generation = state.generation;
+            let weak = Arc::downgrade(self);
+            let engine = self.engine.clone();
+            match thread::Builder::new()
+                .name(String::from("tzlint-epoch-ticker"))
+                .spawn(move || run_epoch_ticker(weak, engine, generation))
+            {
+                Ok(handle) => state.handle = Some(handle),
+                Err(error) => {
+                    state.active = state.active.saturating_sub(1);
+                    return Err(PluginHostError::Instantiate(format!(
+                        "failed to spawn epoch ticker thread: {error}"
+                    )));
+                }
+            }
+        }
+        Ok(EpochGuard {
+            ticker: Arc::clone(self),
         })
     }
 }
 
-impl Drop for EpochWatchdog {
+impl Drop for EpochTicker {
     fn drop(&mut self) {
-        let Some(state) = self.state.take() else {
-            return;
-        };
-        {
-            let mut cancelled = match state.cancelled.lock() {
+        let handle = {
+            let mut state = match self.state.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            *cancelled = true;
-            state.wake.notify_all();
-        }
-        if let Some(handle) = self.handle.take() {
+            state.active = 0;
+            self.wake.notify_all();
+            state.handle.take()
+        };
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
     }
 }
 
-fn run_watchdog(engine: &Engine, state: &WatchdogState, timeout: Duration) {
-    let mut cancelled = match state.cancelled.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let mut timed_out = false;
-    if !*cancelled {
-        let started = Instant::now();
-        loop {
-            let elapsed = started.elapsed();
-            if elapsed >= timeout {
-                timed_out = true;
-                break;
-            }
-            let remaining = timeout.saturating_sub(elapsed);
-            let (guard, wait) = match state.wake.wait_timeout(cancelled, remaining) {
-                Ok(pair) => pair,
+/// RAII guard for one active timed store; dropping it decrements the shared active count and
+/// joins the ticker thread once the last guard exits.
+struct EpochGuard {
+    ticker: Arc<EpochTicker>,
+}
+
+impl Drop for EpochGuard {
+    fn drop(&mut self) {
+        let handle = {
+            let mut state = match self.ticker.state.lock() {
+                Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            cancelled = guard;
-            if *cancelled {
-                break;
+            state.active = state.active.saturating_sub(1);
+            if state.active == 0 {
+                self.ticker.wake.notify_all();
+                state.handle.take()
+            } else {
+                None
             }
-            if wait.timed_out() {
-                timed_out = true;
-                break;
-            }
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
         }
     }
-    drop(cancelled);
-    if timed_out {
+}
+
+fn run_epoch_ticker(ticker: Weak<EpochTicker>, engine: Engine, generation: u64) {
+    loop {
+        let Some(ticker) = ticker.upgrade() else {
+            return;
+        };
+        let mut state = match ticker.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.generation != generation || state.active == 0 {
+            return;
+        }
+        let (next_state, wait) = match ticker.wake.wait_timeout(state, EPOCH_TICK) {
+            Ok(pair) => pair,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state = next_state;
+        if state.generation != generation || state.active == 0 {
+            return;
+        }
+        if !wait.timed_out() {
+            continue;
+        }
+        drop(state);
+        drop(ticker);
         engine.increment_epoch();
+    }
+}
+
+/// Counting semaphore bounding concurrent pooled instantiations to the pool's slot count.
+struct PoolSemaphore {
+    available: Mutex<u32>,
+    wake: Condvar,
+}
+
+impl PoolSemaphore {
+    fn new(permits: u32) -> Arc<Self> {
+        Arc::new(Self {
+            available: Mutex::new(permits.max(1)),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> PoolPermit {
+        let mut available = match self.available.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while *available == 0 {
+            available = match self.wake.wait(available) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        *available = available.saturating_sub(1);
+        PoolPermit {
+            semaphore: Arc::clone(self),
+        }
+    }
+}
+
+/// RAII permit for one pooled instantiation slot.
+struct PoolPermit {
+    semaphore: Arc<PoolSemaphore>,
+}
+
+impl Drop for PoolPermit {
+    fn drop(&mut self) {
+        let mut available = match self.semaphore.available.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *available = available.saturating_add(1);
+        self.semaphore.wake.notify_one();
     }
 }
 
@@ -1140,6 +1314,7 @@ fn decode_metadata(
                     name: requirement.name.clone(),
                     major: requirement.major,
                     minor: requirement.minor,
+                    reason: "unknown interface",
                 });
             }
         };
@@ -1148,6 +1323,7 @@ fn decode_metadata(
                 name: requirement.name.clone(),
                 major: requirement.major,
                 minor: requirement.minor,
+                reason: "unsupported major version",
             });
         }
     }
@@ -1158,6 +1334,25 @@ fn decode_metadata(
             Applicability::Languages(languages.iter().map(|language| language.get()).collect())
         }
     };
+    let has_declared_languages = match &applicability {
+        Applicability::Neutral => false,
+        Applicability::Languages(languages) => !languages.is_empty(),
+    };
+    let morphology_without_languages = if has_declared_languages {
+        None
+    } else {
+        requires_interfaces
+            .iter()
+            .find(|requirement| requirement.name == IFACE_MORPHOLOGY)
+    };
+    if let Some(morphology) = morphology_without_languages {
+        return Err(PluginHostError::IncompatibleInterface {
+            name: morphology.name.clone(),
+            major: morphology.major,
+            minor: morphology.minor,
+            reason: "morphology requires explicit non-empty language applicability",
+        });
+    }
     let node_kinds = archived.node_kinds.iter().map(|kind| kind.get()).collect();
     let default_severity = decode_severity(&archived.default_severity);
     Ok(PluginMetadata {
@@ -1171,7 +1366,52 @@ fn decode_metadata(
     })
 }
 
-fn decode_diagnostic(archived: &tzlint_abi::wire::ArchivedWireDiagnostic) -> Diagnostic {
+fn validate_diagnostic(
+    archived: &ArchivedWireDiagnostic,
+    expected_rule_id: &str,
+    text: &str,
+) -> Result<(), PluginHostError> {
+    let rule_id = archived.rule_id.as_str();
+    if rule_id.is_empty() || rule_id != expected_rule_id {
+        return Err(PluginHostError::InvalidDiagnostic(format!(
+            "diagnostic rule_id '{rule_id}' does not match plugin rule_id '{expected_rule_id}'"
+        )));
+    }
+    validate_span(archived.span.get(), text, expected_rule_id, "span")?;
+    for fix in archived.fixes.iter() {
+        validate_span(fix.span.get(), text, expected_rule_id, "fix span")?;
+    }
+    Ok(())
+}
+
+fn validate_span(
+    span: Span,
+    text: &str,
+    expected_rule_id: &str,
+    kind: &str,
+) -> Result<(), PluginHostError> {
+    let start = span.start as usize;
+    let end = span.end as usize;
+    if start > end {
+        return Err(PluginHostError::InvalidDiagnostic(format!(
+            "diagnostic {kind} {start}..{end} for rule '{expected_rule_id}' is inverted"
+        )));
+    }
+    if end > text.len() {
+        return Err(PluginHostError::InvalidDiagnostic(format!(
+            "diagnostic {kind} {start}..{end} for rule '{expected_rule_id}' exceeds text length {}",
+            text.len()
+        )));
+    }
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return Err(PluginHostError::InvalidDiagnostic(format!(
+            "diagnostic {kind} {start}..{end} for rule '{expected_rule_id}' is not on UTF-8 boundaries"
+        )));
+    }
+    Ok(())
+}
+
+fn decode_diagnostic(archived: &ArchivedWireDiagnostic) -> Diagnostic {
     let fixes = archived
         .fixes
         .iter()

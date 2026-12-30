@@ -372,9 +372,6 @@ impl<'a> InterfaceDirView<'a> {
             if reserved != 0 {
                 return Err(DirError::NonZeroReserved);
             }
-            if entries.iter().any(|entry| entry.name == name) {
-                return Err(DirError::DuplicateName);
-            }
             if !(off as usize).is_multiple_of(DIR_PAYLOAD_ALIGN) {
                 return Err(DirError::UnalignedPayload(off));
             }
@@ -396,6 +393,12 @@ impl<'a> InterfaceDirView<'a> {
                 reserved,
             });
             ranges.push((start, end));
+        }
+
+        let mut names: Vec<&str> = entries.iter().map(|entry| entry.name).collect();
+        names.sort_unstable();
+        if names.windows(2).any(|pair| pair.first() == pair.get(1)) {
+            return Err(DirError::DuplicateName);
         }
 
         ranges.sort_unstable();
