@@ -347,7 +347,8 @@ impl PluginRuleMetadata {
             self.rule_id.clone(),
             self.default_severity,
             self.node_kinds.clone(),
-        );
+        )
+        .with_default_enabled(self.default_enabled);
         let languages: &[Lang] = match &self.applicability {
             Applicability::Neutral => &[],
             Applicability::Languages(languages) => languages.as_slice(),
@@ -636,10 +637,17 @@ impl CompiledPlugin {
             return Ok(Vec::new());
         }
         let inner = &self.inner;
+        let mut seen_active = HashSet::with_capacity(active_rules.len());
         for config in active_rules {
             if inner.metadata.rule(config.rule_id.as_str()).is_none() {
                 return Err(PluginHostError::InvalidDiagnostic(format!(
                     "active rule '{}' is not declared by plugin",
+                    config.rule_id
+                )));
+            }
+            if !seen_active.insert(config.rule_id.as_str()) {
+                return Err(PluginHostError::InvalidDiagnostic(format!(
+                    "duplicate active rule '{}' in run configuration",
                     config.rule_id
                 )));
             }
@@ -707,7 +715,10 @@ impl CompiledPlugin {
         };
 
         let (response_ptr, response_len) = unpack_ptr_len(packed_response);
-        let read_result = read_guest_buffer_into(
+        // Validate and copy the response out of linear memory before calling `tzlint_free`.
+        // On read failure, drop the store immediately without passing an unvalidated slice
+        // back into guest code.
+        read_guest_buffer_into(
             &store,
             &exports.memory,
             response_ptr,
@@ -715,13 +726,21 @@ impl CompiledPlugin {
             "response",
             inner.limits.max_response_bytes,
             response_buffer,
-        );
-        // Copy the response out of linear memory before best-effort freeing either guest buffer.
-        let _ = exports.free.call(&mut store, (response_ptr, response_len));
-        let _ = exports
-            .free
-            .call(&mut store, (directory_ptr, directory_len));
-        read_result?;
+        )?;
+        free_guest_buffer(
+            &exports.free,
+            &mut store,
+            response_ptr,
+            response_len,
+            &inner.limits,
+        )?;
+        free_guest_buffer(
+            &exports.free,
+            &mut store,
+            directory_ptr,
+            directory_len,
+            &inner.limits,
+        )?;
 
         let response_view = InterfaceDirView::parse(response_buffer.as_slice())?;
         let response = response_view.lint_response_checked()?;
@@ -933,7 +952,7 @@ fn load_metadata(
         "metadata",
         limits.max_meta_bytes,
     )?;
-    let _ = exports.free.call(&mut store, (meta_ptr, meta_len));
+    free_guest_buffer(&exports.free, &mut store, meta_ptr, meta_len, &limits)?;
 
     let view = InterfaceDirView::parse(meta_bytes.as_slice())?;
     let archived = view.plugin_meta_checked()?;
@@ -1305,6 +1324,27 @@ fn validate_allocated_slice(
         });
     }
     Ok(())
+}
+
+/// Call `tzlint_free` on a validated guest buffer, propagating sandbox resource-limit traps
+/// (`FuelExhausted`, `Timeout`, `MemoryLimitExceeded`) while remaining best-effort for other
+/// errors because the store is dropped immediately afterwards.
+fn free_guest_buffer(
+    free: &TypedFunc<(u32, u32), ()>,
+    store: &mut Store<HostState>,
+    ptr: u32,
+    len: u32,
+    limits: &SandboxLimits,
+) -> Result<(), PluginHostError> {
+    match free.call(store, (ptr, len)) {
+        Ok(()) => Ok(()),
+        Err(error) => match map_guest_error(error, limits) {
+            err @ (PluginHostError::FuelExhausted { .. }
+            | PluginHostError::Timeout { .. }
+            | PluginHostError::MemoryLimitExceeded { .. }) => Err(err),
+            _ => Ok(()),
+        },
+    }
 }
 
 fn read_guest_buffer(

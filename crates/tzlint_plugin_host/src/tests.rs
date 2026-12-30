@@ -520,6 +520,7 @@ fn to_rule_meta_replays_language_scoping_and_morphology() {
         applicability: Applicability::Languages(vec![Lang::JA, Lang::KO]),
     };
     let rule_meta = rule_metadata.to_rule_meta();
+    assert!(rule_meta.is_default_enabled());
     assert!(rule_meta.needs_morphology());
     assert_eq!(rule_meta.required_lang(), Some(Lang::JA));
     assert_eq!(
@@ -545,6 +546,7 @@ fn to_rule_meta_replays_language_scoping_and_morphology() {
     };
     assert!(!language_only.needs_morphology());
     let rule_meta = language_only.to_rule_meta();
+    assert!(!rule_meta.is_default_enabled());
     assert!(!rule_meta.needs_morphology());
     assert_eq!(rule_meta.required_lang(), None);
     assert_eq!(
@@ -1762,5 +1764,72 @@ fn active_rule_severity_overrides_guest_diagnostic_severity() {
         diagnostics
             .iter()
             .all(|diagnostic| diagnostic.severity == Severity::Error)
+    );
+}
+
+#[test]
+fn duplicate_active_rules_are_rejected_before_guest_call() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.lint = LintBehavior::Trap;
+    let plugin = compiled(&spec).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let duplicate = vec![
+        ActiveRuleConfig {
+            rule_id: String::from("acme/no-foo"),
+            severity: WireSeverity::Warning,
+            options_json: None,
+        },
+        ActiveRuleConfig {
+            rule_id: String::from("acme/no-foo"),
+            severity: WireSeverity::Error,
+            options_json: None,
+        },
+    ];
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, &duplicate)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, PluginHostError::InvalidDiagnostic(ref msg) if msg.contains("duplicate")),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn fuel_exhaustion_in_tzlint_free_is_propagated() {
+    let spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    let wat_meta = build_wat(&spec).replace(
+        "(func (export \"tzlint_free\") (param i32 i32))",
+        "(func (export \"tzlint_free\") (param i32 i32) (loop $spin (br $spin)))",
+    );
+    let limits = SandboxLimits {
+        max_fuel: 50_000,
+        ..SandboxLimits::default()
+    };
+    let error = CompiledPlugin::from_bytes_with_limits(wat_meta.as_bytes(), limits)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, PluginHostError::FuelExhausted { .. }),
+        "expected FuelExhausted from tzlint_free during metadata load, got {error:?}"
+    );
+
+    // Also verify `tzlint_free` spinning only during `lint` (after returning a valid response
+    // buffer at RESPONSE_PTR) propagates `FuelExhausted` instead of succeeding.
+    let wat_lint = build_wat(&spec).replace(
+        "(func (export \"tzlint_free\") (param i32 i32))",
+        &format!(
+            "(func (export \"tzlint_free\") (param $ptr i32) (param $len i32) (if (i32.eq (local.get $ptr) (i32.const {RESPONSE_PTR})) (then (loop $spin (br $spin)))))"
+        ),
+    );
+    let plugin = CompiledPlugin::from_bytes_with_limits(wat_lint.as_bytes(), limits).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let lint_error = plugin
+        .lint(ast_archive.as_slice(), None, &active_rules_foo())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(lint_error, PluginHostError::FuelExhausted { .. }),
+        "expected FuelExhausted from tzlint_free during lint, got {lint_error:?}"
     );
 }

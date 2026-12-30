@@ -226,10 +226,12 @@ tzlint_pdk::export_plugin_pack!(
     version = "0.1.0",
     rules = [
         {
+            id = RULE_ID,
             rule_with_options = NoForbiddenWord::from_options,
             description = "Reports `FIXME` occurrences with a `FIXED` replacement.",
         },
         {
+            id = TRIPLE_BANG_RULE_ID,
             rule = NoTripleBang::new(),
             description = "Reports `!!!` occurrences with a `!` replacement.",
             default_enabled = false,

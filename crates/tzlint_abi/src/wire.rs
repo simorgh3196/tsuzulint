@@ -128,6 +128,7 @@ pub struct LintResponseV1 {
 }
 
 /// Errors from encoding or checked decoding of an ABI archive.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum AbiError {
     /// Serialization failed.

@@ -77,7 +77,8 @@ tzlint_pdk::export_plugin!(
 
 For a rule that takes configuration, use `rule_with_options = MyRule::from_options` instead
 of `rule = ...`. `from_options` receives the rule's optional `options` JSON as
-`Option<&str>` and returns the configured rule; `Context::rule_options_json()` returns that
+`Option<&str>` and returns `Result<Self, String>` (`Ok(rule)` on success or `Err(message)` to
+report invalid options back to the host); `Context::rule_options_json()` also returns that
 same JSON inside `check`/`finish`. Add `default_enabled = false` to make the rule opt-in (off
 by default until enabled in configuration):
 
@@ -100,9 +101,11 @@ cargo build --release --target wasm32-unknown-unknown
 ## Publishing a multi-rule pack
 
 `tzlint_pdk::export_plugin_pack!` exports a single `.wasm` module that provides several
-rules. Each entry registers one rule with `rule = ...` or `rule_with_options = ...`, optionally
-declares `description`, and can set `default_enabled = false` for an opt-in rule. This compact
-example combines the stateless `NoForbiddenWord` above with a configurable second rule:
+rules. Each entry registers one rule with `rule = ...` or `rule_with_options = ...`, declares
+a required `description = "..."`, and can set `default_enabled = false` for an opt-in rule.
+Entries may also prefix `id = "..."` (matching `RuleMeta.id`) so the guest skips constructing
+inactive rules when `run-config` is present. This compact example combines the stateless
+`NoForbiddenWord` above with a configurable second rule:
 
 ```rust
 use tzlint_ast::{NodeKind, Span};
@@ -114,19 +117,27 @@ struct NoTripleBang {
 }
 
 impl NoTripleBang {
-    fn from_options(options_json: Option<&str>) -> Self {
-        let replacement = options_json
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-            .and_then(|value| value.get("replacement")?.as_str().map(str::to_owned))
-            .unwrap_or_else(|| String::from("!"));
-        Self {
+    fn from_options(options_json: Option<&str>) -> Result<Self, String> {
+        let replacement = match options_json {
+            None => String::from("!"),
+            Some(json) => {
+                let value: serde_json::Value =
+                    serde_json::from_str(json).map_err(|error| format!("invalid options: {error}"))?;
+                value
+                    .get("replacement")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("!")
+                    .to_owned()
+            }
+        };
+        Ok(Self {
             meta: RuleMeta::new(
                 "example/no-triple-bang",
                 Severity::Warning,
                 [NodeKind::TEXT],
             ),
             replacement,
-        }
+        })
     }
 }
 
@@ -164,10 +175,12 @@ tzlint_pdk::export_plugin_pack!(
     version = "0.1.0",
     rules = [
         {
+            id = "example/no-forbidden-word",
             rule = NoForbiddenWord::new(),
             description = "Reports forbidden words.",
         },
         {
+            id = "example/no-triple-bang",
             rule_with_options = NoTripleBang::from_options,
             description = "Reports `!!!` with a configured replacement.",
             default_enabled = false,

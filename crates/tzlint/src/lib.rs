@@ -8,22 +8,21 @@
 //! the Japanese morphology backend and register a dictionary with
 //! [`Linter::register_dictionary`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use serde_json::Value;
 use tzlint_core::{
     ConfigError, ConfigFormat, MorphologyRegistry, ParseError, ProcessorConfig, RegionRules,
-    Registry, RuleSetting, lint_document,
+    Registry, RuleSetting, lint_document, resolve_plugins,
 };
 #[cfg(feature = "morphology")]
 use tzlint_pdk::MorphologyError;
-use tzlint_pdk::{Rule, RuleId, RuleMeta, Severity};
+use tzlint_pdk::{Rule, RuleId, Severity};
 use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
 
-pub use tzlint_core::Config;
-pub use tzlint_core::PluginRule;
+pub use tzlint_core::{Config, PluginRule, PluginRuleConfig};
 pub use tzlint_pdk::Diagnostic;
 
 /// Why building or running a [`Linter`] failed.
@@ -238,6 +237,13 @@ impl Linter {
     /// Register a compiled [`PluginRule`] (single-rule or multi-rule pack) to run alongside
     /// built-in rules during [`lint_text`](Self::lint_text), [`lint_to_json`](Self::lint_to_json),
     /// and [`fix_text`](Self::fix_text).
+    ///
+    /// Rules in the pack honor [`RuleMeta::is_default_enabled`](tzlint_pdk::RuleMeta::is_default_enabled),
+    /// `config.rules` enable/disable settings, language applicability, `severity` overrides, and
+    /// `options` via [`PluginRule::lint_archive_with_config`]. Adapters that override
+    /// `lint_archive_with_config` execute only active rules with runtime options; adapters that
+    /// rely on the default fallback post-filter diagnostics and apply severity overrides (with
+    /// pre-baked options).
     pub fn register_plugin(&mut self, plugin: Arc<dyn PluginRule>) {
         self.plugins.push(plugin);
     }
@@ -295,41 +301,7 @@ impl Linter {
             .into_iter()
             .filter(|rule| rule.meta().applies_to(lang))
             .collect();
-        let plugins: Vec<Arc<dyn PluginRule>> = self
-            .plugins
-            .iter()
-            .filter_map(|plugin| {
-                let mut active_metas = Vec::new();
-                let mut active_ids = BTreeSet::new();
-                let mut severity_overrides = BTreeMap::new();
-                for meta in plugin.metas() {
-                    let setting = self.config.rules.get(&meta.id);
-                    if matches!(setting, Some(RuleSetting::Off)) || !meta.applies_to(lang) {
-                        continue;
-                    }
-                    let mut exposed = meta.clone();
-                    if let Some(RuleSetting::On {
-                        severity: Some(severity),
-                        ..
-                    }) = setting
-                    {
-                        exposed.default_severity = *severity;
-                        severity_overrides.insert(meta.id.clone(), *severity);
-                    }
-                    active_ids.insert(meta.id.clone());
-                    active_metas.push(exposed);
-                }
-                if active_metas.is_empty() {
-                    return None;
-                }
-                Some(Arc::new(FilteredPlugin {
-                    inner: Arc::clone(plugin),
-                    active_metas,
-                    active_ids,
-                    severity_overrides,
-                }) as Arc<dyn PluginRule>)
-            })
-            .collect();
+        let plugins = resolve_plugins(&self.config.rules, lang, &self.plugins);
         RegionRules::base_only(rules).with_plugins(plugins)
     }
 
@@ -371,40 +343,6 @@ impl Linter {
         self.morphology
             .insert(Box::new(provider), DictId::from_pin(pin));
         Ok(())
-    }
-}
-
-/// A plugin wrapper exposing only the active rules of a (possibly multi-rule) plugin pack,
-/// filtering its diagnostics to those rules and applying per-rule configured severity overrides.
-struct FilteredPlugin {
-    inner: Arc<dyn PluginRule>,
-    active_metas: Vec<RuleMeta>,
-    active_ids: BTreeSet<RuleId>,
-    severity_overrides: BTreeMap<RuleId, Severity>,
-}
-
-impl PluginRule for FilteredPlugin {
-    fn metas(&self) -> &[RuleMeta] {
-        &self.active_metas
-    }
-
-    fn lint_archive(
-        &self,
-        ast_archive: &[u8],
-        morphology_archive: Option<&[u8]>,
-    ) -> Result<Vec<Diagnostic>, String> {
-        let mut diagnostics = self.inner.lint_archive(ast_archive, morphology_archive)?;
-        diagnostics.retain(|diagnostic| self.active_ids.contains(&diagnostic.rule_id));
-        for diagnostic in &mut diagnostics {
-            if let Some(severity) = self.severity_overrides.get(&diagnostic.rule_id) {
-                diagnostic.severity = *severity;
-            }
-        }
-        Ok(diagnostics)
-    }
-
-    fn fingerprint(&self) -> &[u8] {
-        self.inner.fingerprint()
     }
 }
 
@@ -659,6 +597,8 @@ mod tests {
         assert!(!ids.iter().any(|id| id == "no-trailing-spaces"), "{ids:?}");
     }
 
+    use tzlint_pdk::RuleMeta;
+
     struct MockPlugin {
         metas: Vec<RuleMeta>,
         diagnostics: Vec<Diagnostic>,
@@ -857,6 +797,114 @@ mod tests {
         assert!(tagged_ids.iter().any(|id| id == "acme/ja-single"));
         assert!(tagged_ids.iter().any(|id| id == "acme/ja-multi"));
         assert!(tagged_ids.iter().any(|id| id == "acme/neutral"));
+    }
+
+    #[test]
+    fn register_plugin_honors_default_off_skips_disabled_execution_and_propagates_options() {
+        struct ConfigAwarePack {
+            metas: Vec<RuleMeta>,
+            span: tzlint_pdk::Fix,
+        }
+
+        impl PluginRule for ConfigAwarePack {
+            fn metas(&self) -> &[RuleMeta] {
+                &self.metas
+            }
+
+            fn lint_archive(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+            ) -> Result<Vec<Diagnostic>, String> {
+                Err(String::from(
+                    "lint_archive fallback must not be called when lint_archive_with_config is overridden",
+                ))
+            }
+
+            fn lint_archive_with_config(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+                active: &[PluginRuleConfig],
+            ) -> Result<Vec<Diagnostic>, String> {
+                let mut out = Vec::new();
+                for cfg in active {
+                    if cfg.rule_id.as_str() == "acme/off-bombs" {
+                        return Err(String::from("disabled rule must never execute"));
+                    }
+                    let msg = match &cfg.options_json {
+                        Some(json) => format!("opts={json}"),
+                        None => String::from("default"),
+                    };
+                    out.push(Diagnostic::new(
+                        cfg.rule_id.clone(),
+                        cfg.severity,
+                        self.span.span,
+                        msg,
+                    ));
+                }
+                Ok(out)
+            }
+        }
+
+        let span = tzlint_core::parse("foo")
+            .unwrap()
+            .nodes
+            .first()
+            .unwrap()
+            .span;
+        let pack = Arc::new(ConfigAwarePack {
+            metas: vec![
+                RuleMeta::new("acme/on", Severity::Warning, Vec::new()),
+                RuleMeta::new("acme/opt-in", Severity::Warning, Vec::new()).default_off(),
+                RuleMeta::new("acme/off-bombs", Severity::Warning, Vec::new()),
+            ],
+            span: tzlint_pdk::Fix::replace(span, "bar"),
+        });
+
+        // Default config: `acme/on` runs, `acme/opt-in` does NOT run, `acme/off-bombs` is disabled
+        // and must never execute.
+        let mut linter = Linter::from_config_json(
+            r#"{
+                "rules": {
+                    "acme/on": { "severity": "error", "options": { "word": "TODO" } },
+                    "acme/off-bombs": false
+                }
+            }"#,
+        )
+        .unwrap();
+        linter.register_plugin(Arc::clone(&pack) as Arc<dyn PluginRule>);
+        let diags = linter.lint_text("foo\n").unwrap();
+        let plugin_diags: Vec<_> = diags
+            .iter()
+            .filter(|d| d.rule_id.as_str().starts_with("acme/"))
+            .collect();
+        assert_eq!(plugin_diags.len(), 1);
+        assert_eq!(plugin_diags[0].rule_id.as_str(), "acme/on");
+        assert_eq!(plugin_diags[0].severity, Severity::Error);
+        assert_eq!(plugin_diags[0].message, r#"opts={"word":"TODO"}"#);
+
+        // Explicitly enabling `acme/opt-in` turns it on while keeping `acme/off-bombs` skipped.
+        let mut opt_in_linter = Linter::from_config_json(
+            r#"{
+                "rules": {
+                    "acme/opt-in": { "options": { "replacement": "!!" } },
+                    "acme/off-bombs": false
+                }
+            }"#,
+        )
+        .unwrap();
+        opt_in_linter.register_plugin(pack as Arc<dyn PluginRule>);
+        let opt_in_diags: Vec<_> = opt_in_linter
+            .lint_text("foo\n")
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.rule_id.as_str().starts_with("acme/"))
+            .collect();
+        assert_eq!(opt_in_diags.len(), 2);
+        assert!(opt_in_diags.iter().any(|d| {
+            d.rule_id.as_str() == "acme/opt-in" && d.message == r#"opts={"replacement":"!!"}"#
+        }));
     }
 
     #[cfg(feature = "morphology")]

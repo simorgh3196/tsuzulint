@@ -11,7 +11,6 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 homepage.workspace = true
-documentation.workspace = true
 description = "TsuzuLint plugin ABI: host + guest sides, bytecheck boundaries, interface versioning, calling convention."
 
 [lints]

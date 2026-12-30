@@ -48,6 +48,7 @@ pub const LINT_RESPONSE_MAJOR: u16 = 1;
 pub const LINT_RESPONSE_MINOR: u16 = 0;
 
 /// Errors produced by the checked plugin-boundary readers.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum BoundaryError {
     /// The interface directory could not be parsed.
@@ -69,8 +70,6 @@ pub enum BoundaryError {
         /// Minor version found in the directory entry.
         found_minor: u16,
     },
-    /// A rule-options payload is not valid UTF-8.
-    InvalidUtf8,
     /// A buffer's address does not satisfy the required alignment.
     Misaligned {
         /// Required alignment in bytes.
@@ -103,7 +102,6 @@ impl fmt::Display for BoundaryError {
                 f,
                 "interface '{name}' major version mismatch: expected {expected_major}, found {found_major}.{found_minor}"
             ),
-            Self::InvalidUtf8 => f.write_str("interface payload is not valid UTF-8"),
             Self::Misaligned { required, addr } => {
                 write!(
                     f,
@@ -128,7 +126,6 @@ impl core::error::Error for BoundaryError {
             Self::Ast(error) => Some(error),
             Self::MissingInterface(_)
             | Self::IncompatibleInterfaceVersion { .. }
-            | Self::InvalidUtf8
             | Self::Misaligned { .. }
             | Self::BufferTooShort { .. } => None,
         }

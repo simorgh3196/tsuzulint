@@ -73,6 +73,7 @@ pub struct InterfaceDirEntry<'a> {
 }
 
 /// Errors produced when building or parsing an interface directory.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirError {
     /// The buffer is shorter than the header or entry table requires.

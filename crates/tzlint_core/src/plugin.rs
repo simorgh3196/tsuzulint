@@ -7,7 +7,13 @@
 //! AST (and optional morphology archive) **once per document or cell**, so plugins never force a
 //! re-serialization and never cross the host/guest boundary per node.
 
-use tzlint_pdk::{Diagnostic, RuleMeta};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use tzlint_ast::morphology::Lang;
+use tzlint_pdk::{Diagnostic, RuleId, RuleMeta, Severity};
+
+use crate::config::RuleSetting;
 
 /// Maximum size, in bytes, of a plugin `.wasm` module read through [`Host::read_bytes`].
 ///
@@ -17,15 +23,28 @@ use tzlint_pdk::{Diagnostic, RuleMeta};
 /// [`Host::read_bytes`]: crate::Host::read_bytes
 pub const MAX_PLUGIN_BYTES: usize = 32 * 1024 * 1024;
 
+/// Per-rule runtime configuration passed to a [`PluginRule`] when narrowing a pack to one
+/// dispatch context (base config or CSV/TSV column overlay).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginRuleConfig {
+    /// Stable identifier of the active rule.
+    pub rule_id: RuleId,
+    /// Effective severity after config and column overrides.
+    pub severity: Severity,
+    /// Optional serialized JSON options (`None` when omitted or JSON `null`).
+    pub options_json: Option<String>,
+}
+
 /// A compiled lint rule (or multi-rule pack) that executes outside the core's native
 /// [`Rule`](tzlint_pdk::Rule) walk.
 ///
 /// The adapter owns the runtime-specific state (for the native host, a compiled `CompiledPlugin`),
 /// while the core owns scheduling, ordering, autofix, and caching. `metas()` supplies the same
-/// [`RuleMeta`]s the native engine uses for language applicability and morphology requirements;
-/// one plugin unit can carry `1..=N` rules and is invoked once per document/cell.
+/// [`RuleMeta`]s the native engine uses for language applicability, default activation, and
+/// morphology requirements; one plugin unit can carry `1..=N` rules and is invoked once per
+/// document/cell.
 pub trait PluginRule: Send + Sync {
-    /// Static metadata for every active rule executed by this plugin unit (1 for a single-rule
+    /// Static metadata for every rule exposed by this plugin unit (1 for a single-rule
     /// plugin, 1..=N for a multi-rule plugin pack).
     fn metas(&self) -> &[RuleMeta];
 
@@ -53,8 +72,164 @@ pub trait PluginRule: Send + Sync {
         morphology_archive: Option<&[u8]>,
     ) -> Result<Vec<Diagnostic>, String>;
 
+    /// Run one lint pass with an explicit active-rule configuration.
+    ///
+    /// Multi-rule plugin adapters (such as a WASM pack backed by `CompiledPlugin`) override
+    /// this to forward `active` directly as `run-config`, so disabled rules are never
+    /// constructed or executed inside the guest and per-rule `options_json` and `severity`
+    /// overrides take effect natively.
+    ///
+    /// The default implementation delegates to [`lint_archive`](Self::lint_archive), retains
+    /// only diagnostics whose `rule_id` is in `active`, and rewrites each diagnostic's
+    /// `severity` to the configured value. Adapters that rely on this fallback cannot apply
+    /// runtime `options_json` changes and must pre-bake options before registration.
+    ///
+    /// # Errors
+    ///
+    /// Same error contract as [`lint_archive`](Self::lint_archive).
+    fn lint_archive_with_config(
+        &self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+        active: &[PluginRuleConfig],
+    ) -> Result<Vec<Diagnostic>, String> {
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut diagnostics = self.lint_archive(ast_archive, morphology_archive)?;
+        diagnostics.retain(|diagnostic| {
+            active
+                .iter()
+                .any(|config| config.rule_id == diagnostic.rule_id)
+        });
+        for diagnostic in &mut diagnostics {
+            if let Some(config) = active
+                .iter()
+                .find(|config| config.rule_id == diagnostic.rule_id)
+            {
+                diagnostic.severity = config.severity;
+            }
+        }
+        Ok(diagnostics)
+    }
+
     /// Content fingerprint of the compiled plugin, folded into the cache key.
     fn fingerprint(&self) -> &[u8] {
         &[]
+    }
+}
+
+/// Whether a plugin rule is active under an explicit `(setting, lang)` pair:
+/// - `Some(RuleSetting::Off)` disables the rule,
+/// - `Some(RuleSetting::On { .. })` enables even opt-in (`default_enabled == false`) rules
+///   when language-applicable,
+/// - `None` uses `meta.is_default_enabled() && meta.applies_to(lang)`.
+#[must_use]
+pub fn is_plugin_rule_active(
+    meta: &RuleMeta,
+    setting: Option<&RuleSetting>,
+    lang: Option<Lang>,
+) -> bool {
+    match setting {
+        Some(RuleSetting::Off) => false,
+        Some(RuleSetting::On { .. }) => meta.applies_to(lang),
+        None => meta.is_default_enabled() && meta.applies_to(lang),
+    }
+}
+
+/// Narrow `plugins` to the rules active under `(rules, lang)`, honoring `default_enabled`,
+/// `Off`, language applicability, `severity`, and `options` through
+/// [`PluginRule::lint_archive_with_config`].
+///
+/// Packs with zero active rules are omitted completely so they are never invoked and never
+/// trigger morphology provisioning.
+#[must_use]
+pub fn resolve_plugins(
+    rules: &BTreeMap<RuleId, RuleSetting>,
+    lang: Option<Lang>,
+    plugins: &[Arc<dyn PluginRule>],
+) -> Vec<Arc<dyn PluginRule>> {
+    let mut resolved: Vec<Arc<dyn PluginRule>> = Vec::new();
+    for plugin in plugins {
+        let mut active_metas = Vec::new();
+        let mut active_configs = Vec::new();
+        for meta in plugin.metas() {
+            let setting = rules.get(&meta.id);
+            if !is_plugin_rule_active(meta, setting, lang) {
+                continue;
+            }
+            let (severity_override, options_json) = match setting {
+                Some(RuleSetting::On { severity, options }) => {
+                    let options_json = if options.is_null() {
+                        None
+                    } else {
+                        serde_json::to_string(options).ok()
+                    };
+                    (*severity, options_json)
+                }
+                _ => (None, None),
+            };
+            let effective_severity = severity_override.unwrap_or(meta.default_severity);
+            let mut exposed = meta.clone();
+            exposed.default_severity = effective_severity;
+            active_configs.push(PluginRuleConfig {
+                rule_id: exposed.id.clone(),
+                severity: effective_severity,
+                options_json,
+            });
+            active_metas.push(exposed);
+        }
+        if active_metas.is_empty() {
+            continue;
+        }
+        resolved.push(Arc::new(ConfiguredPlugin {
+            inner: Arc::clone(plugin),
+            active_metas,
+            active_configs,
+        }));
+    }
+    resolved
+}
+
+struct ConfiguredPlugin {
+    inner: Arc<dyn PluginRule>,
+    active_metas: Vec<RuleMeta>,
+    active_configs: Vec<PluginRuleConfig>,
+}
+
+impl PluginRule for ConfiguredPlugin {
+    fn metas(&self) -> &[RuleMeta] {
+        &self.active_metas
+    }
+
+    fn lint_archive(
+        &self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+    ) -> Result<Vec<Diagnostic>, String> {
+        self.inner
+            .lint_archive_with_config(ast_archive, morphology_archive, &self.active_configs)
+    }
+
+    fn lint_archive_with_config(
+        &self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+        active: &[PluginRuleConfig],
+    ) -> Result<Vec<Diagnostic>, String> {
+        let narrowed: Vec<PluginRuleConfig> = active
+            .iter()
+            .filter(|cfg| self.active_metas.iter().any(|meta| meta.id == cfg.rule_id))
+            .cloned()
+            .collect();
+        if narrowed.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.inner
+            .lint_archive_with_config(ast_archive, morphology_archive, &narrowed)
+    }
+
+    fn fingerprint(&self) -> &[u8] {
+        self.inner.fingerprint()
     }
 }

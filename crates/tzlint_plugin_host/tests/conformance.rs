@@ -20,7 +20,8 @@ use tzlint_abi::{
 };
 use tzlint_ast::{NodeKind, Span};
 use tzlint_core::{
-    PluginRule, ProcessorConfig, RegionRules, Registry, apply_fixes, fix, lint_document, parse,
+    PluginRule, PluginRuleConfig, ProcessorConfig, RegionRules, Registry, apply_fixes, fix,
+    lint_document, parse,
 };
 use tzlint_pdk::{
     Applicability, Context, Diagnostic, Fix, NodeRef, Rule, RuleId, RuleMeta, Severity,
@@ -246,6 +247,30 @@ impl PluginRule for ConformancePluginRule {
     ) -> Result<Vec<Diagnostic>, String> {
         self.plugin
             .lint(ast_archive, morphology_archive, &self.active_rules)
+            .map_err(|error| error.to_string())
+    }
+
+    fn lint_archive_with_config(
+        &self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+        active: &[PluginRuleConfig],
+    ) -> Result<Vec<Diagnostic>, String> {
+        let wire_active: Vec<ActiveRuleConfig> = active
+            .iter()
+            .map(|config| ActiveRuleConfig {
+                rule_id: config.rule_id.as_str().to_owned(),
+                severity: match config.severity {
+                    Severity::Error => WireSeverity::Error,
+                    Severity::Warning => WireSeverity::Warning,
+                    Severity::Info => WireSeverity::Info,
+                    Severity::Hint => WireSeverity::Hint,
+                },
+                options_json: config.options_json.clone(),
+            })
+            .collect();
+        self.plugin
+            .lint(ast_archive, morphology_archive, &wire_active)
             .map_err(|error| error.to_string())
     }
 }

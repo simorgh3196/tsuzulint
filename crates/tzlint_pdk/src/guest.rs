@@ -10,6 +10,7 @@
 //! five `tzlint_*` C ABI exports.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -117,12 +118,12 @@ pub struct PluginRuleEntry<'a> {
 }
 
 impl<'a> PluginRuleEntry<'a> {
-    /// Create an entry that is enabled by default.
+    /// Create an entry whose `default_enabled` inherits from `rule.meta().is_default_enabled()`.
     pub fn new(rule: &'a dyn Rule, description: &'a str) -> Self {
         Self {
             rule,
             description,
-            default_enabled: true,
+            default_enabled: rule.meta().is_default_enabled(),
         }
     }
 
@@ -174,20 +175,36 @@ pub fn box_rule<R: Rule + 'static>(rule: R) -> Box<dyn Rule> {
     Box::new(rule)
 }
 
+/// Owned lazy constructor for a static rule in a plugin pack.
+pub type PackRuleConstructor = Box<dyn Fn() -> Box<dyn Rule>>;
+
 /// Owned factory that constructs a rule from optional JSON options.
 pub type PackRuleFactory = Box<dyn Fn(Option<&str>) -> Result<Box<dyn Rule>, String>>;
 
 /// Descriptor for one rule in a plugin pack.
 ///
-/// A rule can be supplied statically (borrowed or owned) or constructed on demand from
-/// optional options JSON via a [`PackRuleFactory`].
+/// A rule can be supplied statically (borrowed, owned, or lazily constructed) or built on
+/// demand from optional options JSON via a [`PackRuleFactory`]. Supplying an optional
+/// static `id` via [`with_id`](Self::with_id) lets the guest skip constructing inactive
+/// rules altogether when `run-config` is present.
 pub enum RuleDescriptor<'a> {
     /// A borrowed static rule.
     Borrowed(&'a dyn Rule, bool),
     /// An owned static rule.
     Owned(Box<dyn Rule>, bool),
+    /// A lazily constructed static rule.
+    Lazy {
+        /// Optional static rule id for zero-construction skipping when inactive.
+        id: Option<&'a str>,
+        /// Constructor invoked only when this rule must be inspected or executed.
+        constructor: PackRuleConstructor,
+        /// Whether this rule is enabled by default when no run config is present.
+        default_enabled: bool,
+    },
     /// A factory invoked with the per-rule options JSON.
     Factory {
+        /// Optional static rule id for zero-probe skipping when inactive.
+        id: Option<&'a str>,
         /// Factory that builds the rule for one lint pass.
         factory: PackRuleFactory,
         /// Whether this rule is enabled by default when no run config is present.
@@ -206,35 +223,53 @@ impl<'a> RuleDescriptor<'a> {
         Self::Borrowed(rule, default_enabled)
     }
 
+    /// Wrap a lazily constructed static rule.
+    pub fn from_lazy<F>(constructor: F, default_enabled: bool) -> Self
+    where
+        F: Fn() -> Box<dyn Rule> + 'static,
+    {
+        Self::Lazy {
+            id: None,
+            constructor: Box::new(constructor),
+            default_enabled,
+        }
+    }
+
     /// Wrap an options-aware factory.
     pub fn from_factory<F>(factory: F, default_enabled: bool) -> Self
     where
         F: Fn(Option<&str>) -> Result<Box<dyn Rule>, String> + 'static,
     {
         Self::Factory {
+            id: None,
             factory: Box::new(factory),
             default_enabled,
         }
+    }
+
+    /// Attach a static rule id to a lazy or factory descriptor so inactive rules are skipped
+    /// without invoking their constructor or probing `factory(None)`.
+    #[must_use]
+    pub fn with_id(mut self, rule_id: &'a str) -> Self {
+        match &mut self {
+            Self::Lazy { id, .. } | Self::Factory { id, .. } => {
+                *id = Some(rule_id);
+            }
+            Self::Borrowed(_, _) | Self::Owned(_, _) => {}
+        }
+        self
     }
 
     fn default_enabled(&self) -> bool {
         match self {
             Self::Borrowed(_, default_enabled)
             | Self::Owned(_, default_enabled)
+            | Self::Lazy {
+                default_enabled, ..
+            }
             | Self::Factory {
                 default_enabled, ..
             } => *default_enabled,
-        }
-    }
-
-    fn meta(&self) -> Result<RuleMeta, String> {
-        match self {
-            Self::Borrowed(rule, _) => Ok(rule.meta().clone()),
-            Self::Owned(rule, _) => Ok(rule.meta().clone()),
-            Self::Factory { factory, .. } => {
-                let rule = factory(None)?;
-                Ok(rule.meta().clone())
-            }
         }
     }
 }
@@ -406,37 +441,107 @@ unsafe fn lint_pack(
                     error: None,
                 });
             }
+            let mut requested: BTreeMap<&str, (Severity, Option<&str>)> = BTreeMap::new();
             for config_rule in config.active_rules.iter() {
                 let rule_id = config_rule.rule_id.as_str();
-                let mut matched: Option<&RuleDescriptor<'_>> = None;
-                for descriptor in descriptors {
-                    let meta = descriptor
-                        .meta()
-                        .map_err(|message| format!("rule descriptor metadata error: {message}"))?;
-                    if meta.id.as_str() == rule_id {
-                        matched = Some(descriptor);
-                        break;
-                    }
-                }
-                let Some(descriptor) = matched else {
-                    return Err(format!("unknown rule_id in run-config: {rule_id}"));
-                };
+                let severity = severity_from_wire(&config_rule.severity);
                 let options_json = config_rule
                     .options_json
                     .as_ref()
                     .map(|value| value.as_str());
-                let severity = severity_from_wire(&config_rule.severity);
-                let slot = match descriptor {
-                    RuleDescriptor::Borrowed(rule, _) => RuleSlot::Static(*rule),
-                    RuleDescriptor::Owned(rule, _) => RuleSlot::Static(rule.as_ref()),
-                    RuleDescriptor::Factory { factory, .. } => {
-                        let rule = factory(options_json).map_err(|message| {
-                            format!("failed to construct rule '{rule_id}': {message}")
-                        })?;
-                        RuleSlot::Owned(rule)
+                if requested
+                    .insert(rule_id, (severity, options_json))
+                    .is_some()
+                {
+                    return Err(format!("duplicate rule_id in run-config: {rule_id}"));
+                }
+            }
+            for descriptor in descriptors {
+                if requested.is_empty() {
+                    break;
+                }
+                match descriptor {
+                    RuleDescriptor::Borrowed(rule, _) => {
+                        let rule_id = rule.meta().id.as_str();
+                        if let Some((severity, options_json)) = requested.remove(rule_id) {
+                            selected.push((RuleSlot::Static(*rule), severity, options_json));
+                        }
                     }
-                };
-                selected.push((slot, severity, options_json));
+                    RuleDescriptor::Owned(rule, _) => {
+                        let rule_id = rule.meta().id.as_str();
+                        if let Some((severity, options_json)) = requested.remove(rule_id) {
+                            selected.push((
+                                RuleSlot::Static(rule.as_ref()),
+                                severity,
+                                options_json,
+                            ));
+                        }
+                    }
+                    RuleDescriptor::Lazy {
+                        id, constructor, ..
+                    } => {
+                        if let Some(static_id) = id {
+                            let Some((severity, options_json)) = requested.remove(static_id) else {
+                                continue;
+                            };
+                            let rule = constructor();
+                            if rule.meta().id.as_str() != *static_id {
+                                return Err(format!(
+                                    "rule descriptor declared id '{static_id}' but rule reported '{}'",
+                                    rule.meta().id.as_str()
+                                ));
+                            }
+                            selected.push((RuleSlot::Owned(rule), severity, options_json));
+                        } else {
+                            let rule = constructor();
+                            if let Some((severity, options_json)) =
+                                requested.remove(rule.meta().id.as_str())
+                            {
+                                selected.push((RuleSlot::Owned(rule), severity, options_json));
+                            }
+                        }
+                    }
+                    RuleDescriptor::Factory { id, factory, .. } => {
+                        if let Some(static_id) = id {
+                            let Some((severity, options_json)) = requested.remove(static_id) else {
+                                continue;
+                            };
+                            let rule = factory(options_json).map_err(|message| {
+                                format!("failed to construct rule '{static_id}': {message}")
+                            })?;
+                            if rule.meta().id.as_str() != *static_id {
+                                return Err(format!(
+                                    "rule descriptor declared id '{static_id}' but rule reported '{}'",
+                                    rule.meta().id.as_str()
+                                ));
+                            }
+                            selected.push((RuleSlot::Owned(rule), severity, options_json));
+                        } else {
+                            let probe = factory(None).map_err(|message| {
+                                format!("rule descriptor metadata error: {message}")
+                            })?;
+                            let rule_id = probe.meta().id.as_str();
+                            if let Some((severity, options_json)) = requested.remove(rule_id) {
+                                let rule = match options_json {
+                                    None => probe,
+                                    Some(opts) => {
+                                        let expected_id = String::from(rule_id);
+                                        drop(probe);
+                                        factory(Some(opts)).map_err(|message| {
+                                            format!(
+                                                "failed to construct rule '{expected_id}': {message}"
+                                            )
+                                        })?
+                                    }
+                                };
+                                selected.push((RuleSlot::Owned(rule), severity, options_json));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((missing_id, _)) = requested.iter().next() {
+                return Err(format!("unknown rule_id in run-config: {missing_id}"));
             }
         }
         None => {
@@ -444,20 +549,45 @@ unsafe fn lint_pack(
                 if !descriptor.default_enabled() {
                     continue;
                 }
-                let meta = descriptor
-                    .meta()
-                    .map_err(|message| format!("rule descriptor metadata error: {message}"))?;
-                let slot = match descriptor {
-                    RuleDescriptor::Borrowed(rule, _) => RuleSlot::Static(*rule),
-                    RuleDescriptor::Owned(rule, _) => RuleSlot::Static(rule.as_ref()),
-                    RuleDescriptor::Factory { factory, .. } => {
-                        let rule = factory(None).map_err(|message| {
-                            format!("failed to construct rule '{}': {message}", meta.id.as_str())
-                        })?;
-                        RuleSlot::Owned(rule)
+                let (slot, severity) = match descriptor {
+                    RuleDescriptor::Borrowed(rule, _) => {
+                        (RuleSlot::Static(*rule), rule.meta().default_severity)
+                    }
+                    RuleDescriptor::Owned(rule, _) => (
+                        RuleSlot::Static(rule.as_ref()),
+                        rule.meta().default_severity,
+                    ),
+                    RuleDescriptor::Lazy {
+                        id, constructor, ..
+                    } => {
+                        let rule = constructor();
+                        if let Some(static_id) = id
+                            && rule.meta().id.as_str() != *static_id
+                        {
+                            return Err(format!(
+                                "rule descriptor declared id '{static_id}' but rule reported '{}'",
+                                rule.meta().id.as_str()
+                            ));
+                        }
+                        let severity = rule.meta().default_severity;
+                        (RuleSlot::Owned(rule), severity)
+                    }
+                    RuleDescriptor::Factory { id, factory, .. } => {
+                        let rule = factory(None)
+                            .map_err(|message| format!("failed to construct rule: {message}"))?;
+                        if let Some(static_id) = id
+                            && rule.meta().id.as_str() != *static_id
+                        {
+                            return Err(format!(
+                                "rule descriptor declared id '{static_id}' but rule reported '{}'",
+                                rule.meta().id.as_str()
+                            ));
+                        }
+                        let severity = rule.meta().default_severity;
+                        (RuleSlot::Owned(rule), severity)
                     }
                 };
-                selected.push((slot, meta.default_severity, None));
+                selected.push((slot, severity, None));
             }
         }
     }
@@ -623,20 +753,32 @@ macro_rules! __tzlint_default_enabled {
 macro_rules! __tzlint_meta_one {
     (
         $probe:ident, $descriptions:ident, $enableds:ident,
-        { rule = $rule:expr, description = $description:expr $(, default_enabled = $enabled:expr)? $(,)? }
+        { $(id = $id:expr,)? rule = $rule:expr, description = $description:expr $(, default_enabled = $enabled:expr)? $(,)? }
     ) => {
-        $probe.push($crate::__private::box_rule($rule));
+        let rule = $crate::__private::box_rule($rule);
+        $(
+            if rule.meta().id.as_str() != $id {
+                return 0;
+            }
+        )?
+        $probe.push(rule);
         $descriptions.push($description);
         $enableds.push($crate::__tzlint_default_enabled!($($enabled)?));
     };
     (
         $probe:ident, $descriptions:ident, $enableds:ident,
-        { rule_with_options = $factory:expr, description = $description:expr $(, default_enabled = $enabled:expr)? $(,)? }
+        { $(id = $id:expr,)? rule_with_options = $factory:expr, description = $description:expr $(, default_enabled = $enabled:expr)? $(,)? }
     ) => {
-        match ($factory)(None) {
-            Ok(rule) => $probe.push($crate::__private::box_rule(rule)),
+        let rule = match ($factory)(None) {
+            Ok(rule) => $crate::__private::box_rule(rule),
             Err(_) => return 0,
-        }
+        };
+        $(
+            if rule.meta().id.as_str() != $id {
+                return 0;
+            }
+        )?
+        $probe.push(rule);
         $descriptions.push($description);
         $enableds.push($crate::__tzlint_default_enabled!($($enabled)?));
     };
@@ -648,40 +790,45 @@ macro_rules! __tzlint_meta_one {
 macro_rules! __tzlint_descriptor_one {
     (
         $descriptors:ident,
-        { rule = $rule:expr, description = $description:expr $(, default_enabled = $enabled:expr)? $(,)? }
+        { $(id = $id:expr,)? rule = $rule:expr, description = $description:expr $(, default_enabled = $enabled:expr)? $(,)? }
     ) => {
-        $descriptors.push($crate::guest::RuleDescriptor::from_rule(
-            $rule,
+        let descriptor = $crate::guest::RuleDescriptor::from_lazy(
+            move || $crate::__private::box_rule($rule),
             $crate::__tzlint_default_enabled!($($enabled)?),
-        ));
+        );
+        $(let descriptor = descriptor.with_id($id);)?
+        $descriptors.push(descriptor);
     };
     (
         $descriptors:ident,
-        { rule_with_options = $factory:expr, description = $description:expr $(, default_enabled = $enabled:expr)? $(,)? }
+        { $(id = $id:expr,)? rule_with_options = $factory:expr, description = $description:expr $(, default_enabled = $enabled:expr)? $(,)? }
     ) => {
-        $descriptors.push($crate::guest::RuleDescriptor::from_factory(
+        let descriptor = $crate::guest::RuleDescriptor::from_factory(
             move |options: Option<&str>| match ($factory)(options) {
                 Ok(rule) => Ok($crate::__private::box_rule(rule)),
                 Err(message) => Err(message),
             },
             $crate::__tzlint_default_enabled!($($enabled)?),
-        ));
+        );
+        $(let descriptor = descriptor.with_id($id);)?
+        $descriptors.push(descriptor);
     };
 }
 
 /// Export the five `tzlint_*` C ABI entry points for a multi-rule plugin pack.
 ///
-/// Each rule entry is written in braces with either `rule = ...` (a static rule) or
-/// `rule_with_options = ...` (a factory `Fn(Option<&str>) -> Result<R, String>`), plus a
-/// `description = "..."` and optional `default_enabled = false`.
+/// Each rule entry is written in braces with optional `id = "..."` (to skip constructing
+/// inactive rules when `run-config` is present), either `rule = ...` (a static rule) or
+/// `rule_with_options = ...` (a factory `Fn(Option<&str>) -> Result<R, String>`), a required
+/// `description = "..."`, and optional `default_enabled = false`.
 ///
 /// ```ignore
 /// tzlint_pdk::export_plugin_pack!(
 ///     version = "0.1.0",
 ///     rules = [
-///         { rule = RuleA::new(), description = "Rule A" },
-///         { rule = RuleB::new(), description = "Rule B", default_enabled = false },
-///         { rule_with_options = RuleC::from_options, description = "Rule C" },
+///         { id = "example/rule-a", rule = RuleA::new(), description = "Rule A" },
+///         { id = "example/rule-b", rule = RuleB::new(), description = "Rule B", default_enabled = false },
+///         { id = "example/rule-c", rule_with_options = RuleC::from_options, description = "Rule C" },
 ///         { rule_with_options = RuleD::from_options, description = "Rule D", default_enabled = false },
 ///     ],
 /// );
@@ -816,6 +963,7 @@ macro_rules! export_plugin_pack {
 #[macro_export]
 macro_rules! export_plugin {
     (
+        $(id = $id:expr,)?
         rule = $rule:expr,
         description = $description:expr,
         version = $version:expr
@@ -825,6 +973,7 @@ macro_rules! export_plugin {
             version = $version,
             rules = [
                 {
+                    $(id = $id,)?
                     rule = $rule,
                     description = $description,
                     default_enabled = $crate::__tzlint_default_enabled!($($enabled)?),
@@ -833,6 +982,7 @@ macro_rules! export_plugin {
         );
     };
     (
+        $(id = $id:expr,)?
         rule_with_options = $factory:expr,
         description = $description:expr,
         version = $version:expr
@@ -842,6 +992,7 @@ macro_rules! export_plugin {
             version = $version,
             rules = [
                 {
+                    $(id = $id,)?
                     rule_with_options = $factory,
                     description = $description,
                     default_enabled = $crate::__tzlint_default_enabled!($($enabled)?),
@@ -1700,5 +1851,190 @@ mod tests {
         let encoded = tzlint_abi::encode_response_directory(&response).unwrap();
         let decoded = decode_diagnostics(encoded.as_slice());
         assert_eq!(decoded.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn lint_pack_rejects_duplicate_active_rule_ids() {
+        let ast_bytes = to_archive(&sample_ast()).unwrap();
+        let run_config = RunConfigV1 {
+            active_rules: vec![
+                ActiveRuleConfig {
+                    rule_id: String::from("test/dup"),
+                    severity: WireSeverity::Warning,
+                    options_json: None,
+                },
+                ActiveRuleConfig {
+                    rule_id: String::from("test/dup"),
+                    severity: WireSeverity::Error,
+                    options_json: None,
+                },
+            ],
+        };
+        let rc_bytes = to_archive_run_config(&run_config).unwrap();
+        let mut builder = InterfaceDirectoryBuilder::new();
+        builder
+            .add(IFACE_AST_CORE, AST_CORE_MAJOR, 0, ast_bytes.as_slice())
+            .unwrap();
+        builder
+            .add(IFACE_RUN_CONFIG, RUN_CONFIG_MAJOR, 0, rc_bytes.as_slice())
+            .unwrap();
+        let dir = builder.finish_aligned().unwrap();
+
+        let rule = OptionsRule::new("test/dup");
+        let descriptors = [RuleDescriptor::from_ref(&rule, true)];
+        let encoded = unsafe { handle_lint_dir_pack(&descriptors, dir.as_slice()) };
+        let decoded = decode_diagnostics(encoded.as_slice());
+        let error = decoded
+            .error
+            .as_deref()
+            .expect("duplicate rule_id must produce an error response");
+        assert!(error.contains("duplicate rule_id"), "unexpected: {error}");
+    }
+
+    #[test]
+    fn lint_pack_avoids_redundant_factory_and_lazy_construction() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ast_bytes = to_archive(&sample_ast()).unwrap();
+
+        // 1. With static ids, inactive lazy/factory rules are never constructed and an active
+        //    factory with options is invoked once (never probed with `None` first).
+        let inactive_factory_calls = Arc::new(AtomicUsize::new(0));
+        let inactive_lazy_calls = Arc::new(AtomicUsize::new(0));
+        let active_factory_calls = Arc::new(AtomicUsize::new(0));
+
+        let c_inactive_f = Arc::clone(&inactive_factory_calls);
+        let c_inactive_l = Arc::clone(&inactive_lazy_calls);
+        let c_active_f = Arc::clone(&active_factory_calls);
+
+        let descriptors = [
+            RuleDescriptor::from_factory(
+                move |_opts| {
+                    c_inactive_f.fetch_add(1, Ordering::Relaxed);
+                    Ok(box_rule(OptionsRule::new("pack/inactive-f")))
+                },
+                true,
+            )
+            .with_id("pack/inactive-f"),
+            RuleDescriptor::from_lazy(
+                move || {
+                    c_inactive_l.fetch_add(1, Ordering::Relaxed);
+                    box_rule(OptionsRule::new("pack/inactive-l"))
+                },
+                true,
+            )
+            .with_id("pack/inactive-l"),
+            RuleDescriptor::from_factory(
+                move |_opts| {
+                    c_active_f.fetch_add(1, Ordering::Relaxed);
+                    Ok(box_rule(OptionsRule::new("pack/active-f")))
+                },
+                true,
+            )
+            .with_id("pack/active-f"),
+        ];
+
+        let run_config = RunConfigV1 {
+            active_rules: vec![ActiveRuleConfig {
+                rule_id: String::from("pack/active-f"),
+                severity: WireSeverity::Error,
+                options_json: Some(String::from(r#"{"needle":"FIXME"}"#)),
+            }],
+        };
+        let rc_bytes = to_archive_run_config(&run_config).unwrap();
+        let mut builder = InterfaceDirectoryBuilder::new();
+        builder
+            .add(IFACE_AST_CORE, AST_CORE_MAJOR, 0, ast_bytes.as_slice())
+            .unwrap();
+        builder
+            .add(IFACE_RUN_CONFIG, RUN_CONFIG_MAJOR, 0, rc_bytes.as_slice())
+            .unwrap();
+        let dir = builder.finish_aligned().unwrap();
+
+        let encoded = unsafe { handle_lint_dir_pack(&descriptors, dir.as_slice()) };
+        let decoded = decode_diagnostics(encoded.as_slice());
+        assert_eq!(decoded.error, None);
+        assert_eq!(decoded.diagnostics.len(), 2);
+        assert_eq!(inactive_factory_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(inactive_lazy_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(active_factory_calls.load(Ordering::Relaxed), 1);
+
+        // 2. Even without static ids, an earlier inactive factory is probed at most once
+        //    (never `active_rules.len()` times) and an active factory with `options_json == None`
+        //    reuses the probed rule instance (1 call total, not 2).
+        let probe_inactive = Arc::new(AtomicUsize::new(0));
+        let probe_active_a = Arc::new(AtomicUsize::new(0));
+        let probe_active_b = Arc::new(AtomicUsize::new(0));
+        let p0 = Arc::clone(&probe_inactive);
+        let p1 = Arc::clone(&probe_active_a);
+        let p2 = Arc::clone(&probe_active_b);
+        let unnamed = [
+            RuleDescriptor::from_factory(
+                move |_| {
+                    p0.fetch_add(1, Ordering::Relaxed);
+                    Ok(box_rule(OptionsRule::new("unnamed/off")))
+                },
+                true,
+            ),
+            RuleDescriptor::from_factory(
+                move |_| {
+                    p1.fetch_add(1, Ordering::Relaxed);
+                    Ok(box_rule(OptionsRule::new("unnamed/a")))
+                },
+                true,
+            ),
+            RuleDescriptor::from_factory(
+                move |_| {
+                    p2.fetch_add(1, Ordering::Relaxed);
+                    Ok(box_rule(OptionsRule::new("unnamed/b")))
+                },
+                true,
+            ),
+        ];
+        let run_config_two = RunConfigV1 {
+            active_rules: vec![
+                ActiveRuleConfig {
+                    rule_id: String::from("unnamed/a"),
+                    severity: WireSeverity::Warning,
+                    options_json: None,
+                },
+                ActiveRuleConfig {
+                    rule_id: String::from("unnamed/b"),
+                    severity: WireSeverity::Warning,
+                    options_json: None,
+                },
+            ],
+        };
+        let rc2 = to_archive_run_config(&run_config_two).unwrap();
+        let mut builder2 = InterfaceDirectoryBuilder::new();
+        builder2
+            .add(IFACE_AST_CORE, AST_CORE_MAJOR, 0, ast_bytes.as_slice())
+            .unwrap();
+        builder2
+            .add(IFACE_RUN_CONFIG, RUN_CONFIG_MAJOR, 0, rc2.as_slice())
+            .unwrap();
+        let dir2 = builder2.finish_aligned().unwrap();
+
+        let encoded2 = unsafe { handle_lint_dir_pack(&unnamed, dir2.as_slice()) };
+        let decoded2 = decode_diagnostics(encoded2.as_slice());
+        assert_eq!(decoded2.error, None);
+        assert_eq!(decoded2.diagnostics.len(), 4);
+        assert_eq!(probe_inactive.load(Ordering::Relaxed), 1);
+        assert_eq!(probe_active_a.load(Ordering::Relaxed), 1);
+        assert_eq!(probe_active_b.load(Ordering::Relaxed), 1);
+
+        // 3. When no run-config is provided, default-enabled factories are constructed once.
+        let mut builder3 = InterfaceDirectoryBuilder::new();
+        builder3
+            .add(IFACE_AST_CORE, AST_CORE_MAJOR, 0, ast_bytes.as_slice())
+            .unwrap();
+        let dir3 = builder3.finish_aligned().unwrap();
+        let encoded3 = unsafe { handle_lint_dir_pack(&unnamed, dir3.as_slice()) };
+        let decoded3 = decode_diagnostics(encoded3.as_slice());
+        assert_eq!(decoded3.error, None);
+        assert_eq!(probe_inactive.load(Ordering::Relaxed), 2);
+        assert_eq!(probe_active_a.load(Ordering::Relaxed), 2);
+        assert_eq!(probe_active_b.load(Ordering::Relaxed), 2);
     }
 }

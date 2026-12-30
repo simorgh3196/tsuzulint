@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tzlint_ast::morphology::Lang;
-use tzlint_core::{Config, Host, MAX_PLUGIN_BYTES, PluginRule, RuleSetting};
+use tzlint_core::{
+    Config, Host, MAX_PLUGIN_BYTES, PluginRule, PluginRuleConfig, RuleSetting,
+    is_plugin_rule_active,
+};
 use tzlint_pdk::{Diagnostic, RuleId, RuleMeta, Severity};
 use tzlint_plugin_host::{ActiveRuleConfig, CompiledPlugin, WireSeverity};
 
@@ -64,6 +67,25 @@ impl PluginRule for WasmPluginPack {
     ) -> Result<Vec<Diagnostic>, String> {
         self.plugin
             .lint(ast_archive, morphology_archive, &self.active_configs)
+            .map_err(|error| error.to_string())
+    }
+
+    fn lint_archive_with_config(
+        &self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+        active: &[PluginRuleConfig],
+    ) -> Result<Vec<Diagnostic>, String> {
+        let wire_active: Vec<ActiveRuleConfig> = active
+            .iter()
+            .map(|config| ActiveRuleConfig {
+                rule_id: config.rule_id.as_str().to_owned(),
+                severity: to_wire_severity(config.severity),
+                options_json: config.options_json.clone(),
+            })
+            .collect();
+        self.plugin
+            .lint(ast_archive, morphology_archive, &wire_active)
             .map_err(|error| error.to_string())
     }
 
@@ -150,11 +172,7 @@ fn is_rule_active(
     setting: Option<&RuleSetting>,
     lang: Option<Lang>,
 ) -> bool {
-    match setting {
-        Some(RuleSetting::Off) => false,
-        Some(RuleSetting::On { .. }) => rule.rule_meta.applies_to(lang),
-        None => rule.default_enabled && rule.rule_meta.applies_to(lang),
-    }
+    is_plugin_rule_active(&rule.rule_meta, setting, lang)
 }
 
 /// The detailed load result: every compiled/validated configured plugin plus every discovered
