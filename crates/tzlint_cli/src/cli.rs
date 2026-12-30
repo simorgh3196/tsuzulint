@@ -37,6 +37,10 @@ pub struct Cli {
     /// Number of worker threads for parallel file linting (default: available CPU cores; 1 = single-threaded).
     #[arg(short = 'j', long, global = true, value_name = "N")]
     pub jobs: Option<usize>,
+
+    /// Disable automatic provisioning of the built-in default morphology dictionary.
+    #[arg(long, global = true)]
+    pub no_default_dictionary: bool,
 }
 
 /// The available subcommands.
@@ -96,6 +100,24 @@ pub enum Command {
 
     /// Run the Language Server Protocol server over stdio.
     Lsp,
+
+    /// Work with morphology dictionaries.
+    Dict {
+        /// The dictionary operation (`fetch`).
+        #[command(subcommand)]
+        command: DictCommand,
+    },
+}
+
+/// The `dict` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum DictCommand {
+    /// Provision, verify, and cache a morphology dictionary.
+    Fetch {
+        /// Dictionary language to fetch (defaults to the config's custom language, else `ja`).
+        #[arg(long)]
+        lang: Option<String>,
+    },
 }
 
 /// The `prh` subcommands.

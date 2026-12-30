@@ -21,16 +21,20 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use tzlint_ast::morphology::Lang;
-use tzlint_core::io::{MAX_CONFIG, MAX_FILE};
+use tzlint_core::io::{MAX_CONFIG, MAX_DICT, MAX_FILE};
 use tzlint_core::{
-    CacheKey, Config, ConfigFormat, DictId, DictSource, DocumentCache, Host, MorphologyRegistry,
-    ProcessorConfig, RegionRules, Registry, cache_key_with_fingerprint, config_fingerprint,
-    discover, lint_document, provision_dictionary, provision_dictionary_from_url,
+    CacheKey, Config, ConfigFormat, DEFAULT_JA_DICT, DefaultDict, DictId, DictSource,
+    DocumentCache, Host, MorphologyRegistry, MorphologySetting, ProcessorConfig, RegionRules,
+    Registry, cache_key_with_fingerprint, config_fingerprint, decompress_dictionary,
+    default_dictionary, discover, lint_document, provision_dictionary,
+    provision_dictionary_from_url,
 };
 use tzlint_morphology_native::LinderaProvider;
 use tzlint_pdk::{Diagnostic, WhitespaceProvider};
 
-use crate::cli::{Cli, Command, OutputFormat, PrhCommand, RuleListFormat, RulesCommand};
+use crate::cli::{
+    Cli, Command, DictCommand, OutputFormat, PrhCommand, RuleListFormat, RulesCommand,
+};
 use crate::expand;
 use crate::output::{self, FileReport};
 use crate::prh_dict;
@@ -66,30 +70,181 @@ struct Miss {
     path: PathBuf,
     ext: Option<String>,
     source: String,
-    key: Option<CacheKey>,
 }
 
 fn normalized_ext(ext: Option<&str>) -> Option<String> {
     ext.map(|e| e.to_ascii_lowercase())
 }
 
-/// Compute the cache key's morphology fingerprint for `rules` from the configured pin, without
-/// loading/provisioning the dictionary. A dummy provider with the same language and pin produces
-/// the exact same fingerprint `MorphologyRegistry::fingerprint` computes for a real registry.
+/// Compute a morphology fingerprint without loading/provisioning a dictionary. A dummy provider
+/// with the same language and pin produces the exact same fingerprint
+/// `MorphologyRegistry::fingerprint` computes for a real registry.
+fn dummy_morphology_fingerprint(lang: Lang, pin: [u8; 32], rules: &RegionRules) -> Vec<u8> {
+    let mut registry = MorphologyRegistry::new();
+    registry.insert(
+        Box::new(WhitespaceProvider::new(lang)),
+        DictId::from_pin(pin),
+    );
+    registry.fingerprint(rules)
+}
+
+/// Compute the cache key's morphology fingerprint for `rules` from an explicitly configured pin,
+/// without loading/provisioning the dictionary. `Auto` and `Disabled` yield an empty fingerprint
+/// here; `Auto` lookups derive theirs per-run from the host's default-dictionary cache state.
 fn morphology_fingerprint_for(config: &Config, rules: &RegionRules) -> Vec<u8> {
-    let Some(morphology) = &config.morphology else {
+    let Some(morphology) = config.morphology.custom() else {
         return Vec::new();
     };
     let lang = match morphology.lang.as_str() {
         "ja" => Lang::JA,
         _ => return Vec::new(),
     };
-    let mut registry = MorphologyRegistry::new();
-    registry.insert(
-        Box::new(WhitespaceProvider::new(lang)),
-        DictId::from_pin(morphology.pin),
+    dummy_morphology_fingerprint(lang, morphology.pin, rules)
+}
+
+/// The environment variable that disables automatic default-dictionary provisioning when set to
+/// `"1"` or `"true"` (case-insensitive).
+const NO_DEFAULT_DICT_ENV: &str = "TZLINT_NO_DEFAULT_DICT";
+
+/// Whether a raw environment value disables default-dictionary auto-provisioning.
+fn value_disables_default_dict(value: &str) -> bool {
+    value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true")
+}
+
+/// Whether the CLI flag or `TZLINT_NO_DEFAULT_DICT` disables automatic default-dictionary use.
+fn default_dictionary_disabled(cli: &Cli) -> bool {
+    cli.no_default_dictionary
+        || std::env::var_os(NO_DEFAULT_DICT_ENV)
+            .and_then(|value| value.to_str().map(value_disables_default_dict))
+            .unwrap_or(false)
+}
+
+/// The built-in default dictionary required by the active rules in `plans`, if any. Today only
+/// Japanese ships a built-in default.
+fn auto_default_for_plans(plans: &PlanMap) -> Option<&'static DefaultDict> {
+    let needs_ja = plans
+        .values()
+        .any(|plan| plan.region_rules.required_langs().contains(&Lang::JA));
+    if !needs_ja {
+        return None;
+    }
+    Some(&DEFAULT_JA_DICT)
+}
+
+/// The cache directory for the default dictionary: the host's user-level shared cache when
+/// available, otherwise the project-local `.tzlint/dict` fallback.
+fn default_cache_dir(host: &dyn Host, cwd: &Path) -> PathBuf {
+    host.default_dict_cache_dir()
+        .unwrap_or_else(|| cwd.join(".tzlint").join("dict"))
+}
+
+/// The hash-addressed cache file path for a built-in default dictionary.
+fn default_cache_path(cache_dir: &Path, default: &DefaultDict) -> PathBuf {
+    cache_dir.join(format!("{}.dict", default.pin_hex))
+}
+
+/// Per-run cache-lookup state for `MorphologySetting::Auto`.
+struct AutoDefaultLookup {
+    default: &'static DefaultDict,
+    cached: bool,
+    fetch_supported: bool,
+}
+
+/// The morphology fingerprint to use when *looking up* a cached result for `plan`.
+/// `None` forces a cache miss so an offline-fallback entry cached under the empty fingerprint
+/// cannot suppress a provisioning attempt when the host can fetch the default dictionary.
+fn lookup_morphology_fingerprint(
+    config: &Config,
+    plan: &Plan,
+    auto: Option<&AutoDefaultLookup>,
+) -> Option<Vec<u8>> {
+    match &config.morphology {
+        MorphologySetting::Custom(_) | MorphologySetting::Disabled => {
+            Some(plan.morphology_fingerprint.clone())
+        }
+        MorphologySetting::Auto => match auto {
+            None => Some(Vec::new()),
+            Some(auto) => {
+                let needs_ja = plan.region_rules.required_langs().contains(&Lang::JA);
+                if !needs_ja {
+                    return Some(Vec::new());
+                }
+                if auto.cached {
+                    Some(
+                        auto.default
+                            .pin()
+                            .map(|pin| {
+                                dummy_morphology_fingerprint(Lang::JA, pin, &plan.region_rules)
+                            })
+                            .unwrap_or_default(),
+                    )
+                } else if auto.fetch_supported {
+                    None
+                } else {
+                    Some(Vec::new())
+                }
+            }
+        },
+    }
+}
+
+/// Build the document cache key for one source from a precomputed config fingerprint and the
+/// effective morphology fingerprint.
+fn document_cache_key_for(
+    config_fp: &[u8; 32],
+    source: &str,
+    ext: Option<&str>,
+    plan: &Plan,
+    morphology_fingerprint: &[u8],
+    registry: &Registry,
+) -> CacheKey {
+    let processor = registry
+        .for_ext(ext)
+        .extensions()
+        .first()
+        .copied()
+        .unwrap_or("");
+    let mut rule_versions: Vec<(&str, &str)> = plan
+        .region_rules
+        .rule_ids()
+        .into_iter()
+        .map(|id| (id, BUILTIN_RULE_VERSION))
+        .collect();
+    rule_versions.extend(
+        plan.plugin_versions
+            .iter()
+            .map(|(id, version)| (id.as_str(), version.as_str())),
     );
-    registry.fingerprint(rules)
+    cache_key_with_fingerprint(
+        source,
+        processor,
+        config_fp,
+        &rule_versions,
+        morphology_fingerprint,
+    )
+}
+
+/// Emit the standard warning when automatic default-dictionary provisioning is unavailable.
+fn warn_default_dict_unavailable(stderr: &mut dyn Write, reason: impl std::fmt::Display) {
+    let reason_text = reason.to_string();
+    let reason = output::sanitize_terminal_text(&reason_text);
+    let _ = writeln!(
+        stderr,
+        "warning: default morphology dictionary unavailable ({reason}); morphology rules skipped. Configure 'morphology', pre-fetch with 'tzlint dict fetch', or silence with 'morphology: false' / --no-default-dictionary."
+    );
+}
+
+/// Build the morphology registry from provisioned dictionary bytes, mapping backend failures into
+/// a human-readable message.
+fn registry_from_dictionary_bytes(
+    bytes: &[u8],
+    pin: [u8; 32],
+) -> Result<MorphologyRegistry, String> {
+    let provider = LinderaProvider::from_dictionary_bytes(bytes)
+        .map_err(|e| format!("morphology dictionary: {e}"))?;
+    let mut registry = MorphologyRegistry::new();
+    registry.insert(Box::new(provider), DictId::from_pin(pin));
+    Ok(registry)
 }
 
 /// Build the lint plan for one normalized extension (`None` = stdin/Markdown).
@@ -205,6 +360,7 @@ pub fn run(cli: &Cli, host: &dyn Host, cwd: &Path, streams: &mut Streams) -> Exi
         Command::Rules { command } => rules_cmd(cli, host, cwd, command, streams),
         Command::Prh { command } => prh_cmd(host, command, streams),
         Command::Lsp => lsp(cli, host, cwd, streams),
+        Command::Dict { command } => dict_cmd(cli, host, cwd, command, streams),
     };
     match result {
         Ok(status) => status,
@@ -222,48 +378,75 @@ pub fn run(cli: &Cli, host: &dyn Host, cwd: &Path, streams: &mut Streams) -> Exi
 }
 
 /// Build the per-run morphology registry from `config.morphology`, or `None` when no dictionary is
-/// configured or no rule active in *this run* needs one.
+/// needed.
 ///
-/// Returns `None` — doing no network or disk work — unless BOTH hold: the config names a
-/// `morphology` source, AND some rule applying to an input actually being processed requires a
-/// Japanese morphology table. The second gate is keyed to the run's effective `inputs`, NOT to
-/// every configured format: a JA rule enabled only under `formats.csv…` must not provision — let
-/// alone fatally fail to provision — the dictionary on a run that lints no CSV. A configured-but-
-/// unused dictionary is never provisioned, and a run with no active morphology rule keeps a cache
-/// key byte-identical to a pre-morphology run (an empty registry folds to an empty fingerprint).
-/// When both hold, the compressed container is provisioned through the [`Host`] (and cached),
-/// verified against the pin, decompressed in memory, and bridged into a [`LinderaProvider`].
-///
-/// A provisioning or load failure is surfaced as the run's error rather than silently skipping the
-/// rule: a misconfigured or unreachable dictionary is an operator problem that should fail loudly.
-/// The `DictId` is the same pin the cache file is addressed by, so a dictionary upgrade changes both
-/// the cache file and the morphology fingerprint.
+/// - `Disabled` returns `None` silently.
+/// - `Custom` keeps strict provisioning semantics: a failure aborts the run.
+/// - `Auto` uses the built-in default dictionary when an active rule needs a supported language
+///   and auto-provisioning is not disabled by `--no-default-dictionary` / `TZLINT_NO_DEFAULT_DICT`.
+///   Automatic fetch failures warn on stderr and skip morphology so surface rules still run.
 fn build_morphology_registry(
     host: &dyn Host,
     cwd: &Path,
+    cli: &Cli,
     config: &Config,
     plans: &PlanMap,
+    stderr: &mut dyn Write,
 ) -> Result<Option<MorphologyRegistry>, String> {
-    let Some(morphology) = &config.morphology else {
-        return Ok(None);
+    let morphology = match &config.morphology {
+        MorphologySetting::Disabled => return Ok(None),
+        MorphologySetting::Custom(morphology) => morphology,
+        MorphologySetting::Auto => {
+            if default_dictionary_disabled(cli) {
+                return Ok(None);
+            }
+            let Some(default) = auto_default_for_plans(plans) else {
+                return Ok(None);
+            };
+            let Some(pin) = default.pin() else {
+                warn_default_dict_unavailable(stderr, "invalid pinned hash");
+                return Ok(None);
+            };
+            let cache_dir = default_cache_dir(host, cwd);
+            let bytes = if host.supports_default_dict_fetch() {
+                match provision_dictionary_from_url(host, &cache_dir, default.url, &pin) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        warn_default_dict_unavailable(stderr, error);
+                        return Ok(None);
+                    }
+                }
+            } else {
+                // Network-free hosts can still consume a pre-cached default dictionary without
+                // attempting a fetch (or emitting a warning when none is present).
+                let cache_path = default_cache_path(&cache_dir, default);
+                let Ok(compressed) = host.read_bytes(&cache_path, MAX_DICT) else {
+                    return Ok(None);
+                };
+                match decompress_dictionary(&compressed, &pin) {
+                    Ok(bytes) => bytes,
+                    Err(_) => return Ok(None),
+                }
+            };
+            return match registry_from_dictionary_bytes(&bytes, pin) {
+                Ok(registry) => Ok(Some(registry)),
+                Err(error) => {
+                    warn_default_dict_unavailable(stderr, error);
+                    Ok(None)
+                }
+            };
+        }
     };
-    // The dictionary serves exactly one language — `morphology.lang`, which the config layer has
-    // already constrained to the supported set ("ja" today; `RawMorphology::resolve` rejects the
-    // rest with `UnsupportedMorphologyLang`). Resolve it to a `Lang` rather than assuming Japanese,
-    // so when ko/zh dictionaries become configurable this gate already targets the right language
-    // (ko/zh additionally need the bridge's `Tagset`/`Lang` and the rules — a separate milestone).
+
+    // Custom: the dictionary serves exactly one language — `morphology.lang`, which the config
+    // layer has already constrained to the supported set ("ja" today).
     let dict_lang = match morphology.lang.as_str() {
         "ja" => Lang::JA,
         // Unreachable: config validation rejects any other language before we reach here. Skip
         // provisioning rather than panic if that invariant ever changes upstream.
         _ => return Ok(None),
     };
-    // Provision only when a rule active for an input *in this run* needs that language. Each input
-    // is checked under the same region it is linted with: stdin (and any markdown file) under the
-    // base rules, every other file under its extension's rules — which fold in that format's column
-    // overlays (a column may re-enable a base-disabled rule). Keying on the run's inputs rather than
-    // `config.formats` avoids provisioning — and a fatal provision failure — for a morphology rule
-    // scoped to a format not present in the run.
+    // Provision only when a rule active for an input *in this run* needs that language.
     let needs_dict = plans
         .values()
         .any(|plan| plan.region_rules.required_langs().contains(&dict_lang));
@@ -282,11 +465,79 @@ fn build_morphology_registry(
     }
     .map_err(|e| format!("morphology dictionary: {e}"))?;
 
-    let provider = LinderaProvider::from_dictionary_bytes(&bytes)
+    registry_from_dictionary_bytes(&bytes, morphology.pin).map(Some)
+}
+
+/// `dict`: provision, verify, and cache a morphology dictionary explicitly.
+fn dict_cmd(
+    cli: &Cli,
+    host: &dyn Host,
+    cwd: &Path,
+    command: &DictCommand,
+    streams: &mut Streams,
+) -> Result<ExitStatus, String> {
+    let stdout: &mut dyn Write = &mut *streams.stdout;
+    let stderr: &mut dyn Write = &mut *streams.stderr;
+    match command {
+        DictCommand::Fetch { lang } => {
+            let (config, _base_dir) = load_config(cli, host, cwd, stderr)?;
+            let (cache_dir, pin, bytes) = match &config.morphology {
+                MorphologySetting::Custom(morphology) => {
+                    let cache_dir = cwd.join(".tzlint").join("dict");
+                    let bytes = match &morphology.source {
+                        DictSource::Path(path) => {
+                            provision_dictionary(host, &cache_dir, &cwd.join(path), &morphology.pin)
+                        }
+                        DictSource::Url(url) => {
+                            provision_dictionary_from_url(host, &cache_dir, url, &morphology.pin)
+                        }
+                    }
+                    .map_err(|e| format!("morphology dictionary: {e}"))?;
+                    (cache_dir, morphology.pin, bytes)
+                }
+                MorphologySetting::Disabled => {
+                    let Some(requested) = lang.as_deref() else {
+                        return Err(
+                            "morphology is disabled in the config (`morphology: false`); pass `--lang <lang>` to fetch a dictionary explicitly".to_string()
+                        );
+                    };
+                    let default = default_dictionary(requested).ok_or_else(|| {
+                        format!("no default dictionary for language '{requested}'")
+                    })?;
+                    fetch_default_dictionary(host, cwd, default)?
+                }
+                MorphologySetting::Auto => {
+                    let requested = lang.as_deref().unwrap_or("ja");
+                    let default = default_dictionary(requested).ok_or_else(|| {
+                        format!("no default dictionary for language '{requested}'")
+                    })?;
+                    fetch_default_dictionary(host, cwd, default)?
+                }
+            };
+            // Verify the container decompresses (the pin check happens inside provisioning).
+            let _ = bytes;
+            let pin_hex = blake3::Hash::from(pin).to_hex().to_string();
+            let cache_path = cache_dir.join(format!("{pin_hex}.dict"));
+            writeln!(stdout, "cache: {}", cache_path.display()).map_err(|e| e.to_string())?;
+            writeln!(stdout, "pin: {pin_hex}").map_err(|e| e.to_string())?;
+            Ok(ExitStatus::Clean)
+        }
+    }
+}
+
+/// Provision a built-in default dictionary into the shared cache directory.
+fn fetch_default_dictionary(
+    host: &dyn Host,
+    cwd: &Path,
+    default: &DefaultDict,
+) -> Result<(PathBuf, [u8; 32], Vec<u8>), String> {
+    let pin = default
+        .pin()
+        .ok_or_else(|| "default dictionary has an invalid pinned hash".to_string())?;
+    let cache_dir = default_cache_dir(host, cwd);
+    let bytes = provision_dictionary_from_url(host, &cache_dir, default.url, &pin)
         .map_err(|e| format!("morphology dictionary: {e}"))?;
-    let mut registry = MorphologyRegistry::new();
-    registry.insert(Box::new(provider), DictId::from_pin(morphology.pin));
-    Ok(Some(registry))
+    Ok((cache_dir, pin, bytes))
 }
 
 /// `lint`: read, lint, and render each file; exit `Findings` if any diagnostics, `Error` if any
@@ -322,6 +573,22 @@ fn lint(
     // config once for the whole run.
     let plans = build_plans(&config, &inputs, &loaded_plugins)?;
     let config_fp = config_fingerprint(&config).ok();
+    // For `Auto`, decide up front whether the default dictionary is already cached so warm cache
+    // lookups use the pinned morphology fingerprint and skip dictionary provisioning.
+    let auto_lookup = if matches!(&config.morphology, MorphologySetting::Auto)
+        && !default_dictionary_disabled(cli)
+    {
+        auto_default_for_plans(&plans).map(|default| {
+            let cache_dir = default_cache_dir(host, cwd);
+            AutoDefaultLookup {
+                default,
+                cached: host.exists(&default_cache_path(&cache_dir, default)),
+                fetch_supported: host.supports_default_dict_fetch(),
+            }
+        })
+    } else {
+        None
+    };
 
     // Persistent cache: load the on-disk file (best-effort) so a repeat run on unchanged content
     // skips parse+lint, and write it back afterwards. `--no-cache` skips both ends. (stdin is
@@ -359,31 +626,12 @@ fn lint(
             }
             continue;
         };
-        let key = if let (Some(cache), Some(fp)) = (cache.as_mut(), config_fp.as_ref()) {
-            let processor = registry
-                .for_ext(ext.as_deref())
-                .extensions()
-                .first()
-                .copied()
-                .unwrap_or("");
-            let mut rule_versions: Vec<(&str, &str)> = plan
-                .region_rules
-                .rule_ids()
-                .into_iter()
-                .map(|id| (id, BUILTIN_RULE_VERSION))
-                .collect();
-            rule_versions.extend(
-                plan.plugin_versions
-                    .iter()
-                    .map(|(id, version)| (id.as_str(), version.as_str())),
-            );
-            let key = cache_key_with_fingerprint(
-                &source,
-                processor,
-                fp,
-                &rule_versions,
-                &plan.morphology_fingerprint,
-            );
+        let lookup = lookup_morphology_fingerprint(&config, plan, auto_lookup.as_ref());
+        if let (Some(lookup_fp), Some(cache), Some(fp)) =
+            (lookup.as_ref(), cache.as_mut(), config_fp.as_ref())
+        {
+            let key =
+                document_cache_key_for(fp, &source, ext.as_deref(), plan, lookup_fp, &registry);
             if let Some(diagnostics) = cache.get(&key) {
                 if let Some(slot) = outcomes.get_mut(idx) {
                     *slot = Some(Ok(FileReport {
@@ -394,23 +642,19 @@ fn lint(
                 }
                 continue;
             }
-            Some(key)
-        } else {
-            None
-        };
+        }
         misses.push(Miss {
             idx,
             path: path.clone(),
             ext,
             source,
-            key,
         });
     }
 
     // Provision morphology lazily: only when there is actual lint work (stdin or a cache miss).
     // A fully warm cache skips decompressing and loading the dictionary entirely.
     let morphology = if inputs.stdin || !misses.is_empty() {
-        build_morphology_registry(host, cwd, &config, &plans)?
+        build_morphology_registry(host, cwd, cli, &config, &plans, stderr)?
     } else {
         None
     };
@@ -517,7 +761,24 @@ fn lint(
             };
             match result {
                 Ok(diagnostics) => {
-                    if let (Some(cache), Some(key)) = (cache.as_mut(), miss.key) {
+                    // Write-time key uses the ACTUAL provisioned morphology fingerprint, so an
+                    // offline `Auto` fallback is cached under the empty fingerprint and can never
+                    // masquerade as a pinned-dictionary result.
+                    if let (Some(cache), Some(fp)) = (cache.as_mut(), config_fp.as_ref())
+                        && let Some(plan) = plans.get(&miss.ext)
+                    {
+                        let morphology_fingerprint = morphology
+                            .as_ref()
+                            .map(|registry| registry.fingerprint(&plan.region_rules))
+                            .unwrap_or_default();
+                        let key = document_cache_key_for(
+                            fp,
+                            &miss.source,
+                            miss.ext.as_deref(),
+                            plan,
+                            &morphology_fingerprint,
+                            &registry,
+                        );
                         cache.insert(key, diagnostics.clone());
                     }
                     if let Some(slot) = outcomes.get_mut(miss.idx) {
@@ -651,10 +912,10 @@ fn fix(
     // Precompute one plan per distinct extension (plus `None` for stdin).
     let plans = build_plans(&config, &inputs, &loaded_plugins)?;
 
-    // One morphology registry for the whole fix run, provisioned once — but only when configured AND
-    // a JA rule is active for the run's actual inputs (above); a provisioning failure aborts before
-    // any file is touched.
-    let morphology = build_morphology_registry(host, cwd, &config, &plans)?;
+    // One morphology registry for the whole fix run, provisioned once — but only when needed by the
+    // run's actual inputs. `Custom` provisioning failures abort before any file is touched; `Auto`
+    // failures warn and fall back to surface rules only.
+    let morphology = build_morphology_registry(host, cwd, cli, &config, &plans, stderr)?;
 
     // When stdin is a target, stdout carries the fixed stdin document (a pass-through filter), so
     // ALL progress/summary moves to stderr to keep stdout pure data. Without stdin, progress and
@@ -1035,7 +1296,7 @@ fn lsp(
         Some("tsv".to_string()),
         plan_for(&config, Some("tsv"), &loaded_plugins)?,
     );
-    let morphology = build_morphology_registry(host, cwd, &config, &plans)?;
+    let morphology = build_morphology_registry(host, cwd, cli, &config, &plans, stderr)?;
     let md_rules = plans
         .remove(&None)
         .map(|plan| plan.region_rules)
@@ -1193,6 +1454,10 @@ mod tests {
         bytes: RefCell<HashMap<PathBuf, Vec<u8>>>,
         dirs: RefCell<HashMap<PathBuf, Vec<DirEntry>>>,
         writes: RefCell<usize>,
+        fetch_supported: std::cell::Cell<bool>,
+        fetch_response: RefCell<Option<Result<Vec<u8>, String>>>,
+        fetches: RefCell<Vec<String>>,
+        dict_cache_dir: Option<PathBuf>,
     }
 
     impl MockHost {
@@ -1202,7 +1467,20 @@ mod tests {
                 bytes: RefCell::new(HashMap::new()),
                 dirs: RefCell::new(HashMap::new()),
                 writes: RefCell::new(0),
+                fetch_supported: std::cell::Cell::new(false),
+                fetch_response: RefCell::new(None),
+                fetches: RefCell::new(Vec::new()),
+                dict_cache_dir: None,
             }
+        }
+
+        fn enable_default_fetch(&self, response: Result<Vec<u8>, String>) {
+            self.fetch_supported.set(true);
+            *self.fetch_response.borrow_mut() = Some(response);
+        }
+
+        fn fetched_urls(&self) -> Vec<String> {
+            self.fetches.borrow().clone()
         }
         fn with(path: &str, contents: &str) -> Self {
             let host = MockHost::new();
@@ -1272,9 +1550,11 @@ mod tests {
         }
         fn write_atomic(&self, path: &Path, contents: &[u8]) -> Result<(), IoError> {
             *self.writes.borrow_mut() += 1;
-            let text =
-                String::from_utf8(contents.to_vec()).map_err(|e| IoError::Other(e.to_string()))?;
-            self.files.borrow_mut().insert(path.to_path_buf(), text);
+            if let Ok(text) = std::str::from_utf8(contents) {
+                self.files
+                    .borrow_mut()
+                    .insert(path.to_path_buf(), text.to_string());
+            }
             self.bytes
                 .borrow_mut()
                 .insert(path.to_path_buf(), contents.to_vec());
@@ -1300,6 +1580,24 @@ mod tests {
                 .cloned()
                 .ok_or(IoError::NotFound)
         }
+        fn fetch(&self, url: &str, limit: usize) -> Result<Vec<u8>, IoError> {
+            self.fetches.borrow_mut().push(url.to_string());
+            match self.fetch_response.borrow().clone() {
+                Some(Ok(bytes)) if bytes.len() > limit => Err(IoError::TooLarge { limit }),
+                Some(Ok(bytes)) => Ok(bytes),
+                Some(Err(message)) => Err(IoError::Other(message)),
+                None => Err(IoError::Other("network fetch unavailable".to_string())),
+            }
+        }
+        fn create_dir_all(&self, _dir: &Path) -> Result<(), IoError> {
+            Ok(())
+        }
+        fn supports_default_dict_fetch(&self) -> bool {
+            self.fetch_supported.get()
+        }
+        fn default_dict_cache_dir(&self) -> Option<PathBuf> {
+            self.dict_cache_dir.clone()
+        }
     }
 
     fn cli(command: Command) -> Cli {
@@ -1309,7 +1607,16 @@ mod tests {
             verbose: false,
             no_cache: false,
             jobs: None,
+            no_default_dictionary: false,
         }
+    }
+
+    fn dict_fetch_cli(lang: Option<&str>) -> Cli {
+        cli(Command::Dict {
+            command: DictCommand::Fetch {
+                lang: lang.map(str::to_string),
+            },
+        })
     }
 
     fn lint_cli(path: &str, format: OutputFormat) -> Cli {
@@ -2477,6 +2784,298 @@ mod tests {
         c.config = Some(PathBuf::from("c.json"));
         let (status, _out, err) = run_capture(&c, &host);
         assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+    }
+
+    /// A valid zstd blob decompressing to a small payload (the same fixture used by the core dict
+    /// tests). Enough for provisioning's pin + decompression verification in CLI tests.
+    const DICT_ZST_FIXTURE: &[u8] = &[
+        0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58, 0x21, 0x02, 0x00, 0x74, 0x73, 0x75, 0x7a, 0x75, 0x6c,
+        0x69, 0x6e, 0x74, 0x20, 0x6d, 0x6f, 0x72, 0x70, 0x68, 0x6f, 0x6c, 0x6f, 0x67, 0x79, 0x20,
+        0x64, 0x69, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x61, 0x72, 0x79, 0x20, 0x66, 0x69, 0x78, 0x74,
+        0x75, 0x72, 0x65, 0x20, 0xe2, 0x80, 0x94, 0x20, 0xe5, 0xbd, 0xa2, 0xe6, 0x85, 0x8b, 0xe7,
+        0xb4, 0xa0, 0xe8, 0xbe, 0x9e, 0xe6, 0x9b, 0xb8, 0xe3, 0x83, 0x86, 0xe3, 0x82, 0xb9, 0xe3,
+        0x83, 0x88, 0x85, 0x9e, 0x8c, 0x61,
+    ];
+
+    #[test]
+    fn env_value_disables_default_dict_only_for_one_or_true() {
+        for on in ["1", "true", "TRUE", "True"] {
+            assert!(value_disables_default_dict(on), "{on}");
+        }
+        for off in ["0", "false", "FALSE", "", "yes"] {
+            assert!(!value_disables_default_dict(off), "{off}");
+        }
+    }
+
+    #[test]
+    fn morphology_false_skips_morphology_silently_without_fetching() {
+        let host = MockHost::new();
+        host.put("a.md", "# 見出し\n\nふつうの文。\n");
+        host.put("c.json", r#"{ "language": "ja", "morphology": false }"#);
+        host.enable_default_fetch(Err("must not be called".to_string()));
+        let mut c = lint_cli("a.md", OutputFormat::Text);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+        assert!(host.fetched_urls().is_empty());
+        assert!(
+            !err.contains("warning: default morphology dictionary"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn auto_fetch_failure_warns_and_continues_with_surface_rules() {
+        let host = MockHost::new();
+        host.put("a.md", "# 見出し\n\nﾊﾛｰ\n");
+        host.put("c.json", r#"{ "language": "ja" }"#);
+        host.enable_default_fetch(Err("offline".to_string()));
+        let mut c = lint_cli("a.md", OutputFormat::Text);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Findings, "err=<{err}>");
+        assert!(out.contains("no-hankaku-kana"), "{out}");
+        assert_eq!(
+            host.fetched_urls(),
+            vec![DEFAULT_JA_DICT.url.to_string()],
+            "auto mode must fetch the built-in default URL"
+        );
+        assert!(
+            err.contains(
+                "warning: default morphology dictionary unavailable (offline); morphology rules skipped. Configure 'morphology', pre-fetch with 'tzlint dict fetch', or silence with 'morphology: false' / --no-default-dictionary."
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn no_default_dictionary_flag_skips_fetch_silently() {
+        let host = MockHost::new();
+        host.put("a.md", "# 見出し\n\nふつうの文。\n");
+        host.put("c.json", r#"{ "language": "ja" }"#);
+        host.enable_default_fetch(Err("offline".to_string()));
+        let mut c = lint_cli("a.md", OutputFormat::Text);
+        c.config = Some(PathBuf::from("c.json"));
+        c.no_default_dictionary = true;
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+        assert!(host.fetched_urls().is_empty());
+        assert!(
+            !err.contains("warning: default morphology dictionary"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn auto_without_a_required_default_language_touches_no_disk_or_network() {
+        let host = MockHost::new();
+        host.put("a.md", "# 見出し\n\nふつうの文。\n");
+        host.put("c.json", r#"{ "rules": { "no-doubled-joshi": false } }"#);
+        host.enable_default_fetch(Err("offline".to_string()));
+        let mut c = lint_cli("a.md", OutputFormat::Text);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+        assert!(host.fetched_urls().is_empty());
+        assert!(
+            !err.contains("warning: default morphology dictionary"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn auto_offline_fallback_caches_empty_fingerprint_and_never_poisons_pinned_lookup() {
+        const SOURCE: &str = "# 見出し\n\nふつうの文。\n";
+        let host = MockHost::new();
+        host.put("a.md", SOURCE);
+        host.put("c.json", r#"{ "language": "ja" }"#);
+        host.enable_default_fetch(Err("offline".to_string()));
+        let mut c = lint_cli("a.md", OutputFormat::Text);
+        c.config = Some(PathBuf::from("c.json"));
+
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+        assert_eq!(host.fetched_urls(), vec![DEFAULT_JA_DICT.url.to_string()]);
+
+        let config = Config::parse(r#"{ "language": "ja" }"#, ConfigFormat::Json).unwrap();
+        let rr = crate::rules::region_rules_for(&config, Some("md"));
+        let fp = config_fingerprint(&config).unwrap();
+        let rule_versions: Vec<(&str, &str)> = rr
+            .rule_ids()
+            .into_iter()
+            .map(|id| (id, BUILTIN_RULE_VERSION))
+            .collect();
+        let pin = DEFAULT_JA_DICT.pin().unwrap();
+        let mut reg = MorphologyRegistry::new();
+        reg.insert(
+            Box::new(WhitespaceProvider::new(Lang::JA)),
+            DictId::from_pin(pin),
+        );
+        let pinned_fp = reg.fingerprint(&rr);
+        let empty_key = cache_key_with_fingerprint(SOURCE, "md", &fp, &rule_versions, &[]);
+        let pinned_key = cache_key_with_fingerprint(SOURCE, "md", &fp, &rule_versions, &pinned_fp);
+        let cache_text = host.read("/work/.tzlintcache").expect("cache written");
+        assert!(
+            cache_text.contains(&empty_key.to_hex()),
+            "offline fallback must cache under the empty morphology fingerprint"
+        );
+        assert!(
+            !cache_text.contains(&pinned_key.to_hex()),
+            "offline fallback must not poison the pinned morphology key"
+        );
+
+        // With a default-dict cache file now present, lookup switches to the pinned key. The
+        // offline entry must not satisfy it: a fresh fetch attempt proves isolation.
+        let default_cache_file = format!("/work/.tzlint/dict/{}.dict", DEFAULT_JA_DICT.pin_hex);
+        host.put_bytes(&default_cache_file, b"not-the-pinned-blob");
+        host.fetches.borrow_mut().clear();
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+        assert_eq!(
+            host.fetched_urls(),
+            vec![DEFAULT_JA_DICT.url.to_string()],
+            "pinned lookup must not reuse the empty-fingerprint offline entry"
+        );
+        assert!(
+            err.contains("warning: default morphology dictionary unavailable"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn auto_warm_pinned_cache_hit_skips_default_dictionary_fetch() {
+        const SOURCE: &str = "# 見出し\n\nふつうの文。\n";
+        let host = MockHost::new();
+        host.put("a.md", SOURCE);
+        host.put("c.json", r#"{ "language": "ja" }"#);
+        let default_cache_file = format!("/work/.tzlint/dict/{}.dict", DEFAULT_JA_DICT.pin_hex);
+        host.put_bytes(&default_cache_file, b"cached-default-blob");
+        host.enable_default_fetch(Err("offline".to_string()));
+
+        let config = Config::parse(r#"{ "language": "ja" }"#, ConfigFormat::Json).unwrap();
+        let rr = crate::rules::region_rules_for(&config, Some("md"));
+        let fp = config_fingerprint(&config).unwrap();
+        let rule_versions: Vec<(&str, &str)> = rr
+            .rule_ids()
+            .into_iter()
+            .map(|id| (id, BUILTIN_RULE_VERSION))
+            .collect();
+        let pin = DEFAULT_JA_DICT.pin().unwrap();
+        let mut reg = MorphologyRegistry::new();
+        reg.insert(
+            Box::new(WhitespaceProvider::new(Lang::JA)),
+            DictId::from_pin(pin),
+        );
+        let pinned_fp = reg.fingerprint(&rr);
+        let key = cache_key_with_fingerprint(SOURCE, "md", &fp, &rule_versions, &pinned_fp);
+        let mut cache = DocumentCache::new();
+        cache.insert(key, Vec::new());
+        cache.save(&host, Path::new("/work/.tzlintcache")).unwrap();
+
+        let mut c = lint_cli("a.md", OutputFormat::Text);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+        assert!(host.fetched_urls().is_empty());
+        assert!(
+            !err.contains("warning: default morphology dictionary"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn auto_non_fetch_host_skips_silently_when_default_dict_is_absent() {
+        let host = MockHost::new();
+        host.put("a.md", "# 見出し\n\nふつうの文。\n");
+        host.put("c.json", r#"{ "language": "ja" }"#);
+        let mut c = lint_cli("a.md", OutputFormat::Text);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+        assert!(host.fetched_urls().is_empty());
+        assert!(
+            !err.contains("warning: default morphology dictionary"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn dict_fetch_custom_path_succeeds_and_prints_cache_path_and_pin() {
+        let host = MockHost::new();
+        host.put_bytes("/work/ja.dict.zst", DICT_ZST_FIXTURE);
+        let pin = blake3::hash(DICT_ZST_FIXTURE).to_hex().to_string();
+        host.put(
+            "c.json",
+            &format!(r#"{{ "morphology": {{ "path": "ja.dict.zst", "pin": "{pin}" }} }}"#),
+        );
+        let mut c = dict_fetch_cli(None);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+        let expected_path = format!("/work/.tzlint/dict/{pin}.dict");
+        assert!(out.contains(&expected_path), "{out}");
+        assert!(out.contains(&pin), "{out}");
+        assert!(host.bytes.borrow().contains_key(Path::new(&expected_path)));
+    }
+
+    #[test]
+    fn dict_fetch_failure_exits_error_code_2() {
+        let host = MockHost::new();
+        host.put(
+            "c.json",
+            &format!(r#"{{ "morphology": {{ "path": "missing.zst", "pin": "{PIN64}" }} }}"#),
+        );
+        let mut c = dict_fetch_cli(None);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Error);
+        assert_eq!(status.code(), 2);
+        assert!(err.contains("morphology dictionary"), "{err}");
+    }
+
+    #[test]
+    fn dict_fetch_default_attempts_builtin_url_and_fails_loudly_offline() {
+        let host = MockHost::new();
+        host.put("c.json", r#"{ "language": "ja" }"#);
+        host.enable_default_fetch(Err("offline".to_string()));
+        let mut c = dict_fetch_cli(None);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Error);
+        assert_eq!(host.fetched_urls(), vec![DEFAULT_JA_DICT.url.to_string()]);
+        assert!(err.contains("morphology dictionary"), "{err}");
+    }
+
+    #[test]
+    fn dict_fetch_disabled_config_errors_without_lang_and_explicit_lang_overrides() {
+        let host = MockHost::new();
+        host.put("c.json", r#"{ "morphology": false }"#);
+        host.enable_default_fetch(Err("offline".to_string()));
+        let mut c = dict_fetch_cli(None);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Error);
+        assert!(err.contains("disabled"), "{err}");
+        assert!(host.fetched_urls().is_empty());
+
+        let mut c = dict_fetch_cli(Some("ja"));
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, _err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Error);
+        assert_eq!(host.fetched_urls(), vec![DEFAULT_JA_DICT.url.to_string()]);
+    }
+
+    #[test]
+    fn dict_fetch_ignores_no_default_dictionary_flag() {
+        let host = MockHost::new();
+        host.put("c.json", r#"{ "language": "ja" }"#);
+        host.enable_default_fetch(Err("offline".to_string()));
+        let mut c = dict_fetch_cli(Some("ja"));
+        c.config = Some(PathBuf::from("c.json"));
+        c.no_default_dictionary = true;
+        let (status, _out, _err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Error);
+        assert_eq!(host.fetched_urls(), vec![DEFAULT_JA_DICT.url.to_string()]);
     }
 
     #[test]

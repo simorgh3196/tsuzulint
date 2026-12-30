@@ -41,13 +41,14 @@ pub use cache::{
 };
 pub use config::{
     CONFIG_SCHEMA, ColumnConfig, Config, ConfigError, ConfigFormat, DictSource, DiscoveredConfig,
-    FilterConfig, FilterNodeType, FormatConfig, MorphologyConfig, PluginConfig, Preset,
-    RuleSetting, ShadowedCandidate, discover, resolve,
+    FilterConfig, FilterNodeType, FormatConfig, MorphologyConfig, MorphologySetting, PluginConfig,
+    Preset, RuleSetting, ShadowedCandidate, discover, resolve,
 };
 pub use coords::{FileOffset, LocalSpan};
 pub use dict::container::{ContainerError, DictContainer, Member};
 pub use dict::{
-    DictError, decompress_dictionary, provision_dictionary, provision_dictionary_from_url,
+    DEFAULT_JA_DICT, DefaultDict, DictError, decompress_dictionary, default_dictionary,
+    provision_dictionary, provision_dictionary_from_url,
 };
 pub use engine::{Engine, EnginePlan, EngineScratch};
 pub use filter::apply_filters;

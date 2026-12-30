@@ -29,6 +29,51 @@ use ruzstd::decoding::{DEFAULT_MAX_WINDOW_SIZE, StreamingDecoder};
 use crate::io::{Host, IoError, MAX_DICT};
 use crate::net::{UrlPolicyError, validate_dictionary_url};
 
+/// A built-in default dictionary descriptor: the language it serves, its download URL, and the
+/// BLAKE3 pin over the compressed `.dict.zst` container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultDict {
+    /// The language code this dictionary serves (e.g. `"ja"`).
+    pub lang: &'static str,
+    /// The https URL the compressed dictionary container is fetched from.
+    pub url: &'static str,
+    /// The 64-character lowercase-hex BLAKE3 pin over the compressed container.
+    pub pin_hex: &'static str,
+}
+
+impl DefaultDict {
+    /// Decode [`pin_hex`](Self::pin_hex) into the 32-byte BLAKE3 pin, or `None` if it is not a
+    /// valid 64-character hex string. Panic-free on malformed constants.
+    #[must_use]
+    pub fn pin(&self) -> Option<[u8; 32]> {
+        blake3::Hash::from_hex(self.pin_hex)
+            .ok()
+            .map(|hash| *hash.as_bytes())
+    }
+}
+
+/// The built-in default Japanese morphology dictionary (IPADIC `.dict.zst` hosted as a GitHub
+/// release asset). The pin matches the artifact used by the benchmark configuration.
+pub const DEFAULT_JA_DICT: DefaultDict = DefaultDict {
+    lang: "ja",
+    url: "https://github.com/simorgh3196/tsuzulint/releases/download/dict-ja-ipadic-v1/ipadic.dict.zst",
+    pin_hex: "2b4e301558923497d4063dc46a04240284f002960b4a4d800545aa5ed2912494",
+};
+
+/// The built-in default dictionary for `lang`, if one ships in this build.
+///
+/// Matches the primary BCP-47 subtag case-insensitively (`"ja"`, `"JA"`, `"ja-JP"`, `"ja_JP"`),
+/// so an editor- or config-style language tag resolves to the same descriptor.
+#[must_use]
+pub fn default_dictionary(lang: &str) -> Option<&'static DefaultDict> {
+    let primary = lang.split(['-', '_']).next().unwrap_or(lang);
+    if primary.eq_ignore_ascii_case(DEFAULT_JA_DICT.lang) {
+        Some(&DEFAULT_JA_DICT)
+    } else {
+        None
+    }
+}
+
 /// A failure while provisioning a dictionary.
 #[derive(Debug)]
 pub enum DictError {
@@ -465,6 +510,22 @@ mod tests {
 
     fn pin_of(blob: &[u8]) -> [u8; 32] {
         *blake3::hash(blob).as_bytes()
+    }
+
+    #[test]
+    fn default_ja_dictionary_has_a_valid_pin_and_ssrf_safe_url() {
+        assert!(DEFAULT_JA_DICT.pin().is_some());
+        assert!(validate_dictionary_url(DEFAULT_JA_DICT.url).is_ok());
+    }
+
+    #[test]
+    fn default_dictionary_matches_ja_tags_and_rejects_others() {
+        for tag in ["ja", "JA", "ja-JP", "ja_JP"] {
+            assert_eq!(default_dictionary(tag), Some(&DEFAULT_JA_DICT), "{tag}");
+        }
+        for tag in ["", "en", "ko", "zh", "japanese"] {
+            assert_eq!(default_dictionary(tag), None, "{tag}");
+        }
     }
 
     /// A [`Host`] whose filesystem operations are the real [`NativeHost`] (so caching is exercised

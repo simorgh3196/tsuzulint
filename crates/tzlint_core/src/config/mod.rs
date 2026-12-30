@@ -62,11 +62,11 @@ pub struct Config {
     pub rules: BTreeMap<RuleId, RuleSetting>,
     /// Per-format settings (e.g. `formats.csv`), keyed by format id. Empty by default.
     pub formats: BTreeMap<String, FormatConfig>,
-    /// Optional morphology-dictionary source. `None` (the default) means no tokenizer is wired and
-    /// morphology-dependent rules stay inert — and the document cache key is byte-identical to a
-    /// pre-morphology run. `Some` makes the CLI provision a hash-pinned dictionary and register a
-    /// provider (see [`MorphologyConfig`]).
-    pub morphology: Option<MorphologyConfig>,
+    /// Morphology-dictionary provisioning mode. The default ([`MorphologySetting::Auto`]) uses the
+    /// built-in default dictionary when an active rule needs its language; `Disabled` silently skips
+    /// morphology rules, and `Custom` provisions an explicitly configured dictionary (see
+    /// [`MorphologyConfig`]).
+    pub morphology: MorphologySetting,
     /// Configured WebAssembly lint plugins (`.wasm` modules). Empty by default, keeping the
     /// document cache key byte-identical to a plugin-free run.
     pub plugins: Vec<PluginConfig>,
@@ -84,7 +84,7 @@ impl Default for Config {
             default_rules: true,
             rules: BTreeMap::new(),
             formats: BTreeMap::new(),
-            morphology: None,
+            morphology: MorphologySetting::Auto,
             plugins: Vec::new(),
             filters: FilterConfig::default(),
         }
@@ -152,6 +152,36 @@ pub struct PluginConfig {
     pub path: String,
     /// Optional 32-byte BLAKE3 pin over the `.wasm` bytes.
     pub pin: Option<[u8; 32]>,
+}
+
+/// How morphology dictionaries are provisioned for a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MorphologySetting {
+    /// Default: use the built-in default dictionary when an active rule needs its language.
+    #[default]
+    Auto,
+    /// Explicitly disable automatic morphology dictionary provisioning (skip morphology rules
+    /// silently).
+    Disabled,
+    /// Explicitly configured dictionary source and pin (provisioning failure is a hard error).
+    Custom(MorphologyConfig),
+}
+
+impl MorphologySetting {
+    /// The explicitly configured dictionary, if the setting is [`Custom`](Self::Custom).
+    #[must_use]
+    pub fn custom(&self) -> Option<&MorphologyConfig> {
+        match self {
+            MorphologySetting::Custom(config) => Some(config),
+            MorphologySetting::Auto | MorphologySetting::Disabled => None,
+        }
+    }
+
+    /// Whether morphology provisioning is explicitly disabled.
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, MorphologySetting::Disabled)
+    }
 }
 
 /// A resolved morphology-dictionary source (the validated form of the config `morphology` block).

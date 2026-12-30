@@ -15,7 +15,10 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{RuleId, Severity};
 
-use super::{Config, ConfigError, DictSource, FilterConfig, MorphologyConfig, PluginConfig};
+use super::{
+    Config, ConfigError, DictSource, FilterConfig, MorphologyConfig, MorphologySetting,
+    PluginConfig,
+};
 
 /// The on-disk config shape. Kebab-case keys, no unknown keys.
 #[derive(Debug, Deserialize)]
@@ -43,11 +46,11 @@ pub(super) struct RawConfig {
     /// under `header: false` is rejected in [`into_config`](RawConfig::into_config).
     #[serde(default)]
     formats: std::collections::BTreeMap<String, RawFormat>,
-    /// Optional morphology-dictionary source for morphology-dependent rules (e.g.
-    /// `no-doubled-joshi`). Absent (the default) means no tokenizer is wired and those rules stay
-    /// inert. Resolved + validated into [`Config::morphology`](super::Config::morphology).
+    /// Morphology-dictionary setting: absent/`null` means auto, `false` disables, and an object
+    /// `{ path | url, pin, lang? }` configures a custom dictionary. `true` is rejected as ambiguous.
+    /// Resolved + validated into [`Config::morphology`](super::Config::morphology).
     #[serde(default)]
-    morphology: Option<RawMorphology>,
+    morphology: RawMorphologySetting,
     /// Configured WebAssembly lint plugins. Each entry is either a bare path string or an object
     /// `{ path, pin? }`. Resolved + validated into [`Config::plugins`](super::Config::plugins).
     #[serde(default)]
@@ -137,7 +140,85 @@ fn resolve_filter_node_type(name: &str) -> Option<NodeKind> {
     })
 }
 
-/// The on-disk shape of the `morphology` section. Exactly one of `path`/`url` must be set, and
+/// The on-disk spelling of the `morphology` value: absent/`null` ⇒ auto, `false` ⇒ disabled, or an
+/// object with a custom dictionary source. `true` is rejected as ambiguous (no boolean `true`
+/// spelling).
+#[derive(Debug, Default)]
+enum RawMorphologySetting {
+    #[default]
+    Auto,
+    Disabled,
+    Custom(RawMorphology),
+}
+
+impl<'de> Deserialize<'de> for RawMorphologySetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawMorphologySettingVisitor;
+
+        impl<'de> Visitor<'de> for RawMorphologySettingVisitor {
+            type Value = RawMorphologySetting;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`false`, `null`, or a `{ path | url, pin, lang? }` object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawMorphologySetting::Auto)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(RawMorphologySetting::Auto)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                Deserialize::deserialize(deserializer)
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if value {
+                    Err(de::Error::invalid_value(
+                        de::Unexpected::Bool(true),
+                        &"`false`, `null`, or a morphology object",
+                    ))
+                } else {
+                    Ok(RawMorphologySetting::Disabled)
+                }
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let raw = RawMorphology::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(RawMorphologySetting::Custom(raw))
+            }
+        }
+
+        deserializer.deserialize_any(RawMorphologySettingVisitor)
+    }
+}
+
+impl RawMorphologySetting {
+    /// Resolve the raw setting into the typed [`MorphologySetting`].
+    fn resolve(self) -> Result<MorphologySetting, ConfigError> {
+        match self {
+            RawMorphologySetting::Auto => Ok(MorphologySetting::Auto),
+            RawMorphologySetting::Disabled => Ok(MorphologySetting::Disabled),
+            RawMorphologySetting::Custom(raw) => Ok(MorphologySetting::Custom(raw.resolve()?)),
+        }
+    }
+}
+
+/// The on-disk shape of a custom `morphology` object. Exactly one of `path`/`url` must be set, and
 /// `pin` is the 64-hex BLAKE3 over the COMPRESSED container; both are validated in
 /// [`resolve`](RawMorphology::resolve).
 #[derive(Debug, Deserialize)]
@@ -385,9 +466,9 @@ impl RawConfig {
             .fold(user, |acc, preset| super::resolve(Some(preset), acc));
         // Attach the resolved formats to the FINAL folded config (formats are not preset-layered).
         result.formats = formats;
-        // Likewise the morphology source: it is this file's own setting (presets never supply one),
+        // Likewise the morphology setting: it is this file's own setting (presets never supply one),
         // validated here (exactly one source, a well-formed pin, a supported language).
-        result.morphology = self.morphology.map(RawMorphology::resolve).transpose()?;
+        result.morphology = self.morphology.resolve()?;
         Ok(result)
     }
 }
@@ -676,12 +757,14 @@ mod tests {
 
     #[test]
     fn morphology_parses_a_local_path_and_decodes_the_pin() {
-        let m = morphology(&format!(
+        let config = morphology(&format!(
             r#"{{ "morphology": {{ "path": "dict/ja.dict.zst", "pin": "{PIN}" }} }}"#
         ))
-        .unwrap()
-        .morphology
-        .expect("morphology present");
+        .unwrap();
+        let m = config
+            .morphology
+            .custom()
+            .expect("custom morphology present");
         assert_eq!(m.source, DictSource::Path("dict/ja.dict.zst".to_string()));
         assert_eq!(m.lang, "ja"); // defaults to ja
         assert_eq!(m.pin[0], 0x01);
@@ -690,12 +773,14 @@ mod tests {
 
     #[test]
     fn morphology_parses_a_url_source() {
-        let m = morphology(&format!(
+        let config = morphology(&format!(
             r#"{{ "morphology": {{ "url": "https://example.com/ja.dict.zst", "pin": "{PIN}", "lang": "ja" }} }}"#
         ))
-        .unwrap()
-        .morphology
-        .expect("morphology present");
+        .unwrap();
+        let m = config
+            .morphology
+            .custom()
+            .expect("custom morphology present");
         assert_eq!(
             m.source,
             DictSource::Url("https://example.com/ja.dict.zst".to_string())
@@ -744,15 +829,46 @@ mod tests {
     }
 
     #[test]
-    fn config_without_morphology_resolves_to_none() {
-        // The load-bearing invariant: no `morphology` key ⇒ `None` ⇒ an empty registry ⇒ a
-        // byte-identical pre-morphology cache key.
-        assert!(
-            morphology(r#"{ "rules": {} }"#)
+    fn config_without_morphology_resolves_to_auto() {
+        // Absent `morphology` selects the automatic default-dictionary mode.
+        let config = morphology(r#"{ "rules": {} }"#).unwrap();
+        assert_eq!(config.morphology, MorphologySetting::Auto);
+        assert!(!config.morphology.is_disabled());
+        assert!(config.morphology.custom().is_none());
+    }
+
+    #[test]
+    fn morphology_null_is_auto_and_false_is_disabled() {
+        let null = morphology(r#"{ "morphology": null }"#).unwrap();
+        assert_eq!(null.morphology, MorphologySetting::Auto);
+        assert!(null.morphology.custom().is_none());
+
+        let disabled = morphology(r#"{ "morphology": false }"#).unwrap();
+        assert_eq!(disabled.morphology, MorphologySetting::Disabled);
+        assert!(disabled.morphology.is_disabled());
+        assert!(disabled.morphology.custom().is_none());
+
+        // YAML null / false behave identically to JSON.
+        assert_eq!(
+            crate::Config::parse("morphology: null\n", crate::ConfigFormat::Yaml)
                 .unwrap()
-                .morphology
-                .is_none()
+                .morphology,
+            MorphologySetting::Auto
         );
+        assert_eq!(
+            crate::Config::parse("morphology: false\n", crate::ConfigFormat::Yaml)
+                .unwrap()
+                .morphology,
+            MorphologySetting::Disabled
+        );
+    }
+
+    #[test]
+    fn morphology_true_is_rejected_by_both_json_and_yaml() {
+        let json = crate::Config::parse(r#"{ "morphology": true }"#, crate::ConfigFormat::Json);
+        assert!(matches!(json, Err(ConfigError::Parse { .. })), "{json:?}");
+        let yaml = crate::Config::parse("morphology: true\n", crate::ConfigFormat::Yaml);
+        assert!(matches!(yaml, Err(ConfigError::Parse { .. })), "{yaml:?}");
     }
 
     #[test]

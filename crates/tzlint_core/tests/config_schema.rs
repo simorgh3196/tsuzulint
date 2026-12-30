@@ -301,6 +301,11 @@ const CORPUS: &[(&str, &str, Mode)] = &[
     // (the pin pattern, the exactly-one-of-path/url `oneOf`, the lang enum, required pin,
     // additionalProperties:false), so every fixture is strict schema⇔loader parity. A 64-zero pin
     // is valid hex.
+    ("morphology null", r#"{"morphology":null}"#, Mode::Accept),
+    ("morphology false", r#"{"morphology":false}"#, Mode::Accept),
+    ("morphology true", r#"{"morphology":true}"#, Mode::Reject),
+    ("morphology string", r#"{"morphology":"ja"}"#, Mode::Reject),
+    ("morphology number", r#"{"morphology":1}"#, Mode::Reject),
     (
         "morphology path source",
         r#"{"morphology":{"path":"dict/ja.dict.zst","pin":"0000000000000000000000000000000000000000000000000000000000000000"}}"#,

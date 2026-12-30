@@ -22,7 +22,9 @@ use tzlint_pdk::MorphologyError;
 use tzlint_pdk::{Rule, RuleId, Severity};
 use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
 
-pub use tzlint_core::{Config, PluginRule, PluginRuleConfig};
+pub use tzlint_core::{
+    Config, DEFAULT_JA_DICT, DefaultDict, PluginRule, PluginRuleConfig, default_dictionary,
+};
 pub use tzlint_pdk::Diagnostic;
 
 /// Why building or running a [`Linter`] failed.

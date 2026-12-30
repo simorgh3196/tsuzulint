@@ -68,7 +68,21 @@
       ]
     },
     "morphology": {
-      "description": "Optional morphology-dictionary source for morphology-dependent rules (e.g. no-doubled-joshi). The compressed container is provisioned at runtime, verified against `pin`, and decompressed in memory. Exactly one of `path`/`url` must be set.",
+      "description": "Morphology-dictionary provisioning: null or absent means auto (use the built-in default dictionary when an active rule needs its language); false disables morphology; an object configures a custom hash-pinned dictionary. true is rejected.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "const": false
+        },
+        {
+          "$ref": "#/$defs/morphologySource"
+        }
+      ]
+    },
+    "morphologySource": {
+      "description": "Custom morphology-dictionary source for morphology-dependent rules (e.g. no-doubled-joshi). The compressed container is provisioned at runtime, verified against `pin`, and decompressed in memory. Exactly one of `path`/`url` must be set.",
       "type": "object",
       "additionalProperties": false,
       "required": [
