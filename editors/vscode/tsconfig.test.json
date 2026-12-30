@@ -6,5 +6,5 @@
     "rootDir": "src",
     "types": ["node"]
   },
-  "include": ["src/protocol.ts", "src/protocol.test.ts"]
+  "include": ["src/lspConfig.ts", "src/lspConfig.test.ts"]
 }

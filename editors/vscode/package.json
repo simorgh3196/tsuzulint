@@ -1,7 +1,7 @@
 {
   "name": "tzlint",
   "displayName": "TsuzuLint",
-  "description": "CLI-backed VSCode extension for TsuzuLint — a fast natural-language linter for CJK.",
+  "description": "LSP client for TsuzuLint — a fast natural-language linter for CJK. Talks to `tzlint lsp`.",
   "version": "0.1.0",
   "publisher": "simorgh3196",
   "license": "Apache-2.0",
@@ -12,7 +12,9 @@
     "Linters"
   ],
   "activationEvents": [
-    "onLanguage:markdown"
+    "onLanguage:markdown",
+    "onLanguage:csv",
+    "onLanguage:tsv"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -22,28 +24,12 @@
         "tzlint.binaryPath": {
           "type": "string",
           "default": "tzlint",
-          "description": "Path to the tzlint executable. A bare name is resolved via PATH."
+          "description": "Path to the tzlint executable launched as `tzlint lsp` for the language server. A bare name is resolved via PATH."
         },
         "tzlint.configPath": {
           "type": "string",
           "default": "",
-          "description": "Path to a tzlint configuration file. When empty, tzlint discovers a config by walking up from the document directory."
-        },
-        "tzlint.runOnChange": {
-          "type": "boolean",
-          "default": true,
-          "description": "Lint the document after edits (debounced)."
-        },
-        "tzlint.runOnSave": {
-          "type": "boolean",
-          "default": true,
-          "description": "Lint the document when it is saved."
-        },
-        "tzlint.debounceMs": {
-          "type": "number",
-          "default": 500,
-          "minimum": 0,
-          "description": "Delay in milliseconds before linting after an edit."
+          "description": "Path passed as `--config <PATH>` to `tzlint lsp`. When empty, tzlint discovers a config by walking up from the workspace directory."
         }
       }
     },
@@ -59,6 +45,10 @@
       {
         "command": "tzlint.fixAll",
         "title": "TsuzuLint: Fix All Issues"
+      },
+      {
+        "command": "tzlint.restartServer",
+        "title": "TsuzuLint: Restart Language Server"
       }
     ]
   },
@@ -66,12 +56,15 @@
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit",
-    "test": "npm run typecheck && tsc -p tsconfig.test.json && node --test dist-test/protocol.test.js"
+    "test": "npm run typecheck && tsc -p tsconfig.test.json && node --test dist-test/lspConfig.test.js"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.4.0"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
   }
 }
