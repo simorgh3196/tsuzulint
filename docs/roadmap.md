@@ -24,6 +24,9 @@ constraint from day one (the core compiles to `wasm32`, CI builds it); the first
 - **M4 — Browser**: `web/` wasm bindings + playground; shared-memory ABI; COOP/COEP;
   AST-integrity posture decided.
 - **M5 — LSP**: full LSP over the shared engine with CLI parity; editing-latency strategy
-  (full reparse + debounce; block-level incremental cache, correctness-gated).
+  (full reparse + debounce; block-level incremental cache, correctness-gated). **DONE for
+  core LSP (`tzlint_lsp` / `tzlint lsp`), morphology wiring, CLI parity tests, VS Code LSP
+  client (`editors/vscode/`), and [`embedding.md`](embedding.md#language-server-protocol-lsp)
+  docs; plugin diagnostics follow M3.**
 - **M6 — Registry**: migrate the SSRF/security module intact with its tests; two-layer
   trust model (IPv4+IPv6) + authenticated private-repo access.
