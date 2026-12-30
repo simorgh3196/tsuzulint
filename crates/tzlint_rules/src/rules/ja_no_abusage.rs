@@ -5,7 +5,7 @@
 //! A **surface** rule (Japanese). Upstream ships both a `dictionary.ts` (morpheme-token-matched
 //! entries) and a `dict/prh.yml` (surface substitution entries). This port implements:
 //!
-//! - **All non-regex prh.yml entries** as exact substring matches: 39 entries.
+//! - **All non-regex prh.yml entries** as exact substring matches: 44 entries.
 //! - **2 of 4 `dictionary.ts` entries** as exact surface matches (「を適応」→適用 and 「可変する」),
 //!   which are safe without token-boundary checks.
 //!
@@ -17,7 +17,7 @@
 //!   a regex engine and optional capture groups; porting them faithfully without that machinery
 //!   would require hard-coding each specific alternative, which risks mis-coverage.
 //!
-//! Total ported: **41 entries** (39 prh.yml fixed-string + 2 dictionary.ts surface-safe).
+//! Total ported: **46 entries** (44 prh.yml fixed-string + 2 dictionary.ts surface-safe).
 //! Report-only (no autofix).
 
 use std::sync::OnceLock;
@@ -38,10 +38,10 @@ struct Entry {
     message: &'static str,
 }
 
-/// The ported dictionary. 41 entries total.
+/// The ported dictionary. 46 entries total.
 ///
 /// Sources:
-/// - `dict/prh.yml` (fixed-string patterns only, 39 entries)
+/// - `dict/prh.yml` (fixed-string patterns only, 44 entries)
 /// - `src/dictionary.ts` entries 1 and 2 (surface-safe without morphology, 2 entries)
 static DICT: &[Entry] = &[
     // ── From src/dictionary.ts ──────────────────────────────────────────────────────────────────

@@ -174,31 +174,7 @@ impl Rule for JaPrh {
                 let expected = term.expected.as_str();
                 let off = found.start();
 
-                // Skip a match that already lies inside an occurrence of the expected spelling
-                // (whether as prefix, suffix, or interior substring) — fixing it would
-                // re-introduce the very pattern and break idempotence.
-                let mut already_expected = false;
-                let mut idx = 0usize;
-                while idx < expected.len() {
-                    let Some(pos) = expected.get(idx..).and_then(|rest| rest.find(pattern)) else {
-                        break;
-                    };
-                    let pos = idx + pos;
-                    if off >= pos
-                        && text
-                            .get(off - pos..)
-                            .is_some_and(|rest| rest.starts_with(expected))
-                    {
-                        already_expected = true;
-                        break;
-                    }
-                    idx = pos
-                        + expected
-                            .get(pos..)
-                            .and_then(|rest| rest.chars().next())
-                            .map_or(1, char::len_utf8);
-                }
-                if already_expected {
+                if is_already_expected(text, off, pattern, expected) {
                     continue;
                 }
                 let span = tzlint_ast::Span::new(
@@ -210,6 +186,32 @@ impl Rule for JaPrh {
                     message(pattern, expected),
                     [Fix::replace(span, term.expected.clone())],
                 );
+            }
+        } else if !self.literals.is_empty() {
+            // Total fallback if automaton construction ever failed on an extreme dictionary.
+            for entry in &self.literals {
+                let Some(term) = self.terms.get(entry.term_index) else {
+                    continue;
+                };
+                let pattern = entry.pattern.as_str();
+                let expected = term.expected.as_str();
+                let mut from = 0usize;
+                while let Some(rel) = text.get(from..).and_then(|rest| rest.find(pattern)) {
+                    let off = from + rel;
+                    from = off + pattern.len();
+                    if is_already_expected(text, off, pattern, expected) {
+                        continue;
+                    }
+                    let span = tzlint_ast::Span::new(
+                        base.saturating_add(off as u32),
+                        base.saturating_add(from as u32),
+                    );
+                    cx.report_with_fixes(
+                        span,
+                        message(pattern, expected),
+                        [Fix::replace(span, term.expected.clone())],
+                    );
+                }
             }
         }
 
@@ -240,6 +242,31 @@ impl Rule for JaPrh {
             }
         }
     }
+}
+
+/// Returns `true` if the `pattern` match at `off` in `text` already lies inside an occurrence of
+/// `expected` (as prefix, suffix, or interior substring) so rewriting would break idempotency.
+fn is_already_expected(text: &str, off: usize, pattern: &str, expected: &str) -> bool {
+    let mut idx = 0usize;
+    while idx < expected.len() {
+        let Some(pos) = expected.get(idx..).and_then(|rest| rest.find(pattern)) else {
+            break;
+        };
+        let pos = idx + pos;
+        if off >= pos
+            && text
+                .get(off - pos..)
+                .is_some_and(|rest| rest.starts_with(expected))
+        {
+            return true;
+        }
+        idx = pos
+            + expected
+                .get(pos..)
+                .and_then(|rest| rest.chars().next())
+                .map_or(1, char::len_utf8);
+    }
+    false
 }
 
 /// Compile one `regexPatterns` entry (`{ source, ignoreCase?, multiline? }`) into a [`Regex`], or
