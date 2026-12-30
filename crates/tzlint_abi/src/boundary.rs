@@ -279,7 +279,7 @@ mod tests {
     use tzlint_ast::morphology::{MorphologyBuilder, to_archive_morphology};
     use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span, to_archive};
 
-    use crate::dir::InterfaceDirBuilder;
+    use crate::dir::InterfaceDirectoryBuilder;
 
     fn canonical_ast() -> Ast {
         let nodes = vec![
@@ -325,7 +325,7 @@ mod tests {
         ver_minor: u16,
         payload: &[u8],
     ) -> crate::AlignedVec {
-        let mut builder = InterfaceDirBuilder::new();
+        let mut builder = InterfaceDirectoryBuilder::new();
         builder.add(name, ver_major, ver_minor, payload).unwrap();
         builder.finish_aligned().unwrap()
     }
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn directory_readers_handle_missing_optional_and_major_versions() {
-        let empty = InterfaceDirBuilder::new().finish_aligned().unwrap();
+        let empty = InterfaceDirectoryBuilder::new().finish_aligned().unwrap();
         let view = InterfaceDirView::parse(empty.as_slice()).unwrap();
         assert!(matches!(
             expect_err(view.ast_core_checked()),

@@ -62,8 +62,8 @@ pub use boundary::{
 };
 pub use dir::{
     DIR_ENTRY_SIZE, DIR_HEADER_SIZE, DIR_MAGIC, DIR_NAME_LEN, DIR_PAYLOAD_ALIGN, DirError,
-    IFACE_AST_CORE, IFACE_MORPHOLOGY, IFACE_RULE_OPTIONS, InterfaceDirBuilder, InterfaceDirEntry,
-    InterfaceDirHeader, InterfaceDirView,
+    IFACE_AST_CORE, IFACE_MORPHOLOGY, IFACE_RULE_OPTIONS, InterfaceDirEntry, InterfaceDirHeader,
+    InterfaceDirView, InterfaceDirectoryBuilder,
 };
 pub use rkyv::util::AlignedVec;
 pub use wire::{

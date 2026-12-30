@@ -15,7 +15,7 @@
 use proptest::prelude::*;
 
 use tzlint_abi::{
-    ArchivedLintResponseV1, ArchivedPluginMetaV1, InterfaceDirBuilder, InterfaceDirView,
+    ArchivedLintResponseV1, ArchivedPluginMetaV1, InterfaceDirView, InterfaceDirectoryBuilder,
     LintResponseV1, PluginMetaV1, WireApplicability, WireDiagnostic, WireFix, WireSeverity,
     read_untrusted_ast, read_untrusted_meta, read_untrusted_morphology, read_untrusted_response,
     to_archive_meta, to_archive_response,
@@ -296,7 +296,7 @@ fn canonical_morphology_bytes() -> Vec<u8> {
 
 fn valid_dir_bytes() -> Vec<u8> {
     let ast = tzlint_ast::to_archive(&canonical_ast()).unwrap();
-    let mut builder = InterfaceDirBuilder::new();
+    let mut builder = InterfaceDirectoryBuilder::new();
     builder
         .add(tzlint_abi::IFACE_AST_CORE, 1, 0, ast.as_slice())
         .unwrap()

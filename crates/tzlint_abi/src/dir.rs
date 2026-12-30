@@ -198,11 +198,11 @@ struct BuilderEntry {
 
 /// Builds a canonical, fixed-layout interface directory.
 #[derive(Debug, Clone, Default)]
-pub struct InterfaceDirBuilder {
+pub struct InterfaceDirectoryBuilder {
     entries: Vec<BuilderEntry>,
 }
 
-impl InterfaceDirBuilder {
+impl InterfaceDirectoryBuilder {
     /// A new, empty directory builder.
     #[must_use]
     pub fn new() -> Self {
@@ -455,7 +455,7 @@ mod tests {
     use super::*;
 
     fn canonical_dir() -> Vec<u8> {
-        let mut builder = InterfaceDirBuilder::new();
+        let mut builder = InterfaceDirectoryBuilder::new();
         builder
             .add(IFACE_AST_CORE, 1, 0, b"AST")
             .unwrap()
@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn builder_rejects_invalid_and_duplicate_names() {
-        let mut b = InterfaceDirBuilder::new();
+        let mut b = InterfaceDirectoryBuilder::new();
         assert_eq!(b.add("", 0, 0, &[]).unwrap_err(), DirError::InvalidName);
         assert_eq!(
             b.add("0123456789abcdefX", 0, 0, &[]).unwrap_err(),
@@ -639,7 +639,7 @@ mod tests {
 
     #[test]
     fn accepts_full_length_interface_name() {
-        let mut b = InterfaceDirBuilder::new();
+        let mut b = InterfaceDirectoryBuilder::new();
         b.add("0123456789abcdef", 1, 0, b"x").unwrap();
         let bytes = b.finish().unwrap();
         let view = InterfaceDirView::parse(&bytes).unwrap();
