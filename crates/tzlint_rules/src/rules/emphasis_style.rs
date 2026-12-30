@@ -9,7 +9,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::nodes_of_kind;
+use crate::md_util::nodes_of_kind_cx;
 
 /// The rule id.
 pub const ID: &str = "emphasis-style";
@@ -59,7 +59,7 @@ impl Rule for EmphasisStyle {
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
         let mut style = self.style.clone();
-        for node in nodes_of_kind(root, NodeKind::EMPHASIS) {
+        for node in nodes_of_kind_cx(root, NodeKind::EMPHASIS, cx) {
             let node_text = node.text();
             let first = node_text.chars().next().unwrap_or('*');
             let actual = if first == '*' {
@@ -76,8 +76,8 @@ impl Rule for EmphasisStyle {
             // Underscore style does not apply to intraword emphasis: a word character
             // hugging either marker exempts the node.
             let (start, end) = (node.span().start as usize, node.span().end as usize);
-            let before = text[..start].chars().last();
-            let after = text[end..].chars().next();
+            let before = text.get(..start).and_then(|s| s.chars().last());
+            let after = text.get(end..).and_then(|s| s.chars().next());
             let intraword = style == "underscore"
                 && (before.is_some_and(is_word_char) || after.is_some_and(is_word_char));
             if intraword {
@@ -85,10 +85,13 @@ impl Rule for EmphasisStyle {
             }
             let message = format!("Expected: {style}; Actual: {actual}");
             cx.report(
-                tzlint_ast::Span::new(start as u32, (start + 1) as u32),
+                tzlint_ast::Span::new(start as u32, start.saturating_add(1) as u32),
                 message.clone(),
             );
-            cx.report(tzlint_ast::Span::new((end - 1) as u32, end as u32), message);
+            cx.report(
+                tzlint_ast::Span::new(end.saturating_sub(1) as u32, end as u32),
+                message,
+            );
         }
     }
 }

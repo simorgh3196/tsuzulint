@@ -24,23 +24,25 @@ impl JaNoMixedPeriod {
         }
     }
 
-    /// Collect `。` (Japanese) and qualifying `.` (English) terminator spans from one text node.
-    fn collect(base: u32, text: &str, ja_hits: &mut Vec<Span>, en_hits: &mut Vec<Span>) {
-        let mut byte_pos = 0usize;
+    /// Collect `。` (Japanese) and qualifying `.` (English) terminator spans across the
+    /// concatenated non-code text runs of one prose block, preserving absolute offsets.
+    fn collect_runs(runs: &[(u32, &str)], ja_hits: &mut Vec<Span>, en_hits: &mut Vec<Span>) {
         let mut prev: Option<char> = None;
-        let mut chars = text.chars().peekable();
-        while let Some(c) = chars.next() {
-            let len = c.len_utf8();
-            let span = Span::new(
-                base.saturating_add(byte_pos as u32),
-                base.saturating_add((byte_pos + len) as u32),
-            );
+        let mut iter = runs
+            .iter()
+            .flat_map(|&(base, text)| {
+                text.char_indices()
+                    .map(move |(rel, c)| (base.saturating_add(rel as u32), c))
+            })
+            .peekable();
+        while let Some((abs, c)) = iter.next() {
+            let span = Span::new(abs, abs.saturating_add(c.len_utf8() as u32));
             match c {
                 '。' => ja_hits.push(span),
                 '.' => {
                     // A `.` counts as a sentence end only when followed by whitespace / end of
-                    // text, and not between digits (a decimal like "1.5").
-                    let after = chars.peek().copied();
+                    // block, and not between digits (a decimal like "1.5").
+                    let after = iter.peek().map(|&(_, ch)| ch);
                     let looks_like_sentence_end = after.is_none_or(char::is_whitespace);
                     let looks_numeric = prev.is_some_and(|p| p.is_ascii_digit())
                         && after.is_some_and(|a| a.is_ascii_digit());
@@ -50,7 +52,6 @@ impl JaNoMixedPeriod {
                 }
                 _ => {}
             }
-            byte_pos += len;
             prev = Some(c);
         }
     }
@@ -79,18 +80,46 @@ impl Rule for JaNoMixedPeriod {
         while let Some(node) = stack.pop() {
             match node.kind() {
                 NodeKind::CODE | NodeKind::INLINE_CODE => {}
-                NodeKind::TEXT => {
-                    Self::collect(node.span().start, node.text(), &mut ja_hits, &mut en_hits);
+                NodeKind::PARAGRAPH | NodeKind::HEADING | NodeKind::TABLE_CELL => {
+                    // Collect the block's non-code text runs in document order so a `.` directly
+                    // before inline markup sees the following prose char (not end-of-node).
+                    let mut runs: Vec<(u32, &str)> = Vec::new();
+                    let mut block_stack = vec![node];
+                    while let Some(cur) = block_stack.pop() {
+                        match cur.kind() {
+                            NodeKind::CODE | NodeKind::INLINE_CODE => continue,
+                            NodeKind::TEXT => {
+                                runs.push((cur.span().start, cur.text()));
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        let start = block_stack.len();
+                        for child in cur.children() {
+                            let idx = child.id().0 as usize;
+                            if let Some(slot) = visited.get_mut(idx)
+                                && !*slot
+                            {
+                                *slot = true;
+                                block_stack.push(child);
+                            }
+                        }
+                        block_stack[start..].reverse();
+                    }
+                    Self::collect_runs(&runs, &mut ja_hits, &mut en_hits);
                 }
                 _ => {
+                    let start = stack.len();
                     for child in node.children() {
-                        if let Some(slot) = visited.get_mut(child.id().0 as usize)
+                        let idx = child.id().0 as usize;
+                        if let Some(slot) = visited.get_mut(idx)
                             && !*slot
                         {
                             *slot = true;
                             stack.push(child);
                         }
                     }
+                    stack[start..].reverse();
                 }
             }
         }
@@ -147,6 +176,12 @@ mod tests {
         // `.` are counted, so this still flags the minority.
         let diags = diagnose(&JaNoMixedPeriod::new(), "`x.y` の結果。Then done.\n");
         assert_eq!(diags.len(), 1);
+    }
+
+    #[test]
+    fn period_before_inline_markup_is_not_a_terminator() {
+        // `foo.*bar*`: the `.` is followed by the emphasis text `bar`, not whitespace/end.
+        assert!(diagnose(&JaNoMixedPeriod::new(), "これは文です。foo.*bar*\n").is_empty());
     }
 
     #[test]

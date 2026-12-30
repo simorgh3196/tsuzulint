@@ -152,7 +152,12 @@ impl NoUnmatchedPair {
     /// Construct with defaults (textlint parity: `detect_orphaned_closers` off).
     pub fn new() -> Self {
         NoUnmatchedPair {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT]).for_language(Lang::JA),
+            meta: RuleMeta::new(
+                ID,
+                Severity::Warning,
+                vec![NodeKind::PARAGRAPH, NodeKind::HEADING, NodeKind::TABLE_CELL],
+            )
+            .for_language(Lang::JA),
             detect_orphaned_closers: false,
         }
     }
@@ -183,46 +188,83 @@ impl Rule for NoUnmatchedPair {
     }
 
     fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let base = node.span().start;
-        let text = node.text();
+        let ast = cx.ast();
+        // Collect non-code TEXT runs in document order across the block's subtree. Pairs may open
+        // in one inline node and close in another (e.g. 「**重要**」), so the matcher runs seamlessly
+        // over the concatenated runs while recording each char's absolute source offset.
+        let mut runs: Vec<(u32, &'ast str)> = Vec::new();
+        let mut visited = vec![false; ast.len()];
+        if let Some(slot) = visited.get_mut(node.id().0 as usize) {
+            *slot = true;
+        }
+        let mut stack = vec![node];
+        while let Some(cur) = stack.pop() {
+            match cur.kind() {
+                NodeKind::TEXT => {
+                    runs.push((cur.span().start, cur.text()));
+                    continue;
+                }
+                NodeKind::CODE
+                | NodeKind::INLINE_CODE
+                | NodeKind::HTML
+                | NodeKind::MATH
+                | NodeKind::INLINE_MATH => continue,
+                _ => {}
+            }
+            let start = stack.len();
+            for child in cur.children() {
+                let idx = child.id().0 as usize;
+                if let Some(slot) = visited.get_mut(idx)
+                    && !*slot
+                {
+                    *slot = true;
+                    stack.push(child);
+                }
+            }
+            stack[start..].reverse();
+        }
 
         // Per-pair-type context: `(PAIRS index, byte offset of the opener)`. At most one entry per
         // type, mirroring upstream's `isInContext` / `enterContext` / `leaveContext`.
         let mut context: Vec<(usize, u32)> = Vec::new();
 
-        for (i, c) in text.char_indices() {
-            let start = pair_with_start(c);
-            let end = pair_with_end(c);
-            // The pair type this character belongs to (a symmetric `"` is both a start and an end).
-            let key = match start.or(end) {
-                Some(key) => key,
-                None => continue, // not a pair mark
-            };
+        for (base, text) in runs {
+            for (i, c) in text.char_indices() {
+                let offset = base.saturating_add(i as u32);
+                let start = pair_with_start(c);
+                let end = pair_with_end(c);
+                // The pair type this character belongs to (a symmetric `"` is both a start and an
+                // end).
+                let key = match start.or(end) {
+                    Some(key) => key,
+                    None => continue, // not a pair mark
+                };
 
-            if context.iter().any(|(k, _)| *k == key) {
-                // This type is already open: a closing mark leaves the context; a second opening
-                // mark of the same type is ignored.
-                if let Some(pos) =
-                    end.and_then(|end_key| context.iter().position(|(k, _)| *k == end_key))
-                {
-                    context.remove(pos);
-                }
-            } else if let Some(start_key) = start {
-                // A fresh opening mark enters the context.
-                context.push((start_key, base.saturating_add(i as u32)));
-            } else {
-                // A closing mark whose type is not open (orphaned). Ignored by default (upstream
-                // parity); under `detectOrphanedClosers`, reported only for non-enumeration closers.
-                let orphan = end
-                    .filter(|_| self.detect_orphaned_closers)
-                    .and_then(|end_key| PAIRS.get(end_key))
-                    .filter(|pair| pair.flag_orphan);
-                if let Some(pair) = orphan {
-                    let offset = base.saturating_add(i as u32);
-                    cx.report(
-                        Span::new(offset, offset.saturating_add(c.len_utf8() as u32)),
-                        format!("「{}」に対応する開き括弧がありません（{}）。", c, pair.name),
-                    );
+                if context.iter().any(|(k, _)| *k == key) {
+                    // This type is already open: a closing mark leaves the context; a second
+                    // opening mark of the same type is ignored.
+                    if let Some(pos) =
+                        end.and_then(|end_key| context.iter().position(|(k, _)| *k == end_key))
+                    {
+                        context.remove(pos);
+                    }
+                } else if let Some(start_key) = start {
+                    // A fresh opening mark enters the context.
+                    context.push((start_key, offset));
+                } else {
+                    // A closing mark whose type is not open (orphaned). Ignored by default
+                    // (upstream parity); under `detectOrphanedClosers`, reported only for
+                    // non-enumeration closers.
+                    let orphan = end
+                        .filter(|_| self.detect_orphaned_closers)
+                        .and_then(|end_key| PAIRS.get(end_key))
+                        .filter(|pair| pair.flag_orphan);
+                    if let Some(pair) = orphan {
+                        cx.report(
+                            Span::new(offset, offset.saturating_add(c.len_utf8() as u32)),
+                            format!("「{}」に対応する開き括弧がありません（{}）。", c, pair.name),
+                        );
+                    }
                 }
             }
         }
@@ -373,6 +415,19 @@ mod tests {
         // ) is enumeration-prone, so it is never reported as an orphan even in the strict mode.
         assert!(diagnose(&strict(), "手順は1) 準備 2) 実行 3) 確認 です。\n").is_empty());
         assert!(diagnose(&strict(), "選択肢は（1）と2）があります。\n").is_empty());
+    }
+
+    #[test]
+    fn pairs_span_across_inline_markup_and_code() {
+        // Regression: 「**重要**」 / 「`code`」 — pairs open/close across inline nodes, and code
+        // content is skipped so it cannot contribute stray pair marks.
+        assert!(
+            diagnose(
+                &NoUnmatchedPair::new(),
+                "これは「**重要**」な「`code`」です。\n"
+            )
+            .is_empty()
+        );
     }
 
     #[test]

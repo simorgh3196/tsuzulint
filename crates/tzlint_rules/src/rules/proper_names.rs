@@ -10,7 +10,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{nodes_in_document_order, nodes_of_kind};
+use crate::md_util::{nodes_in_document_order_cx, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "proper-names";
@@ -67,9 +67,9 @@ impl Default for ProperNames {
     }
 }
 
-/// Whether `c` counts as a word character (markdownlint's `\w`).
+/// Whether `c` counts as a word character (markdownlint's JS `\w`: ASCII alphanumeric or `_`).
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// Whether `text[pos..]` starts with `name`, case-insensitively (char-wise).
@@ -132,8 +132,7 @@ impl Rule for ProperNames {
             return;
         }
         // All nodes we scan, in document order.
-        let nodes: Vec<NodeRef> = nodes_in_document_order(root)
-            .into_iter()
+        let nodes: Vec<NodeRef> = nodes_in_document_order_cx(root, cx)
             .filter(|n| match n.kind() {
                 NodeKind::TEXT => true,
                 NodeKind::CODE | NodeKind::INLINE_CODE => self.code_blocks,
@@ -144,7 +143,7 @@ impl Rule for ProperNames {
         // Autolinks / bare URLs: names inside them must not be flagged. Ordinary inline
         // links (`[text](url)`) are not excluded — their display text is checked; only
         // the destination (never a scanned TEXT node) stays out.
-        let link_spans: Vec<(usize, usize)> = nodes_of_kind(root, NodeKind::LINK)
+        let link_spans: Vec<(usize, usize)> = nodes_of_kind_cx(root, NodeKind::LINK, cx)
             .filter(|n| {
                 let text = n.text();
                 let scheme = |p: &str| {
@@ -266,6 +265,13 @@ mod tests {
     fn ordinary_link_text_is_checked() {
         let rule = ProperNames::from_options(&serde_json::json!({ "names": ["JavaScript"] }));
         assert_eq!(diagnose(&rule, "[javascript](/target)\n").len(), 1);
+    }
+
+    #[test]
+    fn name_adjacent_to_japanese_is_flagged() {
+        // JS `\w` is ASCII-only, so a Japanese char after the name is a word boundary.
+        let rule = ProperNames::from_options(&serde_json::json!({ "names": ["JavaScript"] }));
+        assert_eq!(diagnose(&rule, "javascriptの使い方\n").len(), 1);
     }
 
     #[test]

@@ -56,18 +56,28 @@ impl Rule for NoDoubledConjunction {
         let base = node.span().start;
         let text = node.text();
 
-        // Collect and sort tokens into source order.
+        // Collect and sort tokens into source order (skipping the sort when already sorted).
         let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+            tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        }
 
-        // The sentence index of a byte offset = the number of terminators before it in the block.
-        let sentence_idx = |start: u32| -> usize {
-            let upto = start.saturating_sub(base) as usize;
-            text.get(..upto)
-                .unwrap_or("")
-                .chars()
-                .filter(|c| TERMINATORS.contains(c))
-                .count()
+        // Single linear sweep: the sentence index of a byte offset is the number of terminators
+        // before it in the block. `cursor` advances monotonically across the sorted tokens.
+        let mut cursor = 0usize;
+        let mut sentence = 0usize;
+        let mut sentence_idx = |start: u32| -> usize {
+            let upto = (start.saturating_sub(base) as usize).min(text.len());
+            while cursor < upto {
+                let Some(ch) = text.get(cursor..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
+                if TERMINATORS.contains(&ch) {
+                    sentence += 1;
+                }
+                cursor += ch.len_utf8();
+            }
+            sentence
         };
 
         // Build a list of (sentence_index, surface, span) for the FIRST 接続詞 of each sentence,
@@ -103,11 +113,15 @@ impl Rule for NoDoubledConjunction {
             first_per_sentence.push((sidx, surface, tok.surface()));
         }
 
-        // Report the opening 接続詞 of the current sentence whenever it matches the previous one.
+        // Report the opening 接続詞 of the current sentence whenever it matches the previous one
+        // and the two sentences are actually adjacent (a conjunction-free sentence breaks the run).
         for pair in first_per_sentence.windows(2) {
-            let (_, prev_surface, _) = pair[0];
-            let (_, curr_surface, curr_span) = pair[1];
-            if prev_surface == curr_surface && !curr_surface.is_empty() {
+            let (prev_sidx, prev_surface, _) = pair[0];
+            let (curr_sidx, curr_surface, curr_span) = pair[1];
+            if prev_sidx + 1 == curr_sidx
+                && prev_surface == curr_surface
+                && !curr_surface.is_empty()
+            {
                 cx.report(
                     curr_span,
                     format!("同じ接続詞（{curr_surface}）が連続して使われています。"),
@@ -256,13 +270,23 @@ mod tests {
             word(b, p, 27, 29); // _C
         });
         // s0's conjunction: しかし, s1: none (no conjunction recorded), s2: しかし.
-        // first_per_sentence = [(0, "しかし"), (2, "しかし")] with no s1 entry.
-        // windows(2) sees [(s0,しかし),(s2,しかし)] — they ARE adjacent in the per-sentence list
-        // even though s1 was skipped. This matches the upstream behaviour: only sentences that
-        // *have* a leading conjunction participate, and adjacent entries are compared.
-        // So we DO expect a diagnostic here (both s0 and s2 open with しかし and no s1 conjunction
-        // interrupts the sequence from the upstream's perspective of only-conjunction sentences).
-        assert_eq!(diags.len(), 1, "{diags:?}");
+        // The skipped sentence 1 means s0 and s2 are NOT adjacent sentences, so no diagnostic.
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn non_consecutive_sentence_regression() {
+        // "しかし、Aである。Bである。しかし、Cである。" — the middle sentence has no conjunction,
+        // so the two しかし sentences are not consecutive → 0 diagnostics.
+        let diags = diagnose_with_morphology(
+            &NoDoubledConjunction::new(),
+            "しかし、Aである。Bである。しかし、Cである。",
+            |p, b| {
+                conjunction(b, p, 0, 9); // しかし (sentence 0)
+                conjunction(b, p, 38, 47); // しかし (sentence 2)
+            },
+        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     #[test]

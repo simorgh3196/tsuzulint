@@ -70,7 +70,7 @@ impl Rule for MaxComma {
         for (i, c) in text.char_indices() {
             if c == COMMA {
                 comma_count += 1;
-            } else if c == KUTEN {
+            } else if c == KUTEN || matches!(c, '!' | '?' | '！' | '？' | '\n') {
                 if comma_count > self.max {
                     let end = i + c.len_utf8(); // include the terminating 。
                     cx.report(
@@ -119,6 +119,13 @@ mod tests {
         assert!(diagnose(&rule, "a,b,c,d,e。\n").is_empty());
         // Fewer than max also passes.
         assert!(diagnose(&rule, "a,b,c。\n").is_empty());
+    }
+
+    #[test]
+    fn sentence_splits_on_exclamation_question_and_newline() {
+        assert!(diagnose(&MaxComma::new(), "a,b,c,d!e,f,g,h。\n").is_empty());
+        assert!(diagnose(&MaxComma::new(), "a,b,c,d?e,f,g,h。\n").is_empty());
+        assert!(diagnose(&MaxComma::new(), "a,b,c,d\ne,f,g,h。\n").is_empty());
     }
 
     #[test]

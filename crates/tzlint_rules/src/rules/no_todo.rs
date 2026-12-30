@@ -114,13 +114,31 @@ fn find_pattern(
     start: usize,
     case_sensitive: bool,
 ) -> Option<(usize, usize)> {
-    if pattern.is_empty() || start > haystack.len() {
+    if pattern.is_empty() || start > haystack.len() || !haystack.is_char_boundary(start) {
         return None;
     }
     if case_sensitive {
         let idx = haystack[start..].find(pattern)?;
         let match_start = start + idx;
         return Some((match_start, match_start + pattern.len()));
+    }
+
+    // Fast path: ASCII pattern, case-insensitive. Scan the original bytes directly (no per-char
+    // lowercase iteration), and verify char boundaries before returning.
+    if pattern.is_ascii() {
+        let pat = pattern.as_bytes();
+        let hay = haystack.as_bytes();
+        if let Some(last) = hay.len().checked_sub(pat.len()) {
+            for pos in start..=last {
+                if hay[pos..pos + pat.len()].eq_ignore_ascii_case(pat)
+                    && haystack.is_char_boundary(pos)
+                    && haystack.is_char_boundary(pos + pat.len())
+                {
+                    return Some((pos, pos + pat.len()));
+                }
+            }
+        }
+        return None;
     }
 
     let pattern_chars: Vec<char> = pattern.chars().collect();

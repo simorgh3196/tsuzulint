@@ -20,6 +20,8 @@
 //! Total ported: **41 entries** (39 prh.yml fixed-string + 2 dictionary.ts surface-safe).
 //! Report-only (no autofix).
 
+use std::sync::OnceLock;
+
 use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
@@ -232,6 +234,28 @@ static DICT: &[Entry] = &[
     },
 ];
 
+/// Hash key for the first character of a candidate phrase (256 buckets).
+fn char_key(c: char) -> usize {
+    let code = c as u32;
+    ((code ^ (code >> 8)) as usize) & 0xFF
+}
+
+/// Static first-character bucket index over [`DICT`], built once on first use.
+fn buckets() -> &'static [Vec<usize>; 256] {
+    static BUCKETS: OnceLock<[Vec<usize>; 256]> = OnceLock::new();
+    BUCKETS.get_or_init(|| {
+        let mut slots: [Vec<usize>; 256] = core::array::from_fn(|_| Vec::new());
+        for (index, entry) in DICT.iter().enumerate() {
+            if let Some(first) = entry.wrong.chars().next()
+                && let Some(bucket) = slots.get_mut(char_key(first))
+            {
+                bucket.push(index);
+            }
+        }
+        slots
+    })
+}
+
 /// Flags common Japanese misuses (誤用).
 pub struct JaNoAbusage {
     meta: RuleMeta,
@@ -265,16 +289,35 @@ impl Rule for JaNoAbusage {
     fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let base = node.span().start;
         let text = node.text();
+        let buckets = buckets();
+        // Per-entry next allowed start preserves each entry's non-overlapping `find` semantics.
+        let mut next_allowed = vec![0usize; DICT.len()];
 
-        for entry in DICT {
-            let phrase_len = entry.wrong.len();
-            let mut search_from = 0usize;
-            while let Some(rel) = text[search_from..].find(entry.wrong) {
-                let abs = search_from + rel;
-                let abs_start = base.saturating_add(abs as u32);
-                let abs_end = base.saturating_add((abs + phrase_len) as u32);
-                cx.report(Span::new(abs_start, abs_end), entry.message);
-                search_from = abs + phrase_len;
+        // Walk the prose block once and only test the handful of phrases whose first character
+        // lands in the same 256-slot bucket (typically 0-2 candidates, at worst a few).
+        for (pos, c) in text.char_indices() {
+            let Some(candidates) = buckets.get(char_key(c)) else {
+                continue;
+            };
+            for &index in candidates {
+                let Some(entry) = DICT.get(index) else {
+                    continue;
+                };
+                if pos < next_allowed.get(index).copied().unwrap_or(0) {
+                    continue;
+                }
+                if text
+                    .get(pos..)
+                    .is_some_and(|rest| rest.starts_with(entry.wrong))
+                {
+                    let phrase_len = entry.wrong.len();
+                    let abs_start = base.saturating_add(pos as u32);
+                    let abs_end = base.saturating_add((pos + phrase_len) as u32);
+                    cx.report(Span::new(abs_start, abs_end), entry.message);
+                    if let Some(slot) = next_allowed.get_mut(index) {
+                        *slot = pos + phrase_len;
+                    }
+                }
             }
         }
     }
