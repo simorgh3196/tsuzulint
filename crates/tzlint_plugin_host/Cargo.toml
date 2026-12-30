@@ -1,0 +1,25 @@
+[package]
+name = "tzlint_plugin_host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+# Not published to crates.io: an internal native-only plugin host; the `tzlint` facade is the
+# Rust embedding surface.
+publish = false
+description = "Native-only synchronous wasmtime plugin host for TsuzuLint (single-instance loader + ABI boundary decoding)."
+
+[lints]
+workspace = true
+
+[dependencies]
+tzlint_abi = { path = "../tzlint_abi", version = "0.1.0" }
+tzlint_ast = { path = "../tzlint_ast", version = "0.1.0" }
+tzlint_pdk = { path = "../tzlint_pdk", version = "0.1.0" }
+wasmtime = { workspace = true }
+
+[dev-dependencies]
+# Tests author WAT text modules; only the test build pays for the WAT parser.
+wasmtime = { workspace = true, features = ["wat"] }
