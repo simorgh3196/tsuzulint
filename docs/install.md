@@ -55,9 +55,11 @@ JavaScript reimplementation.
 
 ## Editor extension
 
-A CLI-backed VSCode extension is in progress; it will be published to the Marketplace alongside
-the editor MVP. A full LSP server is the 0.2.0 upgrade. Until then, run `tzlint` from the
-terminal or your build pipeline.
+TsuzuLint ships a synchronous LSP server (`tzlint lsp`) and a VS Code LSP client under
+[`editors/vscode/`](../editors/vscode/README.md) supporting Markdown, CSV, and TSV (including
+Quick Fix and `source.fixAll.tzlint`). See [`docs/embedding.md`](embedding.md#language-server-protocol-lsp)
+for VS Code and Neovim setup instructions. Marketplace publishing is planned alongside the
+release cut; until then, load `editors/vscode/` from source after `npm run build`.
 
 ## Verify
 

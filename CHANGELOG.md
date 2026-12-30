@@ -8,11 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While the project is in `0.x`, the public API and rule behavior may change between
 minor releases.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-30
 
 The first public release: a fast, embeddable Japanese prose linter — the Rust
-counterpart to `textlint`. The release date is set when 0.1.0 is cut; entries below
-accumulate as the release is built.
+counterpart to `textlint`, shipping with Japanese morphology, `prh` parity, an LSP
+server with a VS Code client, and a sandboxed WebAssembly plugin ABI.
 
 ### Added
 
@@ -81,8 +81,44 @@ accumulate as the release is built.
   thresholds copied verbatim (`max-comma` 3, `max-ten` 3, `max-kanji-continuous-len` 6,
   `sentence-length` 100). The preset also keeps the tsuzulint-original `no-mixed-zenkaku-hankaku-alphabet`,
   which has no upstream counterpart.
-- **Command-line interface (`tzlint`).** `lint`, `fix`, `init`, `rules`, and `prh` (`migrate`
-  and `verify`) subcommands with `text`, `json`, and `sarif` output formats.
+- **Command-line interface (`tzlint`).** `lint`, `fix`, `init`, `rules`, `prh` (`migrate`
+  and `verify`), and `lsp` subcommands with `text`, `json`, and `sarif` output formats.
+- **Language Server Protocol (`tzlint_lsp`) & VS Code extension (`editors/vscode/`).**
+  A hand-rolled synchronous JSON-RPC 2.0 LSP server (`Content-Length` framing, 64 MiB
+  frame cap, `utf-16`/`utf-8` position encoding negotiation, full document sync,
+  `quickfix` and `source.fixAll.tzlint` code actions, morphology registry wiring, and
+  plugin dispatch) sharing `tzlint_core::lint_document` / `fix` with the CLI, paired
+  with a `vscode-languageclient` VS Code client supporting Markdown, CSV, and TSV.
+- **Opt-in Japanese spacing rules.** Seven default-off rules:
+  `ja-space-between-half-and-full-width`, `ja-space-around-code`,
+  `ja-space-around-link`, `ja-space-after-exclamation`, `ja-space-after-question`,
+  `ja-no-space-between-full-width`, and `ja-no-space-around-parentheses`.
+- **Sandboxed WebAssembly Plugin ABI v1 (`tzlint_abi`, `tzlint_pdk`, `tzlint_plugin_host`).**
+  - Symmetric frozen little-endian `"TZLD"` interface directories (16-byte header,
+    32-byte entries, 16-byte-aligned payloads) on every boundary payload (`tzlint_meta` →
+    `plugin-meta` v1.0, `tzlint_lint` input → `ast-core` / `morphology` / `run-config`
+    v1.0, `tzlint_lint` output → `lint-response` v1.0) and rkyv envelopes (`PluginMetaV1`,
+    `RunConfigV1`, `LintResponseV1`) with compile-time layout assertions, golden-byte
+    locks, checked `rkyv::access` boundary readers, `#[non_exhaustive]` boundary errors,
+    and the root-alignment-guarded `ast-core`-only `access_unchecked` carve-out.
+  - Multi-rule WASM plugin packs (`1 .wasm` → `1..=N` rules) with a single AST hand-off
+    and single traversal per file/cell (`tzlint_pdk::guest::run_rules_on_ast`,
+    `export_plugin!`, `export_plugin_pack!`, `RuleMeta::default_off()`,
+    `Context::rule_options_json()`, three-layer morphology gating across core, host, and
+    guest) and a reproducible two-rule `wasm32` conformance plugin pack with golden wire
+    vectors and native-vs-plugin parity tests.
+  - Native-only synchronous `wasmtime 52.0.1` host (`#![forbid(unsafe_code)]`, empty
+    linker / no WASI or host imports, `SandboxLimits` with fuel, shared ref-counted
+    epoch ticker timeouts, `StoreLimits` memory/table caps, SemVer `minor` interface
+    enforcement, `InstancePre` + pooling allocator with `PoolSemaphore` concurrency
+    gating, and `PluginWorker` reuse).
+  - Full `plugins` config surface (local `.wasm` paths + optional 64-hex BLAKE3 pin,
+    JSON Schema, per-column CSV/TSV rule and `options` overlays, BLAKE3 cache-key
+    fingerprinting, `tzlint rules list` / `explain` plugin reporting, and unified
+    CLI / LSP / `tzlint::Linter` dispatch parity) plus terminal control-character
+    sanitization and untrusted diagnostic `rule_id`/UTF-8 span validation.
+  - Recorded dispatch benchmarks in
+    [`docs/research/plugin-abi-benchmarks.md`](docs/research/plugin-abi-benchmarks.md).
 - **Distribution.** Prebuilt `tzlint` binaries per platform (Linux x64 / arm64, macOS
   x64 / arm64, Windows x64) built with the optimized release profile (thin LTO, one codegen
   unit, stripped symbols) attached to each tagged GitHub Release with a `SHA256SUMS`
@@ -102,9 +138,11 @@ accumulate as the release is built.
   kebab-case id; see [`docs/design/markdownlint-rules.md`](docs/design/markdownlint-rules.md).
 - **Rust library facade (`tzlint`).** A `tzlint::Linter` embedding surface built from a JSON
   config (`from_config_json`) or the default config, with `lint_text` / `lint_to_json` /
-  `fix_text`, sharing the CLI's rule resolution (`resolve_rules`) and document-language scoping;
-  the optional `morphology` feature bundles the Japanese morphology backend.
-- **Frozen ABIs.** `AstCoreV1` and `MorphologyV1` are frozen and extended only via
-  additive tables.
+  `fix_text` and `register_plugin`, sharing the CLI's rule resolution (`resolve_rules`),
+  plugin activation (`resolve_plugins`), and document-language scoping; the optional
+  `morphology` feature bundles the Japanese morphology backend.
+- **Frozen ABIs.** `AstCoreV1`, `MorphologyV1`, and Plugin ABI v1 (symmetric `"TZLD"`
+  directories, `PluginMetaV1`, `RunConfigV1`, `LintResponseV1`) are frozen and extended only
+  via additive tables.
 
 [0.1.0]: https://github.com/simorgh3196/tsuzulint/releases/tag/v0.1.0
