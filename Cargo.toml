@@ -120,9 +120,10 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 # (`tzlint_abi`, `tzlint_pdk`, `tzlint_core`, `tzlint_ast`, `tzlint_rules`, `tzlint_wasm`) never
 # reference it. `default-features = false` drops `async` (so no `tokio` enters the graph), the
 # component model, WASI, caching, profiling, and WAT parsing from normal builds; only the minimal
-# synchronous compiler + runtime (`cranelift`, `runtime`, `std`) is enabled. Apache-2.0 WITH
+# synchronous compiler + runtime (`cranelift`, `runtime`, `std`) plus the synchronous pooling
+# allocator (`pooling-allocator`, which keeps `async`/`tokio` out) are enabled. Apache-2.0 WITH
 # LLVM-exception (allowed in `deny.toml`); MSRV 1.98 matches the workspace.
-wasmtime = { version = "52.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime = { version = "52.0.1", default-features = false, features = ["cranelift", "runtime", "std", "pooling-allocator"] }
 
 # Lints applied workspace-wide. `unwrap`/`expect`/`panic` are denied in library code
 # (per the design's error-handling rules); the io-guard CI job adds the disallowed-methods
