@@ -865,13 +865,15 @@ mod tests {
         assert!(guest_alloc(0).is_null());
         let len = 64u32;
         let ptr = guest_alloc(len);
-        assert!(!ptr.is_null());
-        assert_eq!((ptr as usize) % GUEST_ALIGN, 0);
+        let Some(nn) = core::ptr::NonNull::new(ptr) else {
+            panic!("guest_alloc({len}) returned null");
+        };
+        assert_eq!((nn.as_ptr() as usize) % GUEST_ALIGN, 0);
         assert_eq!(GUEST_ALIGN, tzlint_abi::DIR_PAYLOAD_ALIGN);
         unsafe {
-            ptr.write(0xAB);
-            assert_eq!(ptr.read(), 0xAB);
-            guest_free(ptr, len);
+            nn.write(0xAB);
+            assert_eq!(nn.read(), 0xAB);
+            guest_free(nn.as_ptr(), len);
             guest_free(core::ptr::null_mut(), 0);
             guest_free(core::ptr::null_mut(), 16);
         }
