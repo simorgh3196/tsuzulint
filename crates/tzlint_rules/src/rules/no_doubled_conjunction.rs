@@ -335,6 +335,42 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_punctuation_boundary_is_one_sentence() {
+        // しかし、本当か？！しかし、嘘だ。 — `？！` is one sentence boundary, so the two しかし
+        // are consecutive (sentence 0 → 1) and the second is flagged.
+        let src = "しかし、本当か？！しかし、嘘だ。";
+        let second = src.find("しかし、嘘").unwrap() as u32;
+        let second_end = second + "しかし".len() as u32;
+        let diags = diagnose_with_morphology(&NoDoubledConjunction::new(), src, |p, b| {
+            conjunction(b, p, 0, 9); // しかし (sentence 0)
+            conjunction(b, p, second, second_end); // しかし (sentence 1) -> flagged
+        });
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(
+            (diags[0].span.start, diags[0].span.end),
+            (second, second_end)
+        );
+    }
+
+    #[test]
+    fn decimal_dot_does_not_break_sentence_adjacency() {
+        // しかし、版 1.0 を公開した。しかし、問題が残った。 — `1.0` must not create an extra
+        // boundary; only `。` separates the sentences, so the second しかし is flagged.
+        let src = "しかし、版 1.0 を公開した。しかし、問題が残った。";
+        let second = src.find("しかし、問題").unwrap() as u32;
+        let second_end = second + "しかし".len() as u32;
+        let diags = diagnose_with_morphology(&NoDoubledConjunction::new(), src, |p, b| {
+            conjunction(b, p, 0, 9); // しかし (sentence 0)
+            conjunction(b, p, second, second_end); // しかし (sentence 1) -> flagged
+        });
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(
+            (diags[0].span.start, diags[0].span.end),
+            (second, second_end)
+        );
+    }
+
+    #[test]
     fn no_op_without_a_morphology_table() {
         assert!(diagnose(&NoDoubledConjunction::new(), "しかし A。しかし B").is_empty());
     }

@@ -108,18 +108,20 @@ pub fn next_char(text: &str, idx: usize) -> Option<(usize, char)> {
 }
 
 /// The canonical Japanese sentence terminators: `。`, ASCII/full-width `!`/`?`, and `\n`.
+#[cfg(test)]
 const CANONICAL_SENTENCE_TERMINATORS: [char; 6] = ['。', '!', '?', '！', '？', '\n'];
 
 /// The canonical Japanese sentence terminator: `。`, ASCII/full-width `!`/`?`, or a newline.
+#[cfg(test)]
 pub fn is_sentence_terminator(c: char) -> bool {
     CANONICAL_SENTENCE_TERMINATORS.contains(&c)
 }
 
-/// Like [`is_sentence_terminator`], but with a rule-configured `kuten` primary period character in
+/// Whether `c` terminates a sentence for a rule-configured `kuten` primary period character in
 /// place of `。` (e.g. `max-ten`'s configurable `kuten` option). The `! ? ！ ？` and `\n`
 /// terminators are always recognized.
 pub fn is_sentence_terminator_with(c: char, kuten: char) -> bool {
-    (c != '。' && is_sentence_terminator(c)) || c == kuten
+    c == kuten || matches!(c, '!' | '?' | '！' | '？' | '\n')
 }
 
 /// A zero-allocation iterator over raw sentence byte ranges (relative to the source text).
@@ -179,16 +181,30 @@ impl Iterator for SentenceRanges<'_> {
 /// newline.
 pub const MORPHOLOGY_SENTENCE_TERMINATORS: [char; 7] = ['。', '．', '.', '！', '？', '!', '?'];
 
+/// Whether the ASCII `.` at byte index `idx` sits between ASCII alphanumerics (a decimal like
+/// `1.0`, a version like `v1.2`, or a domain/file like `example.com` / `a.html`), and therefore
+/// is not a sentence terminator.
+fn is_intraword_ascii_dot(text: &str, idx: usize) -> bool {
+    let prev_is_ascii_alnum = prev_char(text, idx).is_some_and(|(_, c)| c.is_ascii_alphanumeric());
+    let next_is_ascii_alnum =
+        next_char(text, idx.saturating_add(1)).is_some_and(|(_, c)| c.is_ascii_alphanumeric());
+    prev_is_ascii_alnum && next_is_ascii_alnum
+}
+
 /// A zero-allocation, monotone sentence-index cursor over one prose block's text.
 ///
 /// Morphology rules query the sentence index of source-ordered token byte offsets. The cursor
 /// scans the block text at most once across all queries (`O(block_len)` total) and never allocates.
+/// Consecutive terminators without intervening prose (e.g. `？！`, `...`, `。\n`) count as one
+/// sentence boundary, and ASCII dots inside decimals or intraword tokens (e.g. `1.0`,
+/// `example.com`) do not end a sentence.
 pub struct SentenceCursor<'a> {
     block_text: &'a str,
     block_start: u32,
     char_iter: core::str::CharIndices<'a>,
     sentence_idx: usize,
     terminators: &'a [char],
+    seen_prose_in_sentence: bool,
 }
 
 impl<'a> SentenceCursor<'a> {
@@ -205,11 +221,12 @@ impl<'a> SentenceCursor<'a> {
             char_iter: block_text.char_indices(),
             sentence_idx: 0,
             terminators,
+            seen_prose_in_sentence: false,
         }
     }
 
-    /// The sentence index at absolute byte offset `abs_byte_offset`: the number of terminators
-    /// strictly before that offset in the block.
+    /// The sentence index at absolute byte offset `abs_byte_offset`: the number of sentence
+    /// boundaries strictly before that offset in the block.
     ///
     /// Queries are expected in monotone non-decreasing order so the total scan is `O(block_len)`;
     /// a smaller offset simply returns the current (later) index without rewinding. Offsets before
@@ -222,8 +239,13 @@ impl<'a> SentenceCursor<'a> {
                 break;
             }
             self.char_iter.next();
-            if self.terminators.contains(&c) {
+            let is_boundary = self.terminators.contains(&c)
+                && !(c == '.' && is_intraword_ascii_dot(self.block_text, i));
+            if is_boundary && self.seen_prose_in_sentence {
                 self.sentence_idx += 1;
+                self.seen_prose_in_sentence = false;
+            } else if !is_boundary && !c.is_whitespace() {
+                self.seen_prose_in_sentence = true;
             }
         }
         self.sentence_idx
@@ -233,12 +255,86 @@ impl<'a> SentenceCursor<'a> {
 /// Collect the non-code prose runs (`(absolute_start, text_slice)` for each [`NodeKind::TEXT`])
 /// from `block`'s subtree in document order.
 ///
-/// Traversal is stack-iterative and cycle-safe via a visited guard over the AST node ids, so a
-/// byte-valid but cyclic archive cannot loop or blow up. Non-prose subtrees (code, inline code,
-/// HTML, math) are skipped along with any descendants.
+/// Traversal is stack-iterative and cycle-safe. Leaf node kinds need no cycle guard; only interior
+/// container nodes are tracked, first in a fixed 32-entry stack array and only spilling to a
+/// heap bitmap when a block exceeds 32 distinct container nodes — so ordinary prose blocks pay
+/// zero bitmap allocation. A total step cap of `ast.len()` guarantees termination on malformed
+/// (cyclic) archives. Non-prose subtrees (code, inline code, HTML, math) are skipped along with any
+/// descendants.
 pub fn collect_non_code_text_runs<'ast>(block: NodeRef<'ast>, out: &mut Vec<(u32, &'ast str)>) {
     let ast = block.ast();
-    let mut visited = vec![false; ast.len()];
+    let max_steps = ast.len();
+    let mut seen_inline = [0u32; 32];
+    let mut seen_len = 0usize;
+    let mut spill: Option<Vec<bool>> = None;
+    let mut stack = vec![block];
+    // Every node queued counts toward the bound; a valid subtree has at most `ast.len()` nodes.
+    let mut queued = 1usize;
+    while let Some(cur) = stack.pop() {
+        match cur.kind() {
+            NodeKind::TEXT => {
+                out.push((cur.span().start, cur.text()));
+                continue;
+            }
+            NodeKind::CODE
+            | NodeKind::INLINE_CODE
+            | NodeKind::HTML
+            | NodeKind::MATH
+            | NodeKind::INLINE_MATH => continue,
+            _ => {}
+        }
+
+        let id = cur.id().0;
+        if spill.is_some() {
+            if let Some(slot) = spill.as_mut().and_then(|bits| bits.get_mut(id as usize)) {
+                if *slot {
+                    continue;
+                }
+                *slot = true;
+            }
+        } else if seen_inline.iter().take(seen_len).any(|&seen| seen == id) {
+            continue;
+        } else if let Some(slot) = seen_inline.get_mut(seen_len) {
+            *slot = id;
+            seen_len += 1;
+        } else {
+            let mut bits = vec![false; max_steps];
+            for &seen in seen_inline.iter().take(seen_len) {
+                if let Some(slot) = bits.get_mut(seen as usize) {
+                    *slot = true;
+                }
+            }
+            if let Some(slot) = bits.get_mut(id as usize) {
+                *slot = true;
+            }
+            spill = Some(bits);
+        }
+
+        let start = stack.len();
+        for child in cur.children() {
+            if queued >= max_steps {
+                break;
+            }
+            queued += 1;
+            stack.push(child);
+        }
+        if let Some(tail) = stack.get_mut(start..) {
+            tail.reverse();
+        }
+    }
+}
+
+/// Like [`collect_non_code_text_runs`], but with a caller-owned `visited` bitmap shared across
+/// calls (e.g. one document-wide bitmap for a document-level rule).
+///
+/// Nodes already marked in `visited` are not traversed again, so a diamond-DAG archive cannot
+/// force shared subtrees to be walked repeatedly. `block` itself is always entered (and marked
+/// visited) so a caller that already marked it while walking ancestors still collects its runs.
+pub fn collect_non_code_text_runs_with_visited<'ast>(
+    block: NodeRef<'ast>,
+    visited: &mut [bool],
+    out: &mut Vec<(u32, &'ast str)>,
+) {
     if let Some(slot) = visited.get_mut(block.id().0 as usize) {
         *slot = true;
     }
@@ -388,6 +484,43 @@ mod tests {
         assert_eq!(before.sentence_of(0), 0); // before block start clamps to block start
         assert_eq!(before.sentence_of(u32::MAX), 1);
         assert_eq!(before.sentence_of(10), 1); // non-monotone query does not rewind
+    }
+
+    #[test]
+    fn sentence_cursor_coalesces_consecutive_terminators() {
+        let text = "しかし、本当か？！しかし、嘘だ。";
+        let second = text.find("しかし、嘘").unwrap() as u32;
+        let mut cursor =
+            SentenceCursor::with_terminators(text, 0, &MORPHOLOGY_SENTENCE_TERMINATORS);
+        assert_eq!(cursor.sentence_of(0), 0);
+        assert_eq!(cursor.sentence_of(second), 1);
+
+        let ellipsis = "しかし、A...しかし、B";
+        let second = ellipsis.find("しかし、B").unwrap() as u32;
+        let mut cursor =
+            SentenceCursor::with_terminators(ellipsis, 0, &MORPHOLOGY_SENTENCE_TERMINATORS);
+        assert_eq!(cursor.sentence_of(second), 1);
+    }
+
+    #[test]
+    fn sentence_cursor_ignores_decimal_and_intraword_dots() {
+        let text = "しかし、版 1.0 を公開した。しかし、問題が残った。";
+        let second = text.find("しかし、問題").unwrap() as u32;
+        let mut cursor =
+            SentenceCursor::with_terminators(text, 0, &MORPHOLOGY_SENTENCE_TERMINATORS);
+        assert_eq!(cursor.sentence_of(second), 1);
+
+        let single = "版 1.0 が公開されたが、不具合がある。";
+        let second_ga = single.find("不具合").unwrap() as u32;
+        let mut cursor =
+            SentenceCursor::with_terminators(single, 0, &MORPHOLOGY_SENTENCE_TERMINATORS);
+        assert_eq!(cursor.sentence_of(second_ga), 0);
+
+        let domain = "見て example.com と v1.2 です。次の文。";
+        let second = domain.find("次の文").unwrap() as u32;
+        let mut cursor =
+            SentenceCursor::with_terminators(domain, 0, &MORPHOLOGY_SENTENCE_TERMINATORS);
+        assert_eq!(cursor.sentence_of(second), 1);
     }
 
     #[test]

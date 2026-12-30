@@ -264,6 +264,29 @@ mod tests {
     }
 
     #[test]
+    fn decimal_dot_does_not_split_a_sentence() {
+        // 版 1.0 が公開されたが、不具合がある。 — `1.0` must not split the sentence, so both
+        // conjunctive が stay in sentence 0 and the second is flagged.
+        let src = "版 1.0 が公開されたが、不具合がある。";
+        let mut ga_positions = src.match_indices('が').map(|(i, _)| i as u32);
+        let first = ga_positions.next().unwrap();
+        let second = ga_positions.next().unwrap();
+        let diags =
+            diagnose_with_morphology(&NoDoubledConjunctiveParticleGa::new(), src, |p, b| {
+                word(b, p, 0, first); // 版 1.0
+                conj_ga(b, p, first, first + 3); // が (1st)
+                word(b, p, first + 3, second);
+                conj_ga(b, p, second, second + 3); // が (2nd) -> flagged
+                word(b, p, second + 3, src.len() as u32);
+            });
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(
+            (diags[0].span.start, diags[0].span.end),
+            (second, second + 3)
+        );
+    }
+
+    #[test]
     fn no_op_without_a_morphology_table() {
         assert!(diagnose(&NoDoubledConjunctiveParticleGa::new(), "雨だが寒いが行く").is_empty());
     }

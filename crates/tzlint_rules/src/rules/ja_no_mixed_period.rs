@@ -8,7 +8,7 @@ use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::util::collect_non_code_text_runs;
+use crate::util::collect_non_code_text_runs_with_visited;
 
 /// The rule id.
 pub const ID: &str = "ja-no-mixed-period";
@@ -78,6 +78,9 @@ impl Rule for JaNoMixedPeriod {
         if let Some(slot) = visited.get_mut(root.id().0 as usize) {
             *slot = true;
         }
+        // One document-wide visited bitmap and one reused runs buffer: a diamond-DAG archive
+        // cannot force shared subtrees to be re-walked once per block.
+        let mut runs: Vec<(u32, &'ast str)> = Vec::new();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             match node.kind() {
@@ -85,8 +88,8 @@ impl Rule for JaNoMixedPeriod {
                 NodeKind::PARAGRAPH | NodeKind::HEADING | NodeKind::TABLE_CELL => {
                     // Collect the block's non-code text runs in document order so a `.` directly
                     // before inline markup sees the following prose char (not end-of-node).
-                    let mut runs: Vec<(u32, &str)> = Vec::new();
-                    collect_non_code_text_runs(node, &mut runs);
+                    runs.clear();
+                    collect_non_code_text_runs_with_visited(node, &mut visited, &mut runs);
                     Self::collect_runs(&runs, &mut ja_hits, &mut en_hits);
                 }
                 _ => {
@@ -171,6 +174,66 @@ mod tests {
     fn decimal_dot_is_not_a_terminator() {
         // The `.` in "3.14" is between digits → not counted, so no mix with `。`.
         assert!(diagnose(&JaNoMixedPeriod::new(), "円周率は 3.14 です。\n").is_empty());
+    }
+
+    #[test]
+    fn shared_subtree_is_visited_once_across_blocks() {
+        // Two paragraphs share the same TEXT sibling chain (`共有。` + `.`). A document-wide
+        // visited bitmap must collect the shared subtree only for the first block; otherwise the
+        // second block re-counts the same `。` and `.` (a diamond-DAG DoS).
+        use tzlint_ast::{Ast, Node, NodeId, OptionNodeId};
+        use tzlint_pdk::Context;
+
+        let ast = Ast {
+            nodes: vec![
+                Node {
+                    kind: NodeKind::ROOT,
+                    span: Span::new(0, 10),
+                    parent: NodeId(0),
+                    first_child: OptionNodeId::some(NodeId(1)),
+                    next_sibling: OptionNodeId::NONE,
+                },
+                Node {
+                    kind: NodeKind::PARAGRAPH,
+                    span: Span::new(0, 10),
+                    parent: NodeId(0),
+                    first_child: OptionNodeId::some(NodeId(3)),
+                    next_sibling: OptionNodeId::some(NodeId(2)),
+                },
+                Node {
+                    kind: NodeKind::PARAGRAPH,
+                    span: Span::new(0, 10),
+                    parent: NodeId(0),
+                    first_child: OptionNodeId::some(NodeId(3)),
+                    next_sibling: OptionNodeId::NONE,
+                },
+                Node {
+                    kind: NodeKind::TEXT,
+                    span: Span::new(0, 9),
+                    parent: NodeId(1),
+                    first_child: OptionNodeId::NONE,
+                    next_sibling: OptionNodeId::some(NodeId(4)),
+                },
+                Node {
+                    kind: NodeKind::TEXT,
+                    span: Span::new(9, 10),
+                    parent: NodeId(3),
+                    first_child: OptionNodeId::NONE,
+                    next_sibling: OptionNodeId::NONE,
+                },
+            ],
+            text: "共有。.".to_string(),
+            root: NodeId(0),
+        };
+        let bytes = tzlint_ast::to_archive(&ast).unwrap();
+        let archived = tzlint_ast::access(&bytes).unwrap();
+        let rule = JaNoMixedPeriod::new();
+        let mut cx = Context::new(archived, "ja-no-mixed-period".into(), Severity::Warning);
+        if let Some(root) = NodeRef::root(archived) {
+            rule.check(root, &mut cx);
+        }
+        let diags = cx.into_diagnostics();
+        assert_eq!(diags.len(), 1, "{diags:?}");
     }
 
     #[test]
