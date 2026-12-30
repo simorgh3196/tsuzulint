@@ -11,6 +11,7 @@ members = [
     "crates/tzlint_cli",
     "crates/tzlint_lsp",
     "crates/tzlint_morphology_native",
+    "crates/tzlint_plugin_host",
     "crates/tzlint_wasm",
 ]
 
@@ -113,6 +114,15 @@ clap = { version = "4", features = ["derive"] }
 # `tzlint_core` or the `wasm32` build, so the core stays network-free. A deliberately minimal
 # feature set (no gzip/json/cookies) keeps the dependency/audit surface small.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+# Synchronous WebAssembly plugin runtime for the native plugin host (`tzlint_plugin_host`, M3d).
+# NATIVE-ONLY by construction: only the dedicated host crate depends on it; the wasm-clean crates
+# (`tzlint_abi`, `tzlint_pdk`, `tzlint_core`, `tzlint_ast`, `tzlint_rules`, `tzlint_wasm`) never
+# reference it. `default-features = false` drops `async` (so no `tokio` enters the graph), the
+# component model, WASI, caching, profiling, and WAT parsing from normal builds; only the minimal
+# synchronous compiler + runtime (`cranelift`, `runtime`, `std`) is enabled. Apache-2.0 WITH
+# LLVM-exception (allowed in `deny.toml`); MSRV 1.98 matches the workspace.
+wasmtime = { version = "52.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 # Lints applied workspace-wide. `unwrap`/`expect`/`panic` are denied in library code
 # (per the design's error-handling rules); the io-guard CI job adds the disallowed-methods

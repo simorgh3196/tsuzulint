@@ -1,0 +1,755 @@
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use tzlint_abi::{
+    AST_CORE_MAJOR, IFACE_AST_CORE, IFACE_MORPHOLOGY, IFACE_RULE_OPTIONS, InterfaceRequirement,
+    LintResponseV1, MORPHOLOGY_MAJOR, PluginMetaV1, RULE_OPTIONS_MAJOR, WireApplicability,
+    WireDiagnostic, WireFix, WireSeverity, pack_ptr_len, to_archive_meta, to_archive_response,
+};
+use tzlint_ast::morphology::{Lang, MorphologyBuilder, to_archive_morphology};
+use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span};
+use tzlint_pdk::{Applicability, Diagnostic, Fix, RuleId, Severity};
+
+use crate::{
+    CompiledPlugin, EXPORT_ABI_VERSION, EXPORT_LINT, EXPORT_META, MAX_META_BYTES,
+    MAX_RESPONSE_BYTES, PluginHostError,
+};
+
+const META_PTR: u32 = 1024;
+const RESPONSE_PTR: u32 = 8192;
+const HEAP_START: u32 = 16_384;
+const MEMORY_PAGES: u32 = 4;
+const MEMORY_BYTES: usize = MEMORY_PAGES as usize * 65_536;
+
+#[derive(Clone, Copy)]
+enum LintBehavior {
+    Embedded,
+    Packed { ptr: u32, len: u32 },
+    Trap,
+}
+
+#[derive(Clone, Copy)]
+enum AllocBehavior {
+    Bump,
+    Return(u32),
+}
+
+struct GuestSpec {
+    abi_version: u32,
+    meta_bytes: Vec<u8>,
+    meta_packed: Option<u64>,
+    response_bytes: Vec<u8>,
+    lint: LintBehavior,
+    alloc: AllocBehavior,
+    expected_entries: Option<u32>,
+}
+
+impl GuestSpec {
+    fn new(meta: &PluginMetaV1, response: &LintResponseV1) -> Self {
+        Self {
+            abi_version: tzlint_abi::ABI_VERSION,
+            meta_bytes: to_archive_meta(meta).unwrap().as_slice().to_vec(),
+            meta_packed: None,
+            response_bytes: to_archive_response(response).unwrap().as_slice().to_vec(),
+            lint: LintBehavior::Embedded,
+            alloc: AllocBehavior::Bump,
+            expected_entries: None,
+        }
+    }
+}
+
+fn canonical_meta() -> PluginMetaV1 {
+    PluginMetaV1 {
+        rule_id: String::from("acme/no-foo"),
+        description: String::from("No foo"),
+        default_severity: WireSeverity::Warning,
+        requires_interfaces: vec![
+            InterfaceRequirement {
+                name: String::from(IFACE_AST_CORE),
+                major: AST_CORE_MAJOR,
+                minor: 0,
+            },
+            InterfaceRequirement {
+                name: String::from(IFACE_MORPHOLOGY),
+                major: MORPHOLOGY_MAJOR,
+                minor: 0,
+            },
+        ],
+        node_kinds: vec![NodeKind::TEXT, NodeKind::PARAGRAPH],
+        applicability: WireApplicability::Languages(vec![Lang::JA]),
+        plugin_version: String::from("1.2.3"),
+    }
+}
+
+fn canonical_response() -> LintResponseV1 {
+    LintResponseV1 {
+        diagnostics: vec![
+            WireDiagnostic {
+                rule_id: String::from("acme/no-foo"),
+                severity: WireSeverity::Info,
+                span: Span::new(8, 12),
+                message: String::from("later"),
+                fixes: Vec::new(),
+            },
+            WireDiagnostic {
+                rule_id: String::from("acme/no-foo"),
+                severity: WireSeverity::Warning,
+                span: Span::new(2, 5),
+                message: String::from("bad"),
+                fixes: vec![
+                    WireFix {
+                        span: Span::new(2, 5),
+                        replacement: String::from("ok"),
+                    },
+                    WireFix {
+                        span: Span::new(2, 5),
+                        replacement: String::from("fine"),
+                    },
+                ],
+            },
+            WireDiagnostic {
+                rule_id: String::from("style"),
+                severity: WireSeverity::Hint,
+                span: Span::new(2, 5),
+                message: String::from("bad"),
+                fixes: Vec::new(),
+            },
+            WireDiagnostic {
+                rule_id: String::from("acme/no-foo"),
+                severity: WireSeverity::Error,
+                span: Span::new(2, 5),
+                message: String::from("bad"),
+                fixes: vec![WireFix {
+                    span: Span::new(2, 5),
+                    replacement: String::from("duplicate"),
+                }],
+            },
+        ],
+        error: None,
+    }
+}
+
+fn expected_diagnostics() -> Vec<Diagnostic> {
+    vec![
+        Diagnostic {
+            rule_id: RuleId::new("acme/no-foo"),
+            severity: Severity::Warning,
+            message: String::from("bad"),
+            span: Span::new(2, 5),
+            fixes: vec![
+                Fix {
+                    span: Span::new(2, 5),
+                    replacement: String::from("ok"),
+                },
+                Fix {
+                    span: Span::new(2, 5),
+                    replacement: String::from("fine"),
+                },
+            ],
+        },
+        Diagnostic {
+            rule_id: RuleId::new("acme/no-foo"),
+            severity: Severity::Error,
+            message: String::from("bad"),
+            span: Span::new(2, 5),
+            fixes: vec![Fix {
+                span: Span::new(2, 5),
+                replacement: String::from("duplicate"),
+            }],
+        },
+        Diagnostic {
+            rule_id: RuleId::new("style"),
+            severity: Severity::Hint,
+            message: String::from("bad"),
+            span: Span::new(2, 5),
+            fixes: Vec::new(),
+        },
+        Diagnostic {
+            rule_id: RuleId::new("acme/no-foo"),
+            severity: Severity::Info,
+            message: String::from("later"),
+            span: Span::new(8, 12),
+            fixes: Vec::new(),
+        },
+    ]
+}
+
+fn wat_data(bytes: &[u8]) -> String {
+    let mut escaped = String::with_capacity(bytes.len() * 3);
+    for byte in bytes {
+        write!(&mut escaped, "\\{byte:02x}").unwrap();
+    }
+    escaped
+}
+
+fn build_wat(spec: &GuestSpec) -> String {
+    let mut data_segments = String::new();
+    if !spec.meta_bytes.is_empty() {
+        writeln!(
+            &mut data_segments,
+            "  (data (i32.const {META_PTR}) \"{}\")",
+            wat_data(&spec.meta_bytes)
+        )
+        .unwrap();
+    }
+    if !spec.response_bytes.is_empty() {
+        writeln!(
+            &mut data_segments,
+            "  (data (i32.const {RESPONSE_PTR}) \"{}\")",
+            wat_data(&spec.response_bytes)
+        )
+        .unwrap();
+    }
+
+    let meta_packed = spec.meta_packed.unwrap_or_else(|| {
+        let len = u32::try_from(spec.meta_bytes.len()).unwrap();
+        pack_ptr_len(META_PTR, len)
+    });
+
+    let alloc_body = match spec.alloc {
+        AllocBehavior::Return(ptr) => format!("    i32.const {ptr}"),
+        AllocBehavior::Bump => String::from(
+            "    (local $ptr i32)\n\
+             \x20   (if (result i32)\n\
+             \x20     (i32.eqz (local.get $len))\n\
+             \x20     (then (i32.const 0))\n\
+             \x20     (else\n\
+             \x20       (local.set $ptr (global.get $heap))\n\
+             \x20       (global.set $heap\n\
+             \x20         (i32.add (local.get $ptr)\n\
+             \x20           (i32.and (i32.add (local.get $len) (i32.const 15)) (i32.const -16))))\n\
+             \x20       (local.get $ptr)))",
+        ),
+    };
+
+    let mut checks = String::from(
+        "    (local.set $ok\n\
+         \x20     (i32.and\n\
+         \x20       (i32.ge_u (local.get $dir_len) (i32.const 16))\n\
+         \x20       (i32.and\n\
+         \x20         (i32.eq (i32.load offset=4 (local.get $dir_ptr)) (i32.const 1))\n\
+         \x20         (i32.eq (i32.load (local.get $dir_ptr)) (i32.const 0x444c5a54)))))",
+    );
+    if let Some(entries) = spec.expected_entries {
+        writeln!(
+            &mut checks,
+            "    (local.set $ok (i32.and (local.get $ok) (i32.eq (i32.load offset=8 (local.get $dir_ptr)) (i32.const {entries}))))"
+        )
+        .unwrap();
+    }
+    checks.push_str("    (if (i32.eqz (local.get $ok)) (then unreachable))");
+
+    let lint_tail = match spec.lint {
+        LintBehavior::Trap => String::from("    unreachable"),
+        LintBehavior::Embedded => {
+            let len = u32::try_from(spec.response_bytes.len()).unwrap();
+            format!("    i64.const 0x{:016x}", pack_ptr_len(RESPONSE_PTR, len))
+        }
+        LintBehavior::Packed { ptr, len } => {
+            format!("    i64.const 0x{:016x}", pack_ptr_len(ptr, len))
+        }
+    };
+
+    format!(
+        "(module\n\
+         \x20 (memory (export \"memory\") {MEMORY_PAGES})\n\
+         \x20 (global $heap (mut i32) (i32.const {HEAP_START}))\n\
+         {data_segments}\
+         \x20 (func (export \"tzlint_abi_version\") (result i32)\n\
+         \x20   i32.const {abi_version})\n\
+         \x20 (func (export \"tzlint_meta\") (result i64)\n\
+         \x20   i64.const 0x{meta_packed:016x})\n\
+         \x20 (func (export \"tzlint_alloc\") (param $len i32) (result i32)\n\
+         {alloc_body})\n\
+         \x20 (func (export \"tzlint_free\") (param i32 i32))\n\
+         \x20 (func (export \"tzlint_lint\") (param $dir_ptr i32) (param $dir_len i32) (result i64)\n\
+         \x20   (local $ok i32)\n\
+         {checks}\n\
+         {lint_tail})\n\
+         )\n",
+        abi_version = spec.abi_version,
+    )
+}
+
+fn sample_ast() -> Ast {
+    Ast {
+        nodes: vec![
+            Node {
+                kind: NodeKind::ROOT,
+                span: Span::new(0, 2),
+                parent: NodeId(0),
+                first_child: OptionNodeId::some(NodeId(1)),
+                next_sibling: OptionNodeId::NONE,
+            },
+            Node {
+                kind: NodeKind::PARAGRAPH,
+                span: Span::new(0, 2),
+                parent: NodeId(0),
+                first_child: OptionNodeId::some(NodeId(2)),
+                next_sibling: OptionNodeId::NONE,
+            },
+            Node {
+                kind: NodeKind::TEXT,
+                span: Span::new(0, 2),
+                parent: NodeId(1),
+                first_child: OptionNodeId::NONE,
+                next_sibling: OptionNodeId::NONE,
+            },
+        ],
+        text: String::from("Hi"),
+        root: NodeId(0),
+    }
+}
+
+fn compiled(spec: &GuestSpec) -> Result<CompiledPlugin, PluginHostError> {
+    let wat = build_wat(spec);
+    CompiledPlugin::from_bytes(wat.as_bytes())
+}
+
+#[test]
+fn happy_path_compiles_reads_metadata_and_lints() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.expected_entries = Some(3);
+    let plugin = compiled(&spec).unwrap();
+
+    let metadata = plugin.metadata();
+    assert_eq!(metadata.rule_id.as_str(), "acme/no-foo");
+    assert_eq!(metadata.description, "No foo");
+    assert_eq!(metadata.default_severity, Severity::Warning);
+    assert_eq!(metadata.plugin_version, "1.2.3");
+    assert_eq!(
+        metadata.node_kinds,
+        vec![NodeKind::TEXT, NodeKind::PARAGRAPH]
+    );
+    assert_eq!(
+        metadata.applicability,
+        Applicability::Languages(vec![Lang::JA])
+    );
+    assert_eq!(metadata.requires_interfaces.len(), 2);
+    assert_eq!(metadata.requires_interfaces[0].name, IFACE_AST_CORE);
+    assert_eq!(metadata.requires_interfaces[1].name, IFACE_MORPHOLOGY);
+
+    let rule_meta = metadata.to_rule_meta();
+    assert!(rule_meta.needs_morphology());
+    assert_eq!(rule_meta.required_lang(), Some(Lang::JA));
+    assert_eq!(
+        rule_meta.applicability(),
+        &Applicability::Languages(vec![Lang::JA])
+    );
+    assert_eq!(rule_meta.id.as_str(), "acme/no-foo");
+    assert_eq!(rule_meta.default_severity, Severity::Warning);
+
+    assert!(Arc::strong_count(plugin.module()) >= 1);
+
+    let ast = sample_ast();
+    let ast_archive = tzlint_ast::to_archive(&ast).unwrap();
+    let morphology = MorphologyBuilder::new().finish();
+    let morphology_archive = to_archive_morphology(&morphology).unwrap();
+
+    let diagnostics = plugin
+        .lint(
+            ast_archive.as_slice(),
+            Some(morphology_archive.as_slice()),
+            Some(r#"{"limit":3}"#),
+        )
+        .unwrap();
+    assert_eq!(diagnostics, expected_diagnostics());
+}
+
+#[test]
+fn request_directory_omits_absent_optional_interfaces() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.expected_entries = Some(1);
+    let plugin = compiled(&spec).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let diagnostics = plugin.lint(ast_archive.as_slice(), None, None).unwrap();
+    assert_eq!(diagnostics, expected_diagnostics());
+}
+
+#[test]
+fn to_rule_meta_replays_language_scoping_and_morphology() {
+    let base = canonical_meta();
+    let metadata = crate::PluginMetadata {
+        rule_id: RuleId::new("acme/scoped"),
+        description: String::from("Scoped"),
+        default_severity: Severity::Error,
+        requires_interfaces: vec![
+            InterfaceRequirement {
+                name: String::from(IFACE_AST_CORE),
+                major: AST_CORE_MAJOR,
+                minor: 0,
+            },
+            InterfaceRequirement {
+                name: String::from(IFACE_MORPHOLOGY),
+                major: MORPHOLOGY_MAJOR,
+                minor: 0,
+            },
+            InterfaceRequirement {
+                name: String::from(IFACE_RULE_OPTIONS),
+                major: RULE_OPTIONS_MAJOR,
+                minor: 0,
+            },
+        ],
+        node_kinds: base.node_kinds,
+        applicability: Applicability::Languages(vec![Lang::JA, Lang::KO]),
+        plugin_version: String::from("0.1.0"),
+    };
+    let rule_meta = metadata.to_rule_meta();
+    assert!(rule_meta.needs_morphology());
+    assert_eq!(rule_meta.required_lang(), Some(Lang::JA));
+    assert_eq!(
+        rule_meta.applicability(),
+        &Applicability::Languages(vec![Lang::JA, Lang::KO])
+    );
+    assert!(rule_meta.applies_to(Some(Lang::JA)));
+    assert!(rule_meta.applies_to(Some(Lang::KO)));
+    assert!(!rule_meta.applies_to(None));
+
+    let language_only = crate::PluginMetadata {
+        rule_id: RuleId::new("acme/lang"),
+        description: String::from("Lang"),
+        default_severity: Severity::Info,
+        requires_interfaces: vec![InterfaceRequirement {
+            name: String::from(IFACE_AST_CORE),
+            major: AST_CORE_MAJOR,
+            minor: 0,
+        }],
+        node_kinds: Vec::new(),
+        applicability: Applicability::Languages(vec![Lang::ZH]),
+        plugin_version: String::from("0.1.0"),
+    };
+    let rule_meta = language_only.to_rule_meta();
+    assert!(!rule_meta.needs_morphology());
+    assert_eq!(rule_meta.required_lang(), None);
+    assert_eq!(
+        rule_meta.applicability(),
+        &Applicability::Languages(vec![Lang::ZH])
+    );
+}
+
+#[test]
+fn invalid_wasm_bytes_fail_to_compile() {
+    let error = CompiledPlugin::from_bytes(b"not wasm").err().unwrap();
+    assert!(
+        matches!(error, PluginHostError::Compile(_)),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn module_importing_wasi_fails_instantiation() {
+    let wat = r#"
+(module
+  (import "wasi_snapshot_preview1" "proc_exit" (func (param i32)))
+  (memory (export "memory") 1)
+  (func (export "tzlint_abi_version") (result i32) i32.const 1)
+  (func (export "tzlint_meta") (result i64) i64.const 0)
+  (func (export "tzlint_alloc") (param i32) (result i32) i32.const 0)
+  (func (export "tzlint_free") (param i32 i32))
+  (func (export "tzlint_lint") (param i32 i32) (result i64) i64.const 0)
+)
+"#;
+    let error = CompiledPlugin::from_bytes(wat.as_bytes()).err().unwrap();
+    assert!(
+        matches!(error, PluginHostError::Instantiate(_)),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn missing_or_mistyped_exports_are_reported() {
+    let missing_lint = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "tzlint_abi_version") (result i32) i32.const 1)
+  (func (export "tzlint_meta") (result i64) i64.const 0)
+  (func (export "tzlint_alloc") (param i32) (result i32) i32.const 0)
+  (func (export "tzlint_free") (param i32 i32))
+)
+"#;
+    let error = CompiledPlugin::from_bytes(missing_lint.as_bytes())
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::MissingExport(name) => assert_eq!(name, EXPORT_LINT),
+        other => panic!("expected MissingExport, got {other:?}"),
+    }
+
+    let mistyped_meta = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "tzlint_abi_version") (result i32) i32.const 1)
+  (func (export "tzlint_meta") (result i32) i32.const 0)
+  (func (export "tzlint_alloc") (param i32) (result i32) i32.const 0)
+  (func (export "tzlint_free") (param i32 i32))
+  (func (export "tzlint_lint") (param i32 i32) (result i64) i64.const 0)
+)
+"#;
+    let error = CompiledPlugin::from_bytes(mistyped_meta.as_bytes())
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::MissingExport(name) => assert_eq!(name, EXPORT_META),
+        other => panic!("expected MissingExport, got {other:?}"),
+    }
+
+    let mistyped_version = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "tzlint_abi_version") (result i64) i64.const 1)
+  (func (export "tzlint_meta") (result i64) i64.const 0)
+  (func (export "tzlint_alloc") (param i32) (result i32) i32.const 0)
+  (func (export "tzlint_free") (param i32 i32))
+  (func (export "tzlint_lint") (param i32 i32) (result i64) i64.const 0)
+)
+"#;
+    let error = CompiledPlugin::from_bytes(mistyped_version.as_bytes())
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::MissingExport(name) => assert_eq!(name, EXPORT_ABI_VERSION),
+        other => panic!("expected MissingExport, got {other:?}"),
+    }
+}
+
+#[test]
+fn wrong_abi_version_is_rejected() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.abi_version = 2;
+    let error = compiled(&spec).err().unwrap();
+    match error {
+        PluginHostError::AbiVersionMismatch { expected, found } => {
+            assert_eq!(expected, tzlint_abi::ABI_VERSION);
+            assert_eq!(found, 2);
+        }
+        other => panic!("expected AbiVersionMismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_or_incompatible_interface_requirements_are_rejected() {
+    let mut unknown = canonical_meta();
+    unknown.requires_interfaces = vec![InterfaceRequirement {
+        name: String::from("future-interface"),
+        major: 1,
+        minor: 0,
+    }];
+    let error = compiled(&GuestSpec::new(&unknown, &canonical_response()))
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::IncompatibleInterface { name, major, minor } => {
+            assert_eq!(name, "future-interface");
+            assert_eq!((major, minor), (1, 0));
+        }
+        other => panic!("expected IncompatibleInterface, got {other:?}"),
+    }
+
+    let mut wrong_major = canonical_meta();
+    wrong_major.requires_interfaces = vec![InterfaceRequirement {
+        name: String::from(IFACE_MORPHOLOGY),
+        major: MORPHOLOGY_MAJOR + 1,
+        minor: 3,
+    }];
+    let error = compiled(&GuestSpec::new(&wrong_major, &canonical_response()))
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::IncompatibleInterface { name, major, minor } => {
+            assert_eq!(name, IFACE_MORPHOLOGY);
+            assert_eq!((major, minor), (MORPHOLOGY_MAJOR + 1, 3));
+        }
+        other => panic!("expected IncompatibleInterface, got {other:?}"),
+    }
+
+    // A newer minor on a supported major is forward-compatible and accepted.
+    let mut newer_minor = canonical_meta();
+    newer_minor.requires_interfaces = vec![
+        InterfaceRequirement {
+            name: String::from(IFACE_AST_CORE),
+            major: AST_CORE_MAJOR,
+            minor: 9,
+        },
+        InterfaceRequirement {
+            name: String::from(IFACE_RULE_OPTIONS),
+            major: RULE_OPTIONS_MAJOR,
+            minor: 4,
+        },
+    ];
+    assert!(compiled(&GuestSpec::new(&newer_minor, &canonical_response())).is_ok());
+}
+
+#[test]
+fn corrupted_metadata_archive_is_a_boundary_error() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.meta_bytes = vec![0xFF; 16];
+    let error = compiled(&spec).err().unwrap();
+    assert!(
+        matches!(error, PluginHostError::Boundary(_)),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn corrupted_response_archive_is_a_boundary_error() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.response_bytes = vec![0xFF; 16];
+    let plugin = compiled(&spec).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, PluginHostError::Boundary(_)),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn plugin_reported_error_is_surfaced() {
+    let response = LintResponseV1 {
+        diagnostics: Vec::new(),
+        error: Some(String::from("boom")),
+    };
+    let plugin = compiled(&GuestSpec::new(&canonical_meta(), &response)).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::PluginReportedError(message) => assert_eq!(message, "boom"),
+        other => panic!("expected PluginReportedError, got {other:?}"),
+    }
+}
+
+#[test]
+fn guest_trap_in_lint_is_reported() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.lint = LintBehavior::Trap;
+    let plugin = compiled(&spec).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, PluginHostError::GuestTrap(_)),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn guest_alloc_failure_and_unaligned_alloc_are_rejected() {
+    let mut null_alloc = GuestSpec::new(&canonical_meta(), &canonical_response());
+    null_alloc.alloc = AllocBehavior::Return(0);
+    let plugin = compiled(&null_alloc).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::GuestAllocFailed { requested } => assert!(requested > 0),
+        other => panic!("expected GuestAllocFailed, got {other:?}"),
+    }
+
+    let mut unaligned = GuestSpec::new(&canonical_meta(), &canonical_response());
+    unaligned.alloc = AllocBehavior::Return(HEAP_START + 1);
+    let plugin = compiled(&unaligned).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::InvalidGuestSlice {
+            ptr,
+            len,
+            memory_len,
+        } => {
+            assert_eq!(ptr, HEAP_START + 1);
+            assert!(len > 0);
+            assert_eq!(memory_len, MEMORY_BYTES);
+        }
+        other => panic!("expected InvalidGuestSlice, got {other:?}"),
+    }
+}
+
+#[test]
+fn invalid_guest_response_slices_are_rejected() {
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+
+    let mut out_of_bounds = GuestSpec::new(&canonical_meta(), &canonical_response());
+    out_of_bounds.lint = LintBehavior::Packed {
+        ptr: 0x0004_0000,
+        len: 16,
+    };
+    let plugin = compiled(&out_of_bounds).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::InvalidGuestSlice {
+            ptr,
+            len,
+            memory_len,
+        } => {
+            assert_eq!(ptr, 0x0004_0000);
+            assert_eq!(len, 16);
+            assert_eq!(memory_len, MEMORY_BYTES);
+        }
+        other => panic!("expected InvalidGuestSlice, got {other:?}"),
+    }
+
+    let mut null_response = GuestSpec::new(&canonical_meta(), &canonical_response());
+    null_response.lint = LintBehavior::Packed { ptr: 0, len: 0 };
+    let plugin = compiled(&null_response).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, PluginHostError::InvalidGuestSlice { .. }),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn oversized_response_and_metadata_payloads_are_rejected() {
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let oversized_response = u32::try_from(MAX_RESPONSE_BYTES + 1).unwrap();
+    let mut response_spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    response_spec.lint = LintBehavior::Packed {
+        ptr: RESPONSE_PTR,
+        len: oversized_response,
+    };
+    let plugin = compiled(&response_spec).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::PayloadTooLarge { kind, len, max } => {
+            assert_eq!(kind, "response");
+            assert_eq!(len, MAX_RESPONSE_BYTES + 1);
+            assert_eq!(max, MAX_RESPONSE_BYTES);
+        }
+        other => panic!("expected PayloadTooLarge, got {other:?}"),
+    }
+
+    let oversized_meta = u32::try_from(MAX_META_BYTES + 1).unwrap();
+    let mut meta_spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    meta_spec.meta_bytes = Vec::new();
+    meta_spec.meta_packed = Some(pack_ptr_len(META_PTR, oversized_meta));
+    let error = compiled(&meta_spec).err().unwrap();
+    match error {
+        PluginHostError::PayloadTooLarge { kind, len, max } => {
+            assert_eq!(kind, "metadata");
+            assert_eq!(len, MAX_META_BYTES + 1);
+            assert_eq!(max, MAX_META_BYTES);
+        }
+        other => panic!("expected PayloadTooLarge, got {other:?}"),
+    }
+}
