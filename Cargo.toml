@@ -130,3 +130,19 @@ debug = "line-tables-only"
 [profile.release]
 # Per-rule native fault isolation relies on std::panic::catch_unwind, which requires unwinding.
 panic = "unwind"
+# Size-optimized release binary (the release workflow and local `--release` builds use this):
+# thin cross-crate LTO and a single codegen unit shrink the binary substantially; stripping
+# symbols removes the symbol table from shipped artifacts.
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Size-optimized WebAssembly release profile used by the release workflow's wasm job. Built as
+# `cargo build --profile wasm-release -p tzlint_wasm --target wasm32-unknown-unknown`, then
+# post-processed with `wasm-opt -Oz`.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
