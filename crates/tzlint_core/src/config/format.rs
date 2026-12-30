@@ -85,7 +85,7 @@ pub(super) fn parse(text: &str, format: ConfigFormat) -> Result<Config, ConfigEr
 /// literals (escaped quotes inside strings are honored). Trailing commas are removed by, at
 /// each `}`/`]`, dropping any immediately preceding whitespace and a single comma — comments
 /// were already elided, so only whitespace can sit between the comma and the bracket.
-fn strip_jsonc(text: &str) -> String {
+pub(crate) fn strip_jsonc(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;

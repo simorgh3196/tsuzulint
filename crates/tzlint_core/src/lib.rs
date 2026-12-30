@@ -51,7 +51,11 @@ pub use morphology::{DictId, MorphologyRegistry};
 pub use net::{UrlPolicyError, is_blocked_ip, validate_dictionary_url};
 pub use parse::{ParseError, parse};
 pub use position::LineIndex;
-pub use prh::{PrhDictionary, PrhError, PrhPattern, PrhRule, parse_prh};
+pub use prh::{
+    PrhDictionary, PrhError, PrhIgnoreRule, PrhImport, PrhPattern, PrhRule, PrhSpec,
+    TermDictionary, TermEntry, TermRegexPattern, parse_prh, parse_prh_pattern_str,
+    parse_term_dictionary, prh_rule_to_term_entry, prh_to_term_dictionary,
+};
 pub use processor::{
     ColumnSelector, ColumnTarget, DelimitedConfig, DelimitedProcessor, ParseMode, Parsed,
     Processor, ProcessorConfig, Region, RegionRules, RegionTag, Registry, lint_document,

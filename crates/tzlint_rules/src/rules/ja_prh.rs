@@ -2,16 +2,18 @@
 //!
 //! Each configured **term** pairs an `expected` spelling with the disallowed spellings that should
 //! become it. A spelling is either a **literal** (`pattern` / `patterns`, matched verbatim,
-//! case-sensitively) or a **regex** (`regexPatterns`, the prh `/source/flags` form). `expected`
-//! doubles as the replacement: for a regex match it is a *template* whose `$1`-style references
-//! expand to the pattern's capture groups. Every occurrence in prose text is reported with a
-//! [`Fix`] that rewrites it. A literal match already at the start of the expected form (the `サーバ`
-//! inside an existing `サーバー`), and a regex match whose replacement equals the matched text, are
-//! left alone — so the rule is idempotent and never doubles a suffix.
+//! case-sensitively) or a **regex** (`regexPatterns`, or a `/source/flags` string in
+//! `pattern`/`patterns`). `expected` doubles as the replacement: for a regex match it is a
+//! *template* whose `$1`-style references expand to the pattern's capture groups. Every occurrence
+//! in prose text is reported with a [`Fix`] that rewrites it, unless the term sets
+//! `autofix: false` (diagnostic-only). A literal match already at the start of the expected form
+//! (the `サーバ` inside an existing `サーバー`), and a regex match whose replacement equals the
+//! matched text, are left alone — so the rule is idempotent and never doubles a suffix.
 //!
 //! Terms come **inline** from config `options.terms` (`{ expected, pattern?, patterns?,
-//! regexPatterns? }`); the CLI also feeds terms parsed from external `prh` `.prh.yml` dictionaries
-//! (see `tzlint_core::prh`). Regex matching uses a hybrid engine: standard patterns compile to
+//! regexPatterns?, allow?, wordBoundary?, regexpMustEmpty?, message?, autofix?, specs? }`); the
+//! CLI also feeds terms parsed from external `prh` `.prh.yml` dictionaries (see
+//! `tzlint_core::prh`). Regex matching uses a hybrid engine: standard patterns compile to
 //! `regex` (worst-case `O(m*n)` matching, so ReDoS is impossible, with full Unicode support
 //! including `\p{...}` properties), while patterns needing lookaround or backreferences fall back
 //! to `fancy-regex` bounded by a backtrack step limit. Compilation and matching are non-panicking;
@@ -31,6 +33,12 @@ pub const ID: &str = "ja-prh";
 /// expression) stops matching cleanly instead of hanging; it emits no diagnostics for that node.
 const FANCY_BACKTRACK_LIMIT: usize = 100_000;
 
+/// The JS regular-expression flags a `/source/flags` pattern may carry after the closing `/`.
+/// Only `i` and `m` change matching; the rest are accepted so a real regex pattern is still
+/// recognized, but have no effect. Mirroring `tzlint_core::prh::parse_prh_pattern_str` keeps the
+/// classifier identical (the rules crate deliberately does not depend on `tzlint_core`).
+const JS_REGEX_FLAGS: &str = "dgimsuvy";
+
 /// A compiled `ja-prh` regex pattern. Standard patterns use the linear-time `regex` engine; only
 /// patterns requiring lookaround or backreferences take the bounded `fancy-regex` fallback.
 enum CompiledRegex {
@@ -38,6 +46,16 @@ enum CompiledRegex {
     Linear(regex::Regex),
     /// Backtrack-bounded engine for lookaround and backreference patterns.
     Fancy(fancy_regex::Regex),
+}
+
+/// A parsed raw pattern string: a literal spelling or a `/source/flags` regex.
+enum ParsedPattern {
+    Literal(String),
+    Regex {
+        source: String,
+        ignore_case: bool,
+        multiline: bool,
+    },
 }
 
 /// One terminology entry: the preferred spelling and the spellings that should become it.
@@ -49,6 +67,38 @@ struct Term {
     literals: Vec<String>,
     /// Regex disallowed spellings (prh `/source/flags`), compiled once at construction.
     regexes: Vec<CompiledRegex>,
+    /// Strings whose occurrences mark ranges where matches are ignored.
+    allow: Vec<String>,
+    /// Whether to enforce ASCII word boundaries around matches.
+    word_boundary: bool,
+    /// A replacement/capture template that must expand to empty for a regex match to apply.
+    regexp_must_empty: Option<String>,
+    /// A custom diagnostic message, when configured.
+    message: Option<String>,
+    /// Whether matches are reported with autofix edits.
+    autofix: bool,
+}
+
+/// A regex pattern in `options.terms` that neither engine can compile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternCompileIssue {
+    /// The `expected` spelling of the term containing the pattern.
+    pub expected: String,
+    /// The regular-expression source that failed to compile.
+    pub pattern: String,
+}
+
+/// A term spec whose `from` input did not rewrite to its declared `to` output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecFailure {
+    /// The `expected` spelling of the term containing the spec.
+    pub expected: String,
+    /// The spec's input text.
+    pub from: String,
+    /// The spec's expected output text.
+    pub want: String,
+    /// The actual output produced by running the term over `from`.
+    pub got: String,
 }
 
 /// Flags configured 表記ゆれ / terminology patterns and rewrites them to the expected spelling.
@@ -67,37 +117,91 @@ impl JaPrh {
     }
 
     /// Construct from config `options`: `terms` is an array of
-    /// `{ expected, pattern?, patterns?, regexPatterns? }`, where `expected` is the preferred
-    /// spelling, `pattern` (string) / `patterns` (array) list literal spellings, and `regexPatterns`
-    /// lists `{ source, ignoreCase?, multiline? }` regular expressions. Entries without a string
-    /// `expected` are skipped, and a regex that does not compile is dropped (both leniently).
+    /// `{ expected, pattern?, patterns?, regexPatterns?, allow?, wordBoundary?, regexpMustEmpty?,
+    /// message?, autofix?, specs? }`, where `expected` is the preferred spelling, `pattern`
+    /// (string) / `patterns` (array) list literal spellings or `/source/flags` regexes, and
+    /// `regexPatterns` lists `{ source, ignoreCase?, multiline? }` regular expressions. Entries
+    /// without a string `expected` are skipped (unless `autofix` is `false`, in which case an
+    /// absent/empty expected is accepted), and a regex that does not compile is dropped (both
+    /// leniently).
     pub fn from_options(options: &Value) -> Self {
         let mut rule = Self::new();
         let Some(entries) = options.get("terms").and_then(Value::as_array) else {
             return rule;
         };
         for entry in entries {
-            let Some(expected) = entry.get("expected").and_then(Value::as_str) else {
-                continue;
+            let autofix = entry
+                .get("autofix")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let expected = match entry.get("expected").and_then(Value::as_str) {
+                Some(expected) => expected.to_string(),
+                None if !autofix => String::new(),
+                None => continue,
             };
             let mut literals: Vec<String> = Vec::new();
+            let mut regexes: Vec<CompiledRegex> = Vec::new();
             if let Some(single) = entry.get("pattern").and_then(Value::as_str) {
-                literals.push(single.to_string());
+                push_pattern_raw(single, &mut literals, &mut regexes);
             }
             if let Some(many) = entry.get("patterns").and_then(Value::as_array) {
-                literals.extend(many.iter().filter_map(Value::as_str).map(str::to_string));
+                for raw in many.iter().filter_map(Value::as_str) {
+                    push_pattern_raw(raw, &mut literals, &mut regexes);
+                }
             }
-            let mut regexes: Vec<CompiledRegex> = Vec::new();
             if let Some(items) = entry.get("regexPatterns").and_then(Value::as_array) {
                 regexes.extend(items.iter().filter_map(compile_regex));
             }
+            let allow = entry
+                .get("allow")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let word_boundary = entry
+                .get("wordBoundary")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let regexp_must_empty = entry
+                .get("regexpMustEmpty")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let message = entry
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             rule.terms.push(Term {
-                expected: expected.to_string(),
+                expected,
                 literals,
                 regexes,
+                allow,
+                word_boundary,
+                regexp_must_empty,
+                message,
+                autofix,
             });
         }
         rule
+    }
+
+    /// Run the configured terms over a plain text string and apply all non-overlapping autofix
+    /// replacements once. Used by [`verify_term_specs`] (and testable directly).
+    fn apply_text(&self, text: &str) -> String {
+        let mut fixes: Vec<(usize, usize, String)> = Vec::new();
+        for term in &self.terms {
+            if !term.autofix {
+                continue;
+            }
+            scan_term_matches(term, text, |start, end, _matched, replacement| {
+                fixes.push((start, end, replacement));
+            });
+        }
+        apply_non_overlapping(text, fixes)
     }
 }
 
@@ -117,133 +221,272 @@ impl Rule for JaPrh {
         let text = node.text();
 
         for term in &self.terms {
-            // Literal patterns: a verbatim, case-sensitive substring scan.
-            for pattern in &term.literals {
-                // A pattern equal to (or contained inside) the expected form would loop; skip the
-                // degenerate equal case and let the "already expected" check below handle the rest.
-                if pattern.is_empty() || *pattern == term.expected {
-                    continue;
+            scan_term_matches(term, text, |start, end, matched, replacement| {
+                let span = tzlint_ast::Span::new(
+                    base.saturating_add(start as u32),
+                    base.saturating_add(end as u32),
+                );
+                let msg = term
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| message(matched, &replacement));
+                if term.autofix {
+                    cx.report_with_fixes(span, msg, [Fix::replace(span, replacement)]);
+                } else {
+                    cx.report(span, msg);
                 }
-                let mut from = 0usize;
-                while let Some(rel) = text
-                    .get(from..)
-                    .and_then(|rest| rest.find(pattern.as_str()))
-                {
-                    let off = from + rel;
-                    from = off + pattern.len();
-                    // Skip a match that already lies inside an occurrence of the expected spelling
-                    // (whether as prefix, suffix, or interior substring) — fixing it would
-                    // re-introduce the very pattern and break idempotence.
-                    let mut already_expected = false;
-                    let mut idx = 0usize;
-                    while idx < term.expected.len() {
-                        let Some(pos) = term.expected[idx..].find(pattern.as_str()) else {
-                            break;
-                        };
-                        let pos = idx + pos;
-                        if off >= pos
-                            && text
-                                .get(off - pos..)
-                                .is_some_and(|rest| rest.starts_with(term.expected.as_str()))
-                        {
-                            already_expected = true;
-                            break;
-                        }
-                        idx = pos
-                            + term.expected[pos..]
-                                .chars()
-                                .next()
-                                .map_or(1, char::len_utf8);
-                    }
-                    if already_expected {
+            });
+        }
+    }
+}
+
+/// Walk every match of `term` in `text`, invoking `on_match(start, end, matched, replacement)`
+/// for the matches that survive the term's `allow`, `wordBoundary`, `regexpMustEmpty`, and
+/// idempotence filters.
+fn scan_term_matches(
+    term: &Term,
+    text: &str,
+    mut on_match: impl FnMut(usize, usize, &str, String),
+) {
+    // Literal patterns: a verbatim, case-sensitive substring scan.
+    for pattern in &term.literals {
+        // A pattern equal to the expected form would loop; skip the degenerate equal case and let
+        // the "already expected" check below handle the rest.
+        if pattern.is_empty() || *pattern == term.expected {
+            continue;
+        }
+        let mut from = 0usize;
+        while let Some(rel) = text
+            .get(from..)
+            .and_then(|rest| rest.find(pattern.as_str()))
+        {
+            let off = from + rel;
+            let end = off + pattern.len();
+            from = end;
+            if is_within_allow(text, off, end, &term.allow) {
+                continue;
+            }
+            if term.word_boundary && violates_word_boundary(text, off, end) {
+                continue;
+            }
+            // Skip a match that already lies inside an occurrence of the expected spelling
+            // (whether as prefix, suffix, or interior substring) — fixing it would
+            // re-introduce the very pattern and break idempotence.
+            if is_already_expected(term, text, pattern, off) {
+                continue;
+            }
+            on_match(off, end, pattern.as_str(), term.expected.clone());
+        }
+    }
+
+    // Regex patterns: each match's replacement is the `expected` template with its `$N`
+    // capture references expanded. A zero-width match, or one whose replacement already equals
+    // the matched text, is left alone (idempotent). A `fancy-regex` match that trips the
+    // backtrack limit stops the scan of this pattern cleanly.
+    for regex in &term.regexes {
+        match regex {
+            CompiledRegex::Linear(re) => {
+                for caps in re.captures_iter(text) {
+                    let Some(whole) = caps.get(0) else { continue };
+                    if whole.start() == whole.end() {
                         continue;
                     }
-                    let span = tzlint_ast::Span::new(
-                        base.saturating_add(off as u32),
-                        base.saturating_add(from as u32),
-                    );
-                    cx.report_with_fixes(
-                        span,
-                        message(pattern, &term.expected),
-                        [Fix::replace(span, term.expected.clone())],
-                    );
+                    let group = |n: usize| caps.get(n).map(|m| m.as_str());
+                    let Some(replacement) = prepare_regex_match(
+                        term,
+                        text,
+                        whole.start(),
+                        whole.end(),
+                        whole.as_str(),
+                        group,
+                    ) else {
+                        continue;
+                    };
+                    on_match(whole.start(), whole.end(), whole.as_str(), replacement);
                 }
             }
-
-            // Regex patterns: each match's replacement is the `expected` template with its `$N`
-            // capture references expanded. A zero-width match, or one whose replacement already
-            // equals the matched text, is left alone (idempotent). A `fancy-regex` match that
-            // trips the backtrack limit stops the scan of this pattern cleanly.
-            for regex in &term.regexes {
-                match regex {
-                    CompiledRegex::Linear(re) => {
-                        for caps in re.captures_iter(text) {
-                            let Some(whole) = caps.get(0) else { continue };
-                            if whole.start() == whole.end() {
-                                continue;
-                            }
-                            report_match(
-                                cx,
-                                base,
-                                term,
-                                whole.start(),
-                                whole.end(),
-                                whole.as_str(),
-                                |n| caps.get(n).map(|m| m.as_str()),
-                            );
-                        }
+            CompiledRegex::Fancy(re) => {
+                for result in re.captures_iter(text) {
+                    let Ok(caps) = result else { break };
+                    let Some(whole) = caps.get(0) else { continue };
+                    if whole.start() == whole.end() {
+                        continue;
                     }
-                    CompiledRegex::Fancy(re) => {
-                        for result in re.captures_iter(text) {
-                            let Ok(caps) = result else { break };
-                            let Some(whole) = caps.get(0) else { continue };
-                            if whole.start() == whole.end() {
-                                continue;
-                            }
-                            report_match(
-                                cx,
-                                base,
-                                term,
-                                whole.start(),
-                                whole.end(),
-                                whole.as_str(),
-                                |n| caps.get(n).map(|m| m.as_str()),
-                            );
-                        }
-                    }
+                    let group = |n: usize| caps.get(n).map(|m| m.as_str());
+                    let Some(replacement) = prepare_regex_match(
+                        term,
+                        text,
+                        whole.start(),
+                        whole.end(),
+                        whole.as_str(),
+                        group,
+                    ) else {
+                        continue;
+                    };
+                    on_match(whole.start(), whole.end(), whole.as_str(), replacement);
                 }
             }
         }
     }
 }
 
-/// Report one regex match (non-empty span `whole_start..whole_end`) by expanding `term.expected`
-/// and emitting a diagnostic with a [`Fix`], unless the replacement is a no-op. `group` looks up a
-/// capture group by index, bridging both regex engines' capture types.
-fn report_match<'a, F>(
-    cx: &mut Context<'_>,
-    base: u32,
-    term: &Term,
-    whole_start: usize,
-    whole_end: usize,
-    whole_text: &str,
-    group: F,
-) where
-    F: Fn(usize) -> Option<&'a str>,
-{
-    let replacement = expand_template(&term.expected, group);
-    if replacement == whole_text {
-        return;
+/// Whether `off`'s literal match inside `text` lies within an existing occurrence of the term's
+/// expected spelling (the idempotence guard for literal rewrites).
+fn is_already_expected(term: &Term, text: &str, pattern: &str, off: usize) -> bool {
+    let mut idx = 0usize;
+    while idx < term.expected.len() {
+        let Some(tail) = term.expected.get(idx..) else {
+            break;
+        };
+        let Some(rel) = tail.find(pattern) else {
+            break;
+        };
+        let pos = idx + rel;
+        if let Some(start) = off.checked_sub(pos)
+            && text
+                .get(start..)
+                .is_some_and(|rest| rest.starts_with(term.expected.as_str()))
+        {
+            return true;
+        }
+        let Some(next) = term.expected.get(pos..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        idx = pos + next.len_utf8();
     }
-    let span = tzlint_ast::Span::new(
-        base.saturating_add(whole_start as u32),
-        base.saturating_add(whole_end as u32),
-    );
-    cx.report_with_fixes(
-        span,
-        message(whole_text, &replacement),
-        [Fix::replace(span, replacement)],
-    );
+    false
+}
+
+/// Whether the byte range `start..end` lies inside an occurrence of any `allow` string in `text`.
+fn is_within_allow(text: &str, start: usize, end: usize, allow: &[String]) -> bool {
+    for allowed in allow {
+        if allowed.is_empty() {
+            continue;
+        }
+        let mut from = 0usize;
+        while let Some(rel) = text
+            .get(from..)
+            .and_then(|rest| rest.find(allowed.as_str()))
+        {
+            let p = from + rel;
+            let q = p + allowed.len();
+            if start >= p && end <= q {
+                return true;
+            }
+            let step = text
+                .get(p..)
+                .and_then(|s| s.chars().next())
+                .map_or(1, char::len_utf8);
+            from = p + step;
+        }
+    }
+    false
+}
+
+/// Whether a match at `start..end` violates ASCII word boundaries: if the match begins (ends)
+/// with an ASCII alphanumeric/`_` character and the adjacent character in `text` is also one,
+/// the match is rejected. Non-ASCII neighbors (e.g. Japanese adjacent to an ASCII word) never
+/// trigger a boundary violation.
+fn violates_word_boundary(text: &str, start: usize, end: usize) -> bool {
+    let matched = text.get(start..end).unwrap_or("");
+    if matched.chars().next().is_some_and(is_ascii_word_char)
+        && text
+            .get(..start)
+            .and_then(|prefix| prefix.chars().next_back())
+            .is_some_and(is_ascii_word_char)
+    {
+        return true;
+    }
+    if matched.chars().next_back().is_some_and(is_ascii_word_char)
+        && text
+            .get(end..)
+            .and_then(|suffix| suffix.chars().next())
+            .is_some_and(is_ascii_word_char)
+    {
+        return true;
+    }
+    false
+}
+
+/// ASCII word character for `wordBoundary`: ASCII alphanumeric or underscore.
+fn is_ascii_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Apply a term's regex-match filters (`allow`, `wordBoundary`, `regexpMustEmpty`) and expand the
+/// replacement template; returns `None` if the match should be skipped.
+fn prepare_regex_match<'a>(
+    term: &Term,
+    text: &str,
+    start: usize,
+    end: usize,
+    whole_text: &str,
+    group: impl Fn(usize) -> Option<&'a str>,
+) -> Option<String> {
+    if is_within_allow(text, start, end, &term.allow) {
+        return None;
+    }
+    if term.word_boundary && violates_word_boundary(text, start, end) {
+        return None;
+    }
+    if let Some(template) = &term.regexp_must_empty
+        && !expand_template(template, &group).is_empty()
+    {
+        return None;
+    }
+    let replacement = expand_template(&term.expected, &group);
+    if replacement == whole_text {
+        return None;
+    }
+    Some(replacement)
+}
+
+/// Parse and classify one raw `pattern`/`patterns` string.
+fn push_pattern_raw(raw: &str, literals: &mut Vec<String>, regexes: &mut Vec<CompiledRegex>) {
+    match classify_pattern_str(raw) {
+        Some(ParsedPattern::Literal(literal)) => literals.push(literal),
+        Some(ParsedPattern::Regex {
+            source,
+            ignore_case,
+            multiline,
+        }) => {
+            if let Some(compiled) = compile_regex_source(&source, ignore_case, multiline) {
+                regexes.push(compiled);
+            }
+        }
+        None => {}
+    }
+}
+
+/// Classify a raw pattern string as `/source/flags` regex or literal, or `None` for empty.
+/// Mirrors `tzlint_core::prh::parse_prh_pattern_str`.
+fn classify_pattern_str(raw: &str) -> Option<ParsedPattern> {
+    if let Some(regex) = parse_regex_literal(raw) {
+        return Some(regex);
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    Some(ParsedPattern::Literal(raw.to_string()))
+}
+
+/// Recognize a `/source/flags` JS-style regex literal; `None` falls back to a literal.
+fn parse_regex_literal(raw: &str) -> Option<ParsedPattern> {
+    let rest = raw.strip_prefix('/')?;
+    let close = rest.rfind('/')?;
+    let source = rest.get(..close)?;
+    let flags = rest.get(close + 1..)?;
+    if source.is_empty() {
+        return None;
+    }
+    if !flags.chars().all(|c| JS_REGEX_FLAGS.contains(c)) {
+        return None;
+    }
+    Some(ParsedPattern::Regex {
+        source: source.to_string(),
+        ignore_case: flags.contains('i'),
+        multiline: flags.contains('m'),
+    })
 }
 
 /// Compile one `regexPatterns` entry (`{ source, ignoreCase?, multiline? }`) into a
@@ -264,6 +507,11 @@ fn compile_regex(item: &Value) -> Option<CompiledRegex> {
         .get("multiline")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    compile_regex_source(source, ignore_case, multiline)
+}
+
+/// Build the inline-flag-prefixed regex pattern text.
+fn regex_pattern_string(source: &str, ignore_case: bool, multiline: bool) -> String {
     // Both engines honor the `(?i)` / `(?m)` inline flag group at the start of a pattern.
     let mut pattern = String::new();
     if ignore_case || multiline {
@@ -277,6 +525,15 @@ fn compile_regex(item: &Value) -> Option<CompiledRegex> {
         pattern.push(')');
     }
     pattern.push_str(source);
+    pattern
+}
+
+/// Compile a regex source with the shared hybrid engine selection.
+fn compile_regex_source(source: &str, ignore_case: bool, multiline: bool) -> Option<CompiledRegex> {
+    if source.is_empty() {
+        return None;
+    }
+    let pattern = regex_pattern_string(source, ignore_case, multiline);
     if let Ok(re) = regex::Regex::new(&pattern) {
         return Some(CompiledRegex::Linear(re));
     }
@@ -285,6 +542,152 @@ fn compile_regex(item: &Value) -> Option<CompiledRegex> {
         .build()
         .ok()
         .map(CompiledRegex::Fancy)
+}
+
+/// Whether a regex source compiles on at least one of the two engines.
+fn regex_compiles(source: &str, ignore_case: bool, multiline: bool) -> bool {
+    let pattern = regex_pattern_string(source, ignore_case, multiline);
+    if regex::Regex::new(&pattern).is_ok() {
+        return true;
+    }
+    fancy_regex::RegexBuilder::new(&pattern)
+        .backtrack_limit(FANCY_BACKTRACK_LIMIT)
+        .build()
+        .is_ok()
+}
+
+/// Validate every regex pattern in `options.terms` — from `regexPatterns` or `/source/flags` in
+/// `pattern`/`patterns` — returning one [`PatternCompileIssue`] for each that fails to compile on
+/// both `regex` and `fancy-regex`.
+#[must_use]
+pub fn validate_term_options(options: &Value) -> Vec<PatternCompileIssue> {
+    let mut issues = Vec::new();
+    let Some(entries) = options.get("terms").and_then(Value::as_array) else {
+        return issues;
+    };
+    for entry in entries {
+        let expected = entry
+            .get("expected")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(single) = entry.get("pattern").and_then(Value::as_str) {
+            check_raw_pattern(&mut issues, expected, single);
+        }
+        if let Some(many) = entry.get("patterns").and_then(Value::as_array) {
+            for raw in many.iter().filter_map(Value::as_str) {
+                check_raw_pattern(&mut issues, expected, raw);
+            }
+        }
+        if let Some(items) = entry.get("regexPatterns").and_then(Value::as_array) {
+            for item in items {
+                let Some(source) = item.get("source").and_then(Value::as_str) else {
+                    continue;
+                };
+                let ignore_case = item
+                    .get("ignoreCase")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let multiline = item
+                    .get("multiline")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !regex_compiles(source, ignore_case, multiline) {
+                    issues.push(PatternCompileIssue {
+                        expected: expected.to_string(),
+                        pattern: source.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    issues
+}
+
+/// Record an issue for a `/source/flags` string that compiles on neither engine.
+fn check_raw_pattern(issues: &mut Vec<PatternCompileIssue>, expected: &str, raw: &str) {
+    if let Some(ParsedPattern::Regex {
+        source,
+        ignore_case,
+        multiline,
+    }) = classify_pattern_str(raw)
+        && !regex_compiles(&source, ignore_case, multiline)
+    {
+        issues.push(PatternCompileIssue {
+            expected: expected.to_string(),
+            pattern: source,
+        });
+    }
+}
+
+/// Verify each term's `specs`: run that term's rule over each spec's `from`, apply its
+/// non-overlapping fixes once to produce `got`, and record a [`SpecFailure`] whenever
+/// `got != to`.
+#[must_use]
+pub fn verify_term_specs(options: &Value) -> Vec<SpecFailure> {
+    let mut failures = Vec::new();
+    let Some(entries) = options.get("terms").and_then(Value::as_array) else {
+        return failures;
+    };
+    for entry in entries {
+        let Some(specs) = entry.get("specs").and_then(Value::as_array) else {
+            continue;
+        };
+        if specs.is_empty() {
+            continue;
+        }
+        let expected = entry
+            .get("expected")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let single = serde_json::json!({ "terms": [entry.clone()] });
+        let rule = JaPrh::from_options(&single);
+        for spec in specs {
+            let (Some(from), Some(to)) = (
+                spec.get("from").and_then(Value::as_str),
+                spec.get("to").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let got = rule.apply_text(from);
+            if got != to {
+                failures.push(SpecFailure {
+                    expected: expected.clone(),
+                    from: from.to_string(),
+                    want: to.to_string(),
+                    got,
+                });
+            }
+        }
+    }
+    failures
+}
+
+/// Apply non-overlapping fixes to `text` in one left-to-right pass: sorted by start ascending,
+/// end descending, then replacement; overlapping fixes are skipped.
+fn apply_non_overlapping(text: &str, mut fixes: Vec<(usize, usize, String)>) -> String {
+    fixes.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in fixes {
+        if end < start || end > text.len() || start < cursor {
+            continue;
+        }
+        let (Some(gap), Some(_)) = (text.get(cursor..start), text.get(start..end)) else {
+            continue;
+        };
+        output.push_str(gap);
+        output.push_str(&replacement);
+        cursor = end;
+    }
+    if let Some(tail) = text.get(cursor..) {
+        output.push_str(tail);
+    }
+    output
 }
 
 /// Expand a prh replacement template against a regex match: `$0`..`$N` and `${N}` are replaced by
@@ -470,6 +873,164 @@ mod tests {
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].fixes.len(), 1);
         assert_eq!(diags[0].fixes[0].replacement, "（補足）");
+    }
+
+    #[test]
+    fn a_regex_literal_in_patterns_is_compiled_as_regex() {
+        let rule = rule_with(json!([{
+            "expected": "（$1）",
+            "patterns": ["/\\(([^)]+)\\)/"]
+        }]));
+        let diags = diagnose(&rule, "これは(補足)です。\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "（補足）");
+    }
+
+    #[test]
+    fn a_regex_literal_in_patterns_honors_the_i_flag() {
+        let rule = rule_with(json!([{
+            "expected": "JavaScript",
+            "patterns": ["/javascript/i"]
+        }]));
+        let diags = diagnose(&rule, "I love JAVASCRIPT today.\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "JavaScript");
+    }
+
+    #[test]
+    fn allow_excludes_matches_inside_allowed_occurrences() {
+        let rule = rule_with(json!([{
+            "expected": "JavaScript",
+            "patterns": ["Javascript"],
+            "allow": ["「Javascript」", "JavascriptX", "YJavascript"]
+        }]));
+        let src = "「Javascript」と JavascriptX と YJavascript と Javascript。\n";
+        let diags = diagnose(&rule, src);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(
+            &src[diags[0].span.start as usize..diags[0].span.end as usize],
+            "Javascript"
+        );
+    }
+
+    #[test]
+    fn word_boundary_skips_ascii_embedded_matches_but_allows_japanese_neighbors() {
+        let rule = rule_with(json!([{
+            "expected": "Cookie",
+            "patterns": ["cookie"],
+            "wordBoundary": true
+        }]));
+        assert!(diagnose(&rule, "Mycookie and cookie1 and foocookiebar\n").is_empty());
+        let diags = diagnose(&rule, "cookieを使う。はcookie。\n");
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert!(diags.iter().all(|d| d.fixes[0].replacement == "Cookie"));
+    }
+
+    #[test]
+    fn regexp_must_empty_skips_matches_whose_template_is_non_empty() {
+        let rule = rule_with(json!([{
+            "expected": "ソフトウェア",
+            "patterns": ["/(日経)?ソフトウエア/"],
+            "regexpMustEmpty": "$1"
+        }]));
+        let diags = diagnose(&rule, "日経ソフトウエアとソフトウエア。\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "ソフトウェア");
+    }
+
+    #[test]
+    fn a_custom_message_replaces_the_default_diagnostic() {
+        let rule = rule_with(json!([{
+            "expected": "JavaScript",
+            "patterns": ["Javascript"],
+            "message": "use JavaScript, not Javascript"
+        }]));
+        let diags = diagnose(&rule, "Javascript\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].message, "use JavaScript, not Javascript");
+    }
+
+    #[test]
+    fn autofix_false_reports_without_a_fix_and_allows_empty_expected() {
+        let rule = rule_with(json!([{
+            "expected": "",
+            "patterns": ["TODO"],
+            "autofix": false,
+            "message": "remove TODO"
+        }]));
+        let diags = diagnose(&rule, "TODO fix me\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].fixes.is_empty());
+        assert_eq!(diags[0].message, "remove TODO");
+    }
+
+    #[test]
+    fn an_absent_expected_is_accepted_when_autofix_is_false() {
+        let rule = rule_with(json!([{
+            "patterns": ["TODO"],
+            "autofix": false,
+            "message": "remove TODO"
+        }]));
+        let diags = diagnose(&rule, "TODO\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].fixes.is_empty());
+    }
+
+    #[test]
+    fn validate_term_options_reports_only_uncompilable_regexes() {
+        let options = json!({
+            "terms": [
+                {
+                    "expected": "Bad",
+                    "regexPatterns": [{ "source": "[unclosed" }],
+                    "patterns": ["/[/", "literal", "/ok/"]
+                },
+                {
+                    "expected": "Good",
+                    "regexPatterns": [{ "source": "(?=x)" }]
+                }
+            ]
+        });
+        let issues = validate_term_options(&options);
+        assert_eq!(
+            issues,
+            vec![
+                PatternCompileIssue {
+                    expected: "Bad".to_string(),
+                    pattern: "[".to_string(),
+                },
+                PatternCompileIssue {
+                    expected: "Bad".to_string(),
+                    pattern: "[unclosed".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn verify_term_specs_reports_passing_and_failing_specs() {
+        let options = json!({
+            "terms": [
+                {
+                    "expected": "JavaScript",
+                    "patterns": ["Javascript"],
+                    "specs": [
+                        { "from": "I use Javascript.", "to": "I use JavaScript." },
+                        { "from": "Javascript", "to": "TypeScript" }
+                    ]
+                }
+            ]
+        });
+        let failures = verify_term_specs(&options);
+        assert_eq!(
+            failures,
+            vec![SpecFailure {
+                expected: "JavaScript".to_string(),
+                from: "Javascript".to_string(),
+                want: "TypeScript".to_string(),
+                got: "JavaScript".to_string(),
+            }]
+        );
     }
 
     #[test]

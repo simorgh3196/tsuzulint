@@ -117,7 +117,7 @@ fn load_into(
     let parent = path.parent().unwrap_or(Path::new(""));
     for import in &dict.imports {
         load_into(
-            &normalize(&parent.join(import)),
+            &normalize(&parent.join(&import.path)),
             host,
             visited,
             depth + 1,
@@ -130,7 +130,8 @@ fn load_into(
     }
 }
 
-/// Convert a parsed [`PrhRule`] into the `ja-prh` term JSON: `{ expected, patterns?, regexPatterns? }`.
+/// Convert a parsed [`PrhRule`] into the `ja-prh` term JSON, preserving the extended fields the
+/// rule carries (`wordBoundary`, `regexpMustEmpty`, `message`, and `specs`).
 fn rule_to_term(rule: &PrhRule) -> Value {
     let mut literals: Vec<Value> = Vec::new();
     let mut regexes: Vec<Value> = Vec::new();
@@ -155,6 +156,26 @@ fn rule_to_term(rule: &PrhRule) -> Value {
     }
     if !regexes.is_empty() {
         term.insert("regexPatterns".to_string(), Value::Array(regexes));
+    }
+    if let Some(word_boundary) = rule.word_boundary {
+        term.insert("wordBoundary".to_string(), Value::Bool(word_boundary));
+    }
+    if let Some(regexp_must_empty) = &rule.regexp_must_empty {
+        term.insert(
+            "regexpMustEmpty".to_string(),
+            Value::String(regexp_must_empty.clone()),
+        );
+    }
+    if let Some(message) = &rule.prh {
+        term.insert("message".to_string(), Value::String(message.clone()));
+    }
+    if !rule.specs.is_empty() {
+        let specs = rule
+            .specs
+            .iter()
+            .map(|spec| json!({ "from": spec.from, "to": spec.to }))
+            .collect();
+        term.insert("specs".to_string(), Value::Array(specs));
     }
     Value::Object(term)
 }
