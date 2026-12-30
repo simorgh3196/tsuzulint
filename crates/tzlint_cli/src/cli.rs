@@ -1,11 +1,13 @@
 //! Command-line argument definitions (clap derive).
 //!
 //! The surface mirrors the established `tzlint` UX: a few global options (`--config`,
-//! `--verbose`, `--no-cache`) and the `lint` / `fix` / `init` / `rules` / `lsp` subcommands. `lint`
-//! and `fix` take files, directories (recursed for Markdown), or glob patterns, and `-` for stdin
-//! (see the per-argument help); `lint` renders text, JSON, or SARIF. `rules list` / `rules
-//! explain` report the built-in rule set under the resolved config, and `lsp` runs the
-//! Language Server Protocol server over stdio.
+//! `--verbose`, `--no-cache`) and the `lint` / `fix` / `init` / `rules` / `prh` / `lsp`
+//! subcommands. `lint` and `fix` take files, directories (recursed for Markdown), or glob patterns,
+//! and `-` for stdin (see the per-argument help); `lint` renders text, JSON, or SARIF. `rules list`
+//! / `rules explain` report the built-in rule set under the resolved config; `prh migrate` converts
+//! a legacy `.prh.yml` dictionary into the extended terminology format and `prh verify` checks
+//! regex compilation and `specs` cases; `lsp` runs the Language Server Protocol server over stdio.
+//! Plugin subcommands are intentionally out of scope here and arrive with later milestones.
 
 use std::path::PathBuf;
 
@@ -85,8 +87,45 @@ pub enum Command {
         command: RulesCommand,
     },
 
+    /// Work with prh / extended terminology dictionaries.
+    Prh {
+        /// The prh operation (`migrate` or `verify`).
+        #[command(subcommand)]
+        command: PrhCommand,
+    },
+
     /// Run the Language Server Protocol server over stdio.
     Lsp,
+}
+
+/// The `prh` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum PrhCommand {
+    /// Convert a legacy prh `.prh.yml` dictionary to the extended TsuzuLint format.
+    Migrate {
+        /// The prh dictionary to convert.
+        #[arg(value_name = "PATH")]
+        input: PathBuf,
+
+        /// Write the converted dictionary to this path instead of stdout.
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+
+        /// Emit JSON (JSONC-compatible) instead of YAML.
+        #[arg(long)]
+        json: bool,
+
+        /// Overwrite an existing output file.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Validate dictionaries: check that every regex compiles and every `specs` case passes.
+    Verify {
+        /// Dictionary files to verify (.prh.yml/.yaml, extended YAML, or JSON/JSONC).
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// The `rules` subcommands.

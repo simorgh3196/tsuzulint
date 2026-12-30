@@ -1,7 +1,7 @@
 # Morphology (Japanese; ko/zh planned)
 
-> Status: **shipped for Japanese (IPADIC)** — on the native CLI/LSP, and in the wasm build's
-> `morphology` feature. The model reserves Korean and Chinese, but they are not wired yet (see
+> Status: **shipped for Japanese (IPADIC)** — on the native CLI/LSP, and in the wasm build by
+> default. The model reserves Korean and Chinese, but they are not wired yet (see
 > [Languages](#languages)).
 
 Morphology-dependent rules (e.g. [`no-doubled-joshi`](rule-development.md)) need a tokenized,
@@ -73,11 +73,13 @@ for the full surface.
 > Japanese dictionary is tens of MB. The dictionary — not the code — dominates web traffic, so it
 > stays a separately cached artifact and is **never** embedded in the wasm.
 
-- **Two artifacts, chosen at build time.** The default **lean** build is tokenizer-free and tiny;
-  morphology rules stay inert. The **full** build (`--features morphology`) bundles the Japanese
-  backend so those rules fire with the same analysis as the CLI. The feature is named for the
-  capability, not the backend, and is language-neutral — the language is chosen at runtime by the
-  dictionary you register, not at compile time.
+- **One default artifact.** `tzlint_wasm` enables the `morphology` feature by default, so the
+  shipped wasm bundles the Japanese backend and morphology rules fire with the same analysis as the
+  CLI once a dictionary is registered. Until then morphology-dependent rules stay inert. The feature
+  is named for the capability, not the backend, and is language-neutral — the language is chosen at
+  runtime by the dictionary you register, not at compile time. `--no-default-features` still
+  produces a tokenizer-free build for embedders that need no morphological analysis (the Rust
+  `tzlint` facade keeps `morphology` opt-in).
 - **`registerDictionary(lang, compressedBytes, pinHex)`** is the JS surface. The host owns the
   fetch **and** the IndexedDB/OPFS cache; wasm only verifies the pin and decompresses the bytes it
   is handed (the same container/pin pipeline as the CLI). This keeps fetch policy, caching, and

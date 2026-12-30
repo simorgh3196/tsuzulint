@@ -91,23 +91,24 @@ jobs:
               fi
             done
           done
-      # The wasm bindings crate (M2k): build BOTH artifacts the embedder chooses between — lean
-      # (default, tokenizer-free, tiny) and full (`--features morphology`, the morphology backend
-      # bundled in). ONE capability feature, not one per language: the backend is a single
-      # language-neutral engine and the dictionary (hence the language: ja today, ko/zh later) loads
-      # at runtime, so there is no compile-time language axis. Bundling it is strictly opt-in: the
-      # lean build above is what the seam-purity check guarantees stays lindera-free.
+      # The wasm bindings crate (M2k): the default build is the full, morphology-enabled artifact
+      # (the language-neutral backend is bundled; the dictionary — hence the language: ja today,
+      # ko/zh later — loads at runtime via `registerDictionary`, so there is no compile-time
+      # language axis). `--no-default-features` still produces a tokenizer-free build for embedders
+      # that do not need morphology; both must compile. The seam-purity check above separately
+      # guarantees the seam crates stay lindera-free.
       - run: cargo build -p tzlint_wasm --target wasm32-unknown-unknown
-      - run: cargo build -p tzlint_wasm --target wasm32-unknown-unknown --features morphology
+      - run: cargo build -p tzlint_wasm --target wasm32-unknown-unknown --no-default-features
       # Building only proves the `#[wasm_bindgen]` layer type-checks; it is never executed by the
       # native unit tests (the `bindings` module is `cfg(target_arch = "wasm32")`). Actually RUN it in
       # a real wasm runtime (node) with wasm-bindgen-test, exercising the string/byte marshaling and
-      # the `JsError` mapping across the JS boundary. Both artifacts: lean (no tokenizer) and full
-      # (`--features morphology`, the dictionary-registration boundary). wasm-pack fetches the
-      # wasm-bindgen version matching the dependency, sidestepping runner/dep version skew.
+      # the `JsError` mapping across the JS boundary for both the default morphology build (including
+      # the dictionary-registration boundary) and the tokenizer-free `--no-default-features` build.
+      # wasm-pack fetches the wasm-bindgen version matching the dependency, sidestepping runner/dep
+      # version skew.
       - uses: taiki-e/install-action@wasm-pack
       - run: wasm-pack test --node crates/tzlint_wasm
-      - run: wasm-pack test --node crates/tzlint_wasm --features morphology
+      - run: wasm-pack test --node crates/tzlint_wasm --no-default-features
 
   morphology-native:
     name: morphology-native

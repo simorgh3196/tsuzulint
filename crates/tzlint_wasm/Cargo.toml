@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 # Not published to crates.io: ships via npm as the wasm artifact; the `tzlint` facade is the Rust embedding surface.
 publish = false
-description = "WebAssembly bindings for TsuzuLint. Lean by default (the wasm-clean seam, no tokenizer); the optional `morphology` feature bundles the morphology backend (the language is chosen at runtime by the registered dictionary) for a full, CLI-consistent build."
+description = "WebAssembly bindings for TsuzuLint. The default build includes the morphology backend (with the dictionary loaded at runtime via `registerDictionary`); `--no-default-features` produces a tokenizer-free build."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -31,8 +31,10 @@ console_error_panic_hook = "0.1"
 wasm-bindgen-test = "0.3"
 
 [features]
-# Forwarded to the facade, which owns the (optional) morphology backend and its `blake3` pin
-# decoding. Off by default: the lean artifact is tokenizer-free. One capability feature, not one
-# per language: the dictionary — and thus the language — is loaded at runtime from JS via
+# Forwarded to the facade, which owns the optional morphology backend and its `blake3` pin
+# decoding. On by default so the single shipped wasm artifact has full, CLI-consistent morphology
+# support; `--no-default-features` opts out for a tokenizer-free build. One capability feature,
+# not one per language: the dictionary — and thus the language — is loaded at runtime from JS via
 # `registerDictionary(lang, compressedBytes, pinHex)`.
+default = ["morphology"]
 morphology = ["tzlint/morphology"]

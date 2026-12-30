@@ -1,9 +1,14 @@
 name: Release
 
-# Cut a release by pushing a SemVer tag (e.g. `v0.1.0`). This builds a prebuilt `tzlint`
-# binary per platform, attaches the archives + a SHA256SUMS manifest to a GitHub Release, and
-# (when an NPM_TOKEN secret is configured) publishes the thin npm wrapper at the same version.
-# `workflow_dispatch` allows a dry rehearsal that builds + uploads artifacts without releasing.
+# Cut a release by pushing a SemVer tag (e.g. `v0.1.0`). This builds optimized prebuilt `tzlint`
+# binaries per platform plus the size-optimized `tzlint_wasm` artifact, attaches the archives +
+# a SHA256SUMS manifest to a GitHub Release, and (when an NPM_TOKEN secret is configured)
+# publishes the thin npm wrapper at the same version. `workflow_dispatch` allows a dry rehearsal
+# that builds + uploads artifacts without releasing.
+#
+# Optimization comes from the Cargo profiles (`[profile.release]` uses thin LTO + one codegen
+# unit + stripped symbols; `[profile.wasm-release]` also uses `opt-level = "z"` and fat LTO) and
+# from `wasm-opt -Oz` on the wasm artifact.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
@@ -58,6 +63,13 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p tzlint_cli --target ${{ matrix.target }}
 
+      - name: Report binary size
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/tzlint"
+          if [ "${{ runner.os }}" = "Windows" ]; then bin="${bin}.exe"; fi
+          ls -lh "$bin"
+
       # Package a self-contained archive named `tzlint-<version>-<target>.{tar.gz,zip}` plus a
       # per-asset `.sha256`. `<version>` is the tag without the leading `v` (workflow_dispatch
       # rehearsals fall back to the commit short SHA so nothing collides with a real release).
@@ -91,9 +103,53 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  wasm:
+    name: build wasm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32-unknown-unknown-wasm-release
+      - name: Install Binaryen (wasm-opt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binaryen
+      # Size-optimized build: `opt-level = "z"`, fat LTO, one codegen unit, stripped symbols.
+      - name: Build
+        run: cargo build --profile wasm-release --locked -p tzlint_wasm --target wasm32-unknown-unknown
+      # Rust's wasm32 target enables bulk-memory/multivalue/mutable-globals/nontrapping-fptoint/
+      # reference-types/sign-ext by default; enable the same features so wasm-opt accepts the module.
+      - name: Optimize with wasm-opt
+        shell: bash
+        run: |
+          mkdir -p dist
+          wasm-opt -Oz \
+            --enable-bulk-memory \
+            --enable-multivalue \
+            --enable-mutable-globals \
+            --enable-nontrapping-float-to-int \
+            --enable-reference-types \
+            --enable-sign-ext \
+            target/wasm32-unknown-unknown/wasm-release/tzlint_wasm.wasm \
+            -o dist/tzlint_wasm.wasm
+          ls -lh target/wasm32-unknown-unknown/wasm-release/tzlint_wasm.wasm dist/tzlint_wasm.wasm
+          shasum -a 256 dist/tzlint_wasm.wasm | awk '{print $1}' > dist/tzlint_wasm.wasm.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-wasm
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: publish GitHub Release
-    needs: build
+    needs: [build, wasm]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

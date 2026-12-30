@@ -1,14 +1,14 @@
 //! WebAssembly bindings for TsuzuLint.
 //!
-//! Two artifacts, chosen by the embedder at build time:
+//! The default artifact bundles the morphology backend (the language-neutral Japanese morphology
+//! engine, enabled via this crate's default feature that forwards to the `tzlint` facade's
+//! `morphology` feature), so morphology rules
+//! (e.g. `no-doubled-joshi`) fire with the same analysis as the native CLI once a dictionary is
+//! registered. The embedder loads a hash-pinned, compressed dictionary from JS via
+//! `registerDictionary`; until one is registered, morphology-dependent rules stay inert.
 //!
-//! - **Lean** (default): the wasm-clean lint pipeline with no tokenizer backend. Tiny. Morphology-
-//!   dependent rules simply stay inert. For embedders whose languages need no morphological
-//!   analysis.
-//! - **Full** (`--features morphology`, forwarded to the `tzlint` facade): bundles the Japanese
-//!   morphology backend, so morphology rules (e.g. `no-doubled-joshi`) fire with the same analysis
-//!   as the native CLI. The embedder loads a hash-pinned, compressed dictionary from JS via
-//!   `registerDictionary`.
+//! `--no-default-features` still produces a tokenizer-free build for embedders whose languages
+//! need no morphological analysis (`register_dictionary` is omitted from that build).
 //!
 //! The pure-Rust [`tzlint::Linter`] core lives in the `tzlint` facade crate and is unit-tested on
 //! native there; this crate is only the `#[wasm_bindgen]` JS wrapper, compiled for `wasm32`. The
@@ -49,8 +49,8 @@ mod bindings {
         }
 
         /// Register a hash-pinned, compressed Japanese dictionary so morphology rules fire (the
-        /// `morphology` build only). `compressed` is the `.dict.zst` bytes; `pin_hex` is the 64-char
-        /// BLAKE3 pin over them.
+        /// default build; absent under `--no-default-features`). `compressed` is the `.dict.zst`
+        /// bytes; `pin_hex` is the 64-char BLAKE3 pin over them.
         #[cfg(feature = "morphology")]
         #[wasm_bindgen(js_name = registerDictionary)]
         pub fn register_dictionary(

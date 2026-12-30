@@ -23,11 +23,11 @@ Three deliberate, semver'd surfaces:
 
 ## Dictionary distribution (web)
 
-> Status: the runtime-fetch model below is **shipped** for Japanese (the wasm `morphology` build
-> plus `registerDictionary`); the opt-in bundled sidecar is still design intent. The code-only
-> wasm is light (~157 KiB brotli, measured); the morphology dictionary (tens of MB for Japanese)
-> is the only real bandwidth term and is delivered separately. See [`morphology.md`](morphology.md)
-> for the dictionary model.
+> Status: the runtime-fetch model below is **shipped** for Japanese (the default wasm build
+> with morphology enabled plus `registerDictionary`); the opt-in bundled sidecar is still design
+> intent. The code-only wasm is light (~157 KiB brotli, measured); the morphology dictionary (tens
+> of MB for Japanese) is the only real bandwidth term and is delivered separately. See
+> [`morphology.md`](morphology.md) for the dictionary model.
 
 - **Default: dictionary fetched at runtime, never embedded.** Hash-pinned, compressed,
   IndexedDB-cached, per-enabled-language. The npm/wasm artifact ships code only, so a code

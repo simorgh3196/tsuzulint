@@ -1445,12 +1445,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "regex-lite"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
-
-[[package]]
 name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1879,6 +1873,7 @@ dependencies = [
  "tzlint_pdk",
  "tzlint_rules",
  "ureq",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -1937,8 +1932,9 @@ name = "tzlint_rules"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "fancy-regex",
  "proptest",
- "regex-lite",
+ "regex",
  "serde_json",
  "tzlint_ast",
  "tzlint_core",
