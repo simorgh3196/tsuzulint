@@ -30,6 +30,16 @@ allow = [
 # Warn (not fail) on duplicate versions while the tree is small; forbid wildcard versions.
 multiple-versions = "warn"
 wildcards = "deny"
+# Capability bans: keep network egress on the single `ureq` boundary in `tzlint_cli::host`,
+# keep the workspace synchronous, and keep TLS pure-Rust so builds stay uniform and C-free.
+# These stay banned even transitively.
+deny = [
+    { name = "reqwest", reason = "network egress must stay on the single ureq boundary in tzlint_cli::host" },
+    { name = "tokio", reason = "tzlint stays synchronous; do not pull an async runtime" },
+    { name = "hyper", reason = "keep HTTP confined to the single ureq boundary in tzlint_cli::host" },
+    { name = "openssl", reason = "keep pure-Rust rustls for uniform, C-free reproducible builds" },
+    { name = "openssl-sys", reason = "keep pure-Rust rustls for uniform, C-free reproducible builds" },
+]
 
 [sources]
 unknown-registry = "deny"
