@@ -59,6 +59,20 @@ enum ParsedPattern {
     },
 }
 
+/// Proofdict's allow value that suppresses matches joined into a compound word by `-`/`_`.
+const COMBINATION_WORD_ALLOW: &str = "{{COMBINATION_WORD}}";
+
+/// One parsed `allow` entry: a literal substring/span, a regex span, or Proofdict's combination
+/// word rule.
+enum AllowMatcher {
+    /// A literal string whose occurrences mark ranges where matches are ignored.
+    Literal(String),
+    /// A `/source/flags` regex whose matches mark ranges where matches are ignored.
+    Regex(CompiledRegex),
+    /// Ignore matches immediately adjacent to `-` or `_` (combination word semantics).
+    CombinationWord,
+}
+
 /// One terminology entry: the preferred spelling and the spellings that should become it.
 struct Term {
     /// The preferred spelling. For a regex match it is a replacement *template* (may carry
@@ -68,8 +82,8 @@ struct Term {
     literals: Vec<String>,
     /// Regex disallowed spellings (prh `/source/flags`), compiled once at construction.
     regexes: Vec<CompiledRegex>,
-    /// Strings whose occurrences mark ranges where matches are ignored.
-    allow: Vec<String>,
+    /// Patterns whose spans mark ranges where matches are ignored.
+    allow: Vec<AllowMatcher>,
     /// Whether to enforce ASCII word boundaries around matches.
     word_boundary: bool,
     /// A replacement/capture template that must expand to empty for a regex match to apply.
@@ -177,7 +191,7 @@ impl JaPrh {
                     items
                         .iter()
                         .filter_map(Value::as_str)
-                        .map(str::to_string)
+                        .map(parse_allow_matcher)
                         .collect()
                 })
                 .unwrap_or_default();
@@ -209,9 +223,10 @@ impl JaPrh {
         let mut entries: Vec<LiteralEntry> = Vec::new();
         for (term_index, term) in rule.terms.iter().enumerate() {
             for pattern in &term.literals {
-                // A pattern equal to the expected form would loop; skip the degenerate equal case
-                // and let the "already expected" filter handle patterns contained in it.
-                if pattern.is_empty() || *pattern == term.expected {
+                // A pattern equal to the expected form would loop when autofixing; skip the
+                // degenerate equal case (but keep diagnostic-only terms intact) and let the
+                // "already expected" filter handle patterns contained in it.
+                if pattern.is_empty() || (term.autofix && *pattern == term.expected) {
                     continue;
                 }
                 entries.push(LiteralEntry {
@@ -333,10 +348,7 @@ impl Rule for JaPrh {
                 base.saturating_add(start as u32),
                 base.saturating_add(end as u32),
             );
-            let msg = term
-                .message
-                .clone()
-                .unwrap_or_else(|| message(matched, &replacement));
+            let msg = diagnostic_message(term, matched, &replacement);
             if term.autofix {
                 cx.report_with_fixes(span, msg, [Fix::replace(span, replacement)]);
             } else {
@@ -350,10 +362,7 @@ impl Rule for JaPrh {
                     base.saturating_add(start as u32),
                     base.saturating_add(end as u32),
                 );
-                let msg = term
-                    .message
-                    .clone()
-                    .unwrap_or_else(|| message(matched, &replacement));
+                let msg = diagnostic_message(term, matched, &replacement);
                 if term.autofix {
                     cx.report_with_fixes(span, msg, [Fix::replace(span, replacement)]);
                 } else {
@@ -431,7 +440,7 @@ fn literal_match_allowed(term: &Term, text: &str, pattern: &str, off: usize, end
     if term.word_boundary && violates_word_boundary(text, off, end) {
         return false;
     }
-    !is_already_expected(term, text, pattern, off)
+    !(term.autofix && is_already_expected(term, text, pattern, off))
 }
 
 /// Whether `off`'s literal match inside `text` lies within an existing occurrence of the term's
@@ -461,30 +470,64 @@ fn is_already_expected(term: &Term, text: &str, pattern: &str, off: usize) -> bo
     false
 }
 
-/// Whether the byte range `start..end` lies inside an occurrence of any `allow` string in `text`.
-fn is_within_allow(text: &str, start: usize, end: usize, allow: &[String]) -> bool {
-    for allowed in allow {
-        if allowed.is_empty() {
-            continue;
+/// Whether the byte range `start..end` is suppressed by any `allow` matcher in `text`.
+fn is_within_allow(text: &str, start: usize, end: usize, allow: &[AllowMatcher]) -> bool {
+    allow.iter().any(|matcher| match matcher {
+        AllowMatcher::Literal(allowed) => is_within_literal_allow(text, start, end, allowed),
+        AllowMatcher::Regex(regex) => regex_allow_overlaps(regex, text, start, end),
+        AllowMatcher::CombinationWord => is_combination_word(text, start, end),
+    })
+}
+
+/// Whether the byte range `start..end` lies inside an occurrence of a literal `allow` string.
+fn is_within_literal_allow(text: &str, start: usize, end: usize, allowed: &str) -> bool {
+    if allowed.is_empty() {
+        return false;
+    }
+    let mut from = 0usize;
+    while let Some(rel) = text.get(from..).and_then(|rest| rest.find(allowed)) {
+        let p = from + rel;
+        let q = p + allowed.len();
+        if start >= p && end <= q {
+            return true;
         }
-        let mut from = 0usize;
-        while let Some(rel) = text
-            .get(from..)
-            .and_then(|rest| rest.find(allowed.as_str()))
-        {
-            let p = from + rel;
-            let q = p + allowed.len();
-            if start >= p && end <= q {
-                return true;
-            }
-            let step = text
-                .get(p..)
-                .and_then(|s| s.chars().next())
-                .map_or(1, char::len_utf8);
-            from = p + step;
-        }
+        let step = text
+            .get(p..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        from = p + step;
     }
     false
+}
+
+/// Whether any match of an `allow` regex covers or overlaps the byte range `start..end`.
+fn regex_allow_overlaps(regex: &CompiledRegex, text: &str, start: usize, end: usize) -> bool {
+    match regex {
+        CompiledRegex::Linear(re) => re
+            .captures_iter(text)
+            .filter_map(|caps| caps.get(0))
+            .any(|m| m.start() < end && start < m.end()),
+        CompiledRegex::Fancy(re) => {
+            for result in re.captures_iter(text) {
+                let Ok(caps) = result else { break };
+                if let Some(m) = caps.get(0)
+                    && m.start() < end
+                    && start < m.end()
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Proofdict combination-word semantics: a match directly adjacent to `-` or `_` is part of a
+/// compound word and is ignored (e.g. `node-webkit`, `webkit-transform`, `my_webkit`).
+fn is_combination_word(text: &str, start: usize, end: usize) -> bool {
+    let prev = text.get(..start).and_then(|s| s.chars().next_back());
+    let next = text.get(end..).and_then(|s| s.chars().next());
+    matches!(prev, Some('-' | '_')) || matches!(next, Some('-' | '_'))
 }
 
 /// Whether a match at `start..end` violates ASCII word boundaries: if the match begins (ends)
@@ -539,10 +582,27 @@ fn prepare_regex_match<'a>(
         return None;
     }
     let replacement = expand_template(&term.expected, &group);
-    if replacement == whole_text {
+    if term.autofix && replacement == whole_text {
         return None;
     }
     Some(replacement)
+}
+
+/// Parse one raw `allow` string into an [`AllowMatcher`].
+fn parse_allow_matcher(raw: &str) -> AllowMatcher {
+    if raw == COMBINATION_WORD_ALLOW {
+        return AllowMatcher::CombinationWord;
+    }
+    if let Some(ParsedPattern::Regex {
+        source,
+        ignore_case,
+        multiline,
+    }) = parse_regex_literal(raw)
+        && let Some(compiled) = compile_regex_source(&source, ignore_case, multiline)
+    {
+        return AllowMatcher::Regex(compiled);
+    }
+    AllowMatcher::Literal(raw.to_string())
 }
 
 /// Parse and classify one raw `pattern`/`patterns` string.
@@ -637,7 +697,8 @@ fn compile_regex_source(source: &str, ignore_case: bool, multiline: bool) -> Opt
     if source.is_empty() {
         return None;
     }
-    let pattern = regex_pattern_string(source, ignore_case, multiline);
+    let normalized = normalize_js_regex(source);
+    let pattern = regex_pattern_string(&normalized, ignore_case, multiline);
     if let Ok(re) = regex::Regex::new(&pattern) {
         return Some(CompiledRegex::Linear(re));
     }
@@ -650,7 +711,8 @@ fn compile_regex_source(source: &str, ignore_case: bool, multiline: bool) -> Opt
 
 /// Whether a regex source compiles on at least one of the two engines.
 fn regex_compiles(source: &str, ignore_case: bool, multiline: bool) -> bool {
-    let pattern = regex_pattern_string(source, ignore_case, multiline);
+    let normalized = normalize_js_regex(source);
+    let pattern = regex_pattern_string(&normalized, ignore_case, multiline);
     if regex::Regex::new(&pattern).is_ok() {
         return true;
     }
@@ -658,6 +720,189 @@ fn regex_compiles(source: &str, ignore_case: bool, multiline: bool) -> bool {
         .backtrack_limit(FANCY_BACKTRACK_LIMIT)
         .build()
         .is_ok()
+}
+
+/// Normalize JavaScript-specific regex syntax that Rust regex engines do not understand.
+///
+/// Specifically:
+/// - UTF-16 surrogate-pair character classes such as `[\uD840-\uD87F][\uDC00-\uDFFF]` become
+///   Rust Unicode scalar ranges (`[\u{20000}-\u{2FFFF}]`), including partial low-surrogate ranges.
+/// - Escaped forward slashes (`\/`) become plain `/` without altering an escaped backslash (`\\/`).
+#[must_use]
+pub fn normalize_js_regex(source: &str) -> String {
+    let unescaped = unescape_js_slashes(source);
+    let chars: Vec<char> = unescaped.chars().collect();
+    let mut out = String::with_capacity(unescaped.len());
+    let mut i = 0usize;
+    while let Some(&c) = chars.get(i) {
+        if c == '\\' {
+            match chars.get(i + 1).copied() {
+                Some('\\') => {
+                    out.push('\\');
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                Some('u') => {
+                    if let Some((scalar, end)) = parse_bare_surrogate_pair(&chars, i) {
+                        out.push_str(&format!("\\u{{{scalar:X}}}"));
+                        i = end;
+                        continue;
+                    }
+                    out.push('\\');
+                    out.push('u');
+                    i += 2;
+                    continue;
+                }
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                    i += 2;
+                    continue;
+                }
+                None => {
+                    out.push('\\');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if c == '['
+            && let Some((rewritten, end)) = rewrite_surrogate_class_pair(&chars, i)
+        {
+            out.push_str(&rewritten);
+            i = end;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Unescape JS `\/` to `/`, leaving `\\/` (an escaped backslash followed by a slash) untouched.
+fn unescape_js_slashes(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('/') => {
+                chars.next();
+                out.push('/');
+            }
+            Some('\\') => {
+                chars.next();
+                out.push('\\');
+                out.push('\\');
+            }
+            _ => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Parse a four-hex-digit escape body starting at `start` (after `\u`).
+fn parse_hex4(chars: &[char], start: usize) -> Option<u32> {
+    let mut value = 0u32;
+    for offset in 0..4 {
+        let digit = chars.get(start + offset)?.to_digit(16)?;
+        value = value * 16 + digit;
+    }
+    Some(value)
+}
+
+/// Parse a bare `\uD840\uDC00` surrogate pair at `start` into one Unicode scalar.
+fn parse_bare_surrogate_pair(chars: &[char], start: usize) -> Option<(u32, usize)> {
+    if chars.get(start) != Some(&'\\') || chars.get(start + 1) != Some(&'u') {
+        return None;
+    }
+    let high = parse_hex4(chars, start + 2)?;
+    if !(0xD800..=0xDBFF).contains(&high) {
+        return None;
+    }
+    let low_start = start + 6;
+    if chars.get(low_start) != Some(&'\\') || chars.get(low_start + 1) != Some(&'u') {
+        return None;
+    }
+    let low = parse_hex4(chars, low_start + 2)?;
+    if !(0xDC00..=0xDFFF).contains(&low) {
+        return None;
+    }
+    let scalar = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+    Some((scalar, low_start + 6))
+}
+
+/// Parse one bracketed surrogate class `[\uHHHH]` / `[\uHHHH-\uLLLL]` starting at `start`.
+fn parse_surrogate_class(chars: &[char], start: usize) -> Option<((u32, u32), usize)> {
+    if chars.get(start) != Some(&'[') {
+        return None;
+    }
+    let mut cursor = start + 1;
+    if chars.get(cursor) != Some(&'\\') || chars.get(cursor + 1) != Some(&'u') {
+        return None;
+    }
+    cursor += 2;
+    let first = parse_hex4(chars, cursor)?;
+    cursor += 4;
+    let last = if chars.get(cursor) == Some(&'-') {
+        cursor += 1;
+        if chars.get(cursor) != Some(&'\\') || chars.get(cursor + 1) != Some(&'u') {
+            return None;
+        }
+        cursor += 2;
+        let second = parse_hex4(chars, cursor)?;
+        cursor += 4;
+        second
+    } else {
+        first
+    };
+    if chars.get(cursor) != Some(&']') {
+        return None;
+    }
+    Some(((first, last), cursor + 1))
+}
+
+/// Rewrite an adjacent high-surrogate class + low-surrogate class pair into a Rust scalar range.
+fn rewrite_surrogate_class_pair(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let ((h_start, h_end), high_end) = parse_surrogate_class(chars, start)?;
+    if !(0xD800..=0xDBFF).contains(&h_start)
+        || !(0xD800..=0xDBFF).contains(&h_end)
+        || h_start > h_end
+    {
+        return None;
+    }
+    let ((l_start, l_end), low_end) = parse_surrogate_class(chars, high_end)?;
+    if !(0xDC00..=0xDFFF).contains(&l_start)
+        || !(0xDC00..=0xDFFF).contains(&l_end)
+        || l_start > l_end
+    {
+        return None;
+    }
+    if l_start == 0xDC00 && l_end == 0xDFFF {
+        let range_start = 0x10000 + ((h_start - 0xD800) << 10);
+        let range_end = 0x10000 + ((h_end - 0xD800) << 10) + 0x3FF;
+        return Some((
+            format!("[\\u{{{range_start:X}}}-\\u{{{range_end:X}}}]"),
+            low_end,
+        ));
+    }
+    if h_end - h_start >= 64 {
+        return None;
+    }
+    let mut alternatives = String::new();
+    for high in h_start..=h_end {
+        let range_start = 0x10000 + ((high - 0xD800) << 10) + (l_start - 0xDC00);
+        let range_end = 0x10000 + ((high - 0xD800) << 10) + (l_end - 0xDC00);
+        if !alternatives.is_empty() {
+            alternatives.push('|');
+        }
+        alternatives.push_str(&format!("[\\u{{{range_start:X}}}-\\u{{{range_end:X}}}]"));
+    }
+    Some((format!("(?:{alternatives})"), low_end))
 }
 
 /// Validate every regex pattern in `options.terms` — from `regexPatterns` or `/source/flags` in
@@ -867,6 +1112,20 @@ fn push_group<'a>(out: &mut String, group: &impl Fn(usize) -> Option<&'a str>, n
 /// The Japanese diagnostic for a 表記ゆれ hit.
 fn message(pattern: &str, expected: &str) -> String {
     format!("表記ゆれ: 「{pattern}」は「{expected}」に統一してください。")
+}
+
+/// The diagnostic text for a term match: a custom message when configured, a prohibited-phrase
+/// message for diagnostic-only entries with an empty expected spelling, otherwise the standard
+/// 表記ゆれ message.
+fn diagnostic_message(term: &Term, matched: &str, replacement: &str) -> String {
+    if let Some(message) = &term.message {
+        return message.clone();
+    }
+    if term.expected.is_empty() && !term.autofix {
+        format!("禁止表現: 「{matched}」は使用しないでください。")
+    } else {
+        message(matched, replacement)
+    }
 }
 
 #[cfg(test)]
@@ -1388,5 +1647,159 @@ mod tests {
 
         let repeated = diagnose(&rule, "term000 term000 term001\n");
         assert_eq!(repeated.len(), 3, "{repeated:?}");
+    }
+
+    fn regex_matches(source: &str, text: &str) -> bool {
+        let compiled = compile_regex(&json!({ "source": source })).expect("compiles");
+        match &compiled {
+            CompiledRegex::Linear(re) => re.captures_iter(text).any(|caps| caps.get(0).is_some()),
+            CompiledRegex::Fancy(re) => {
+                for result in re.captures_iter(text) {
+                    let Ok(caps) = result else { break };
+                    if caps.get(0).is_some() {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_js_regex_converts_surrogate_classes_and_slashes() {
+        assert_eq!(
+            normalize_js_regex(r"[\uD840-\uD87F][\uDC00-\uDFFF]"),
+            r"[\u{20000}-\u{2FFFF}]"
+        );
+        assert_eq!(
+            normalize_js_regex(r"[\ud840-\ud87f][\udc00-\udfff]"),
+            r"[\u{20000}-\u{2FFFF}]"
+        );
+        assert_eq!(
+            normalize_js_regex(r"[\uD840-\uD841][\uDC00-\uDC01]"),
+            r"(?:[\u{20000}-\u{20001}]|[\u{20400}-\u{20401}])"
+        );
+        assert_eq!(normalize_js_regex(r"a\/b"), "a/b");
+        assert_eq!(normalize_js_regex(r"a\\/b"), r"a\\/b");
+    }
+
+    #[test]
+    fn smarthr_surrogate_and_lookbehind_patterns_compile_and_match() {
+        let patterns = [
+            r"(?<![々〇〻\u3400-\u9FFF\uF900-\uFAFF]|[\uD840-\uD87F][\uDC00-\uDFFF])側([にへが])",
+            r"([\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]|[\uD840-\uD87F][\uDC00-\uDFFF]|[ぁ-んァ-ヶ])![^!\?]",
+            r"([\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]|[\uD840-\uD87F][\uDC00-\uDFFF]|[ぁ-んァ-ヶ])\?[^!\?]",
+        ];
+        let options = json!({
+            "terms": patterns
+                .iter()
+                .map(|pattern| json!({ "expected": "", "autofix": false, "patterns": [format!("/{pattern}/")] }))
+                .collect::<Vec<_>>()
+        });
+        assert!(validate_term_options(&options).is_empty());
+
+        assert!(regex_matches(patterns[0], "の側に"));
+        assert!(!regex_matches(patterns[0], "駅側に"));
+        assert!(!regex_matches(patterns[0], "𠀋側に"));
+
+        assert!(regex_matches(patterns[1], "あ!あ"));
+        assert!(regex_matches(patterns[1], "𠀋!あ"));
+        assert!(!regex_matches(patterns[1], "𠀋!"));
+
+        assert!(regex_matches(patterns[2], "あ?あ"));
+        assert!(regex_matches(patterns[2], "𠀋?あ"));
+        assert!(!regex_matches(patterns[2], "𠀋?"));
+    }
+
+    #[test]
+    fn smarthr_regex_pattern_diagnostics_fire_through_ja_prh() {
+        let pattern =
+            r"(?<![々〇〻\u3400-\u9FFF\uF900-\uFAFF]|[\uD840-\uD87F][\uDC00-\uDFFF])側([にへが])";
+        let rule = rule_with(json!([{
+            "expected": "",
+            "autofix": false,
+            "patterns": [format!("/{pattern}/")],
+            "message": "「側に」ではなく「脇に」などを検討してください"
+        }]));
+        let diags = diagnose(&rule, "の側に、駅側に、𠀋側に。\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].fixes.is_empty());
+    }
+
+    #[test]
+    fn combination_word_allow_ignores_compound_words() {
+        let rule = rule_with(json!([{
+            "expected": "WebKit",
+            "patterns": ["webkit"],
+            "allow": ["{{COMBINATION_WORD}}"]
+        }]));
+        let src = "node-webkit webkit-transform my_webkit webkit_bar webkit.\n";
+        let diags = diagnose(&rule, src);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(
+            &src[diags[0].span.start as usize..diags[0].span.end as usize],
+            "webkit"
+        );
+    }
+
+    #[test]
+    fn allow_regex_ignores_covered_literal_and_regex_matches() {
+        let literal = rule_with(json!([{
+            "expected": "ECMAScript",
+            "patterns": ["ECMASCRIPT"],
+            "allow": ["/ECMASCRIPT\\d+/"]
+        }]));
+        let diags = diagnose(&literal, "ECMASCRIPT5 と ECMASCRIPT と ECMASCRIPT6。\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "ECMAScript");
+
+        let regex = rule_with(json!([{
+            "expected": "WebKit",
+            "regexPatterns": [{ "source": "webkit" }],
+            "allow": ["/node-webkit/"]
+        }]));
+        let diags = diagnose(&regex, "node-webkit と webkit。\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "WebKit");
+    }
+
+    #[test]
+    fn diagnostic_only_prohibited_phrases_fire_for_literal_and_regex() {
+        let rule = rule_with(json!([
+            { "patterns": ["TODO"], "autofix": false },
+            { "regexPatterns": [{ "source": "FIXME\\d+" }], "autofix": false },
+            { "expected": "SELF", "patterns": ["SELF"], "autofix": false },
+            { "expected": "RXPAT", "regexPatterns": [{ "source": "RXPAT" }], "autofix": false }
+        ]));
+        let diags = diagnose(&rule, "TODO FIXME42 SELF RXPAT\n");
+        assert_eq!(diags.len(), 4, "{diags:?}");
+        assert!(diags.iter().all(|d| d.fixes.is_empty()), "{diags:?}");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("禁止表現") && d.message.contains("TODO")),
+            "{diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("禁止表現") && d.message.contains("FIXME42")),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn verify_term_specs_respects_proofdict_allows() {
+        let options = json!({
+            "terms": [{
+                "expected": "WebKit",
+                "patterns": ["webkit"],
+                "allow": ["{{COMBINATION_WORD}}", "/node-webkit/"],
+                "specs": [
+                    { "from": "node-webkit と webkit", "to": "node-webkit と WebKit" }
+                ]
+            }]
+        });
+        assert!(verify_term_specs(&options).is_empty());
     }
 }

@@ -133,6 +133,7 @@ pub struct TermDictionary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TermEntry {
     /// The preferred spelling / replacement template.
+    #[serde(default)]
     pub expected: String,
     /// Literal disallowed spellings; `/source/flags` strings are also accepted by the rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -277,6 +278,153 @@ pub fn parse_term_dictionary(text: &str, is_json: bool) -> Result<TermDictionary
     }
 }
 
+/// Parse a Proofdict dictionary from JSONC (`is_json == true`) or YAML (`is_json == false`) into
+/// the extended [`TermDictionary`] model.
+///
+/// Proofdict accepts a `rules` wrapper object, a top-level sequence of entries, or a single entry
+/// object. YAML additionally supports multi-document streams separated by `---`/`...` lines
+/// (separators inside indented blocks are ignored).
+///
+/// A leading UTF-8 BOM and surrounding whitespace are stripped; empty input is an empty
+/// dictionary. YAML input rejects anchors/aliases up front, and JSON input goes through the same
+/// JSONC comment/trailing-comma stripper as config files. Unknown fields and `tags` are ignored;
+/// entries without any usable pattern are dropped.
+pub fn parse_proofdict(text: &str, is_json: bool) -> Result<TermDictionary, PrhError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.trim().is_empty() {
+        return Ok(TermDictionary::default());
+    }
+    let raw_entries = if is_json {
+        let stripped = crate::config::strip_jsonc(text);
+        if stripped.trim().is_empty() {
+            return Ok(TermDictionary::default());
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&stripped).map_err(|e| PrhError::Parse(e.to_string()))?;
+        proofdict_entries_from_json(value)?
+    } else {
+        crate::config::reject_yaml_anchors(text).map_err(PrhError::Parse)?;
+        let mut entries = Vec::new();
+        for doc in split_yaml_documents(text) {
+            let value: yaml_serde::Value =
+                yaml_serde::from_str(doc).map_err(|e| PrhError::Parse(e.to_string()))?;
+            entries.extend(proofdict_entries_from_yaml(value)?);
+        }
+        entries
+    };
+    let terms = raw_entries
+        .into_iter()
+        .filter_map(RawProofdictEntry::normalize)
+        .collect();
+    Ok(TermDictionary {
+        version: None,
+        imports: Vec::new(),
+        terms,
+    })
+}
+
+/// Parse a `@textlint-rule/textlint-rule-pattern` YAML rule file into the extended
+/// [`TermDictionary`] model.
+///
+/// The document has a top-level `patterns` list of `{ pattern, message }` entries. Each entry is
+/// mapped to a diagnostic-only term (`expected` empty, `autofix: false`). A leading UTF-8 BOM is
+/// stripped, empty input is an empty dictionary, and YAML anchors/aliases are rejected up front.
+pub fn parse_pattern_rules(text: &str) -> Result<TermDictionary, PrhError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.trim().is_empty() {
+        return Ok(TermDictionary::default());
+    }
+    crate::config::reject_yaml_anchors(text).map_err(PrhError::Parse)?;
+    let raw: RawPatternRules =
+        yaml_serde::from_str(text).map_err(|e| PrhError::Parse(e.to_string()))?;
+    let terms = raw
+        .patterns
+        .into_iter()
+        .filter_map(RawPatternRule::normalize)
+        .collect();
+    Ok(TermDictionary {
+        version: None,
+        imports: Vec::new(),
+        terms,
+    })
+}
+
+/// Split a YAML stream on document-separator lines (`---` / `...`), ignoring separators that are
+/// indented (they belong to a block scalar or nested content).
+fn split_yaml_documents(text: &str) -> Vec<&str> {
+    let mut docs = Vec::new();
+    let mut start = 0usize;
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let raw_line = line.trim_end_matches(['\r', '\n']);
+        let is_separator =
+            !raw_line.starts_with(char::is_whitespace) && matches!(raw_line.trim(), "---" | "...");
+        if is_separator {
+            if let Some(doc) = text.get(start..offset)
+                && !doc.trim().is_empty()
+            {
+                docs.push(doc);
+            }
+            start = offset + line.len();
+        }
+        offset += line.len();
+    }
+    if let Some(rest) = text.get(start..)
+        && !rest.trim().is_empty()
+    {
+        docs.push(rest);
+    }
+    docs
+}
+
+fn proofdict_entries_from_json(
+    value: serde_json::Value,
+) -> Result<Vec<RawProofdictEntry>, PrhError> {
+    match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .map(|item| serde_json::from_value(item).map_err(|e| PrhError::Parse(e.to_string())))
+            .collect(),
+        serde_json::Value::Object(mut map) => {
+            if let Some(rules) = map.remove("rules") {
+                serde_json::from_value(rules).map_err(|e| PrhError::Parse(e.to_string()))
+            } else {
+                let entry = serde_json::from_value(serde_json::Value::Object(map))
+                    .map_err(|e| PrhError::Parse(e.to_string()))?;
+                Ok(vec![entry])
+            }
+        }
+        serde_json::Value::Null => Ok(Vec::new()),
+        _ => Err(PrhError::Parse(
+            "expected a proofdict rules object, array, or entry".to_string(),
+        )),
+    }
+}
+
+fn proofdict_entries_from_yaml(
+    value: yaml_serde::Value,
+) -> Result<Vec<RawProofdictEntry>, PrhError> {
+    match value {
+        yaml_serde::Value::Sequence(items) => items
+            .into_iter()
+            .map(|item| yaml_serde::from_value(item).map_err(|e| PrhError::Parse(e.to_string())))
+            .collect(),
+        yaml_serde::Value::Mapping(mut mapping) => {
+            if let Some(rules) = mapping.remove("rules") {
+                yaml_serde::from_value(rules).map_err(|e| PrhError::Parse(e.to_string()))
+            } else {
+                let entry = yaml_serde::from_value(yaml_serde::Value::Mapping(mapping))
+                    .map_err(|e| PrhError::Parse(e.to_string()))?;
+                Ok(vec![entry])
+            }
+        }
+        yaml_serde::Value::Null => Ok(Vec::new()),
+        _ => Err(PrhError::Parse(
+            "expected a proofdict rules mapping, sequence, or entry".to_string(),
+        )),
+    }
+}
+
 /// Convert a parsed prh rule into an extended [`TermEntry`].
 ///
 /// Literal patterns become `patterns`, regex patterns become `regexPatterns`, `prh` becomes
@@ -326,6 +474,120 @@ pub fn prh_to_term_dictionary(dict: &PrhDictionary) -> TermDictionary {
             .map(|import| import.path.clone())
             .collect(),
         terms: dict.rules.iter().map(prh_rule_to_term_entry).collect(),
+    }
+}
+
+/// The raw shape of a Proofdict entry. Unknown fields (including `tags`) are ignored, and all
+/// fields are optional so a lenient dictionary still loads.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RawProofdictEntry {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    expected: Option<String>,
+    #[serde(default)]
+    pattern: Option<StringOrList>,
+    #[serde(default)]
+    patterns: Option<StringOrList>,
+    #[serde(default)]
+    allows: Option<StringOrList>,
+    #[serde(default)]
+    specs: Vec<PrhSpec>,
+}
+
+impl RawProofdictEntry {
+    fn normalize(self) -> Option<TermEntry> {
+        let mut raw_patterns = self.pattern.map(StringOrList::into_vec).unwrap_or_default();
+        if let Some(patterns) = self.patterns {
+            raw_patterns.extend(patterns.into_vec());
+        }
+        let mut patterns = Vec::new();
+        let mut regex_patterns = Vec::new();
+        for raw in &raw_patterns {
+            match parse_prh_pattern_str(raw) {
+                Some(PrhPattern::Literal(literal)) => patterns.push(literal),
+                Some(PrhPattern::Regex {
+                    source,
+                    ignore_case,
+                    multiline,
+                }) => regex_patterns.push(TermRegexPattern {
+                    source,
+                    ignore_case,
+                    multiline,
+                }),
+                None => {}
+            }
+        }
+        if patterns.is_empty() && regex_patterns.is_empty() {
+            return None;
+        }
+        let (expected, autofix) = match self.expected {
+            Some(expected) => (expected, true),
+            None => (String::new(), false),
+        };
+        Some(TermEntry {
+            expected,
+            patterns,
+            regex_patterns,
+            allow: self.allows.map(StringOrList::into_vec).unwrap_or_default(),
+            word_boundary: false,
+            regexp_must_empty: None,
+            message: self.description,
+            autofix,
+            specs: self.specs,
+        })
+    }
+}
+
+/// The raw top-level shape of a pattern-rules YAML file.
+#[derive(Deserialize, Default)]
+struct RawPatternRules {
+    #[serde(default)]
+    patterns: Vec<RawPatternRule>,
+}
+
+/// One `{ pattern, message }` entry in a pattern-rules file.
+#[derive(Deserialize, Default)]
+struct RawPatternRule {
+    #[serde(default)]
+    pattern: Option<StringOrList>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+impl RawPatternRule {
+    fn normalize(self) -> Option<TermEntry> {
+        let mut patterns = Vec::new();
+        let mut regex_patterns = Vec::new();
+        if let Some(raw_patterns) = self.pattern {
+            for raw in raw_patterns.into_vec() {
+                match parse_prh_pattern_str(&raw) {
+                    Some(PrhPattern::Literal(literal)) => patterns.push(literal),
+                    Some(PrhPattern::Regex {
+                        source,
+                        ignore_case,
+                        multiline,
+                    }) => regex_patterns.push(TermRegexPattern {
+                        source,
+                        ignore_case,
+                        multiline,
+                    }),
+                    None => {}
+                }
+            }
+        }
+        if patterns.is_empty() && regex_patterns.is_empty() {
+            return None;
+        }
+        Some(TermEntry {
+            expected: String::new(),
+            patterns,
+            regex_patterns,
+            message: self.message,
+            autofix: false,
+            ..TermEntry::default()
+        })
     }
 }
 
@@ -405,7 +667,7 @@ enum RawRule {
 struct RawRuleDetail {
     expected: Option<String>,
     pattern: Option<StringOrList>,
-    patterns: Option<Vec<String>>,
+    patterns: Option<StringOrList>,
     options: Option<RawRuleOptions>,
     regexp_must_empty: Option<String>,
     #[serde(default)]
@@ -473,7 +735,7 @@ impl RawRuleDetail {
         let expected = self.expected?;
         let mut raw_patterns = self.pattern.map(StringOrList::into_vec).unwrap_or_default();
         if let Some(more) = self.patterns {
-            raw_patterns.extend(more);
+            raw_patterns.extend(more.into_vec());
         }
         let had_explicit_patterns = !raw_patterns.is_empty();
         let mut patterns: Vec<PrhPattern> = raw_patterns
@@ -1034,5 +1296,191 @@ mod tests {
         );
         assert_eq!(terms.terms[1].regex_patterns.len(), 1);
         assert_eq!(terms.terms[1].regex_patterns[0].source, "\\(([^)]+)\\)");
+    }
+
+    #[test]
+    fn prh_accepts_scalar_patterns_string() {
+        // Legacy dictionaries such as ics-creative/textlint-rule-preset-icsmedia write
+        // `patterns: "foo"` instead of a list.
+        let doc =
+            parse_prh("rules:\n  - expected: 全角\n    patterns: ぜんかく\n").expect("parses");
+        assert_eq!(doc.rules.len(), 1);
+        assert_eq!(doc.rules[0].patterns, vec![lit("ぜんかく")]);
+    }
+
+    #[test]
+    fn term_entry_expected_defaults_to_empty() {
+        let doc =
+            parse_term_dictionary("terms:\n  - patterns: [TODO]\n    autofix: false\n", false)
+                .expect("parses");
+        assert_eq!(doc.terms.len(), 1);
+        assert_eq!(doc.terms[0].expected, "");
+        assert!(!doc.terms[0].autofix);
+    }
+
+    #[test]
+    fn parse_proofdict_json_rules_and_single_object() {
+        let doc = parse_proofdict(
+            "{\n\
+             \x20 // comment\n\
+             \x20 \"rules\": [\n\
+             \x20   {\n\
+             \x20     \"id\": \"webkit\",\n\
+             \x20     \"description\": \"Use WebKit\",\n\
+             \x20     \"expected\": \"WebKit\",\n\
+             \x20     \"patterns\": \"webkit\",\n\
+             \x20     \"allows\": [\"{{COMBINATION_WORD}}\", \"/node-webkit/\"],\n\
+             \x20     \"tags\": [\"brand\"],\n\
+             \x20     \"specs\": [{ \"from\": \"webkit\", \"to\": \"WebKit\" }],\n\
+             \x20   },\n\
+             \x20   {\n\
+             \x20     \"patterns\": [\
+             \x20       \"TODO\",\
+             \x20       \"/TODO\\\\d+/\"\n\
+             \x20     ],\n\
+             \x20     \"description\": \"prohibited\",\n\
+             \x20   },\n\
+             \x20   { \"description\": \"no patterns\" },\n\
+             \x20 ],\n\
+             }\n",
+            true,
+        )
+        .expect("parses");
+        assert_eq!(doc.terms.len(), 2);
+        assert_eq!(doc.terms[0].expected, "WebKit");
+        assert!(doc.terms[0].autofix);
+        assert_eq!(doc.terms[0].patterns, vec!["webkit".to_string()]);
+        assert_eq!(doc.terms[0].message.as_deref(), Some("Use WebKit"));
+        assert_eq!(
+            doc.terms[0].allow,
+            vec![
+                "{{COMBINATION_WORD}}".to_string(),
+                "/node-webkit/".to_string()
+            ]
+        );
+        assert_eq!(
+            doc.terms[0].specs,
+            vec![PrhSpec {
+                from: "webkit".to_string(),
+                to: "WebKit".to_string(),
+            }]
+        );
+        assert_eq!(doc.terms[1].expected, "");
+        assert!(!doc.terms[1].autofix);
+        assert_eq!(doc.terms[1].patterns, vec!["TODO".to_string()]);
+        assert_eq!(doc.terms[1].regex_patterns.len(), 1);
+        assert_eq!(doc.terms[1].regex_patterns[0].source, "TODO\\d+");
+
+        let single = parse_proofdict(
+            "{\n\
+             \x20 \"expected\": \"JavaScript\",\n\
+             \x20 \"pattern\": \"Javascript\",\n\
+             }\n",
+            true,
+        )
+        .expect("parses single");
+        assert_eq!(single.terms.len(), 1);
+        assert_eq!(single.terms[0].expected, "JavaScript");
+        assert_eq!(single.terms[0].patterns, vec!["Javascript".to_string()]);
+
+        let array = parse_proofdict("[{\"expected\":\"A\",\"patterns\":[\"a\"]}]\n", true)
+            .expect("parses array");
+        assert_eq!(array.terms.len(), 1);
+        assert_eq!(array.terms[0].expected, "A");
+    }
+
+    #[test]
+    fn parse_proofdict_yaml_sequence_single_and_multidoc() {
+        let seq = parse_proofdict(
+            "\u{feff}- expected: JavaScript\n  patterns: [Javascript, /java-script/i]\n  allows:\n    - JavaScript\n  description: use JavaScript\n  tags: [brand]\n  specs:\n    - from: Javascript\n      to: JavaScript\n- patterns: [TODO]\n  description: prohibited\n",
+            false,
+        )
+        .expect("parses sequence");
+        assert_eq!(seq.terms.len(), 2);
+        assert_eq!(seq.terms[0].expected, "JavaScript");
+        assert_eq!(seq.terms[0].patterns, vec!["Javascript".to_string()]);
+        assert_eq!(seq.terms[0].regex_patterns.len(), 1);
+        assert_eq!(seq.terms[0].regex_patterns[0].source, "java-script");
+        assert!(seq.terms[0].regex_patterns[0].ignore_case);
+        assert_eq!(seq.terms[0].allow, vec!["JavaScript".to_string()]);
+        assert_eq!(seq.terms[0].message.as_deref(), Some("use JavaScript"));
+        assert_eq!(seq.terms[0].specs.len(), 1);
+        assert_eq!(seq.terms[1].expected, "");
+        assert!(!seq.terms[1].autofix);
+
+        let single = parse_proofdict(
+            "id: one\nexpected: WebKit\npatterns:\n  - webkit\n  - /web-kit/\n",
+            false,
+        )
+        .expect("parses single");
+        assert_eq!(single.terms.len(), 1);
+        assert_eq!(single.terms[0].patterns, vec!["webkit".to_string()]);
+        assert_eq!(single.terms[0].regex_patterns[0].source, "web-kit");
+
+        let multidoc = parse_proofdict(
+            "---\nexpected: JavaScript\npatterns:\n  - Javascript\ndescription: first\n...\n---\npatterns:\n  - '---'\ndescription: second\n---\n",
+            false,
+        )
+        .expect("parses multidoc");
+        assert_eq!(multidoc.terms.len(), 2);
+        assert_eq!(multidoc.terms[0].expected, "JavaScript");
+        assert!(multidoc.terms[0].autofix);
+        assert_eq!(multidoc.terms[1].expected, "");
+        assert!(!multidoc.terms[1].autofix);
+        // The quoted `'---'` scalar is preserved as a literal pattern, not treated as a separator.
+        assert_eq!(multidoc.terms[1].patterns, vec!["---".to_string()]);
+    }
+
+    #[test]
+    fn parse_proofdict_empty_and_anchor_rejection() {
+        assert_eq!(
+            parse_proofdict("  \n", false).expect("empty"),
+            TermDictionary::default()
+        );
+        assert_eq!(
+            parse_proofdict("", true).expect("empty json"),
+            TermDictionary::default()
+        );
+        let bomb = "rules: &a\n  - expected: E\n    patterns: [x]\nmore: *a\n";
+        assert!(matches!(
+            parse_proofdict(bomb, false),
+            Err(PrhError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_proofdict("{\"rules\": [unterminated", true),
+            Err(PrhError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn parse_pattern_rules_maps_literal_and_regex_entries() {
+        let doc = parse_pattern_rules(
+            "\u{feff}patterns:\n\
+             \x20 - pattern: \"ログイン・通知用メールアドレス\"\n\
+             \x20   message: \"理由: 半角中点を使う\"\n\
+             \x20 - pattern: /ECMASCRIPT\\d+/i\n\
+             \x20   message: \"大文字の ECMAScript は避ける\"\n",
+        )
+        .expect("parses pattern-rules");
+        assert_eq!(doc.terms.len(), 2);
+        assert_eq!(doc.terms[0].expected, "");
+        assert!(!doc.terms[0].autofix);
+        assert_eq!(
+            doc.terms[0].patterns,
+            vec!["ログイン・通知用メールアドレス".to_string()]
+        );
+        assert_eq!(
+            doc.terms[0].message.as_deref(),
+            Some("理由: 半角中点を使う")
+        );
+        assert!(doc.terms[0].regex_patterns.is_empty());
+        assert_eq!(doc.terms[1].regex_patterns.len(), 1);
+        assert_eq!(doc.terms[1].regex_patterns[0].source, "ECMASCRIPT\\d+");
+        assert!(doc.terms[1].regex_patterns[0].ignore_case);
+        assert!(!doc.terms[1].autofix);
+        assert!(matches!(
+            parse_pattern_rules("patterns: &a\n  - pattern: x\nmore: *a\n"),
+            Err(PrhError::Parse(_))
+        ));
     }
 }
