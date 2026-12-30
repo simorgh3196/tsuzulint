@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tzlint_abi::{
     AST_CORE_MAJOR, IFACE_AST_CORE, IFACE_MORPHOLOGY, IFACE_RULE_OPTIONS, InterfaceRequirement,
@@ -11,14 +12,15 @@ use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span};
 use tzlint_pdk::{Applicability, Diagnostic, Fix, RuleId, Severity};
 
 use crate::{
-    CompiledPlugin, EXPORT_ABI_VERSION, EXPORT_LINT, EXPORT_META, MAX_META_BYTES,
-    MAX_RESPONSE_BYTES, PluginHostError,
+    CompiledPlugin, DEFAULT_MAX_FUEL, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_TABLE_ELEMENTS,
+    DEFAULT_TIMEOUT, EXPORT_ABI_VERSION, EXPORT_LINT, EXPORT_META, MAX_META_BYTES,
+    MAX_RESPONSE_BYTES, PluginHostError, SandboxLimits,
 };
 
 const META_PTR: u32 = 1024;
 const RESPONSE_PTR: u32 = 8192;
 const HEAP_START: u32 = 16_384;
-const MEMORY_PAGES: u32 = 4;
+const MEMORY_PAGES: u32 = 1;
 const MEMORY_BYTES: usize = MEMORY_PAGES as usize * 65_536;
 
 #[derive(Clone, Copy)]
@@ -26,6 +28,8 @@ enum LintBehavior {
     Embedded,
     Packed { ptr: u32, len: u32 },
     Trap,
+    InfiniteLoop,
+    GrowBeforeReturn { pages: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -38,10 +42,12 @@ struct GuestSpec {
     abi_version: u32,
     meta_bytes: Vec<u8>,
     meta_packed: Option<u64>,
+    meta_infinite_loop: bool,
     response_bytes: Vec<u8>,
     lint: LintBehavior,
     alloc: AllocBehavior,
     expected_entries: Option<u32>,
+    memory_pages: u32,
 }
 
 impl GuestSpec {
@@ -50,10 +56,12 @@ impl GuestSpec {
             abi_version: tzlint_abi::ABI_VERSION,
             meta_bytes: to_archive_meta(meta).unwrap().as_slice().to_vec(),
             meta_packed: None,
+            meta_infinite_loop: false,
             response_bytes: to_archive_response(response).unwrap().as_slice().to_vec(),
             lint: LintBehavior::Embedded,
             alloc: AllocBehavior::Bump,
             expected_entries: None,
+            memory_pages: MEMORY_PAGES,
         }
     }
 }
@@ -239,26 +247,45 @@ fn build_wat(spec: &GuestSpec) -> String {
     }
     checks.push_str("    (if (i32.eqz (local.get $ok)) (then unreachable))");
 
+    let meta_body = if spec.meta_infinite_loop {
+        String::from("    (loop $spin\n      (br $spin))\n    i64.const 0")
+    } else {
+        format!("    i64.const 0x{meta_packed:016x}")
+    };
+
+    let embedded_len = u32::try_from(spec.response_bytes.len()).unwrap();
     let lint_tail = match spec.lint {
         LintBehavior::Trap => String::from("    unreachable"),
         LintBehavior::Embedded => {
-            let len = u32::try_from(spec.response_bytes.len()).unwrap();
-            format!("    i64.const 0x{:016x}", pack_ptr_len(RESPONSE_PTR, len))
+            format!(
+                "    i64.const 0x{:016x}",
+                pack_ptr_len(RESPONSE_PTR, embedded_len)
+            )
         }
         LintBehavior::Packed { ptr, len } => {
             format!("    i64.const 0x{:016x}", pack_ptr_len(ptr, len))
         }
+        LintBehavior::InfiniteLoop => {
+            String::from("    (loop $spin\n      (br $spin))\n    i64.const 0")
+        }
+        LintBehavior::GrowBeforeReturn { pages } => format!(
+            "    (if (i32.eq (memory.grow (i32.const {pages})) (i32.const -1))\n\
+             \x20     (then unreachable))\n\
+             \x20   i64.const 0x{:016x}",
+            pack_ptr_len(RESPONSE_PTR, embedded_len)
+        ),
     };
 
+    let memory_pages = spec.memory_pages;
     format!(
         "(module\n\
-         \x20 (memory (export \"memory\") {MEMORY_PAGES})\n\
+         \x20 (memory (export \"memory\") {memory_pages})\n\
          \x20 (global $heap (mut i32) (i32.const {HEAP_START}))\n\
          {data_segments}\
          \x20 (func (export \"tzlint_abi_version\") (result i32)\n\
          \x20   i32.const {abi_version})\n\
          \x20 (func (export \"tzlint_meta\") (result i64)\n\
-         \x20   i64.const 0x{meta_packed:016x})\n\
+         {meta_body})\n\
          \x20 (func (export \"tzlint_alloc\") (param $len i32) (result i32)\n\
          {alloc_body})\n\
          \x20 (func (export \"tzlint_free\") (param i32 i32))\n\
@@ -751,5 +778,173 @@ fn oversized_response_and_metadata_payloads_are_rejected() {
             assert_eq!(max, MAX_META_BYTES);
         }
         other => panic!("expected PayloadTooLarge, got {other:?}"),
+    }
+}
+
+#[test]
+fn sandbox_limits_default_matches_contract() {
+    assert_eq!(
+        SandboxLimits::default(),
+        SandboxLimits {
+            max_fuel: DEFAULT_MAX_FUEL,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+            max_table_elements: DEFAULT_MAX_TABLE_ELEMENTS,
+            timeout: Some(DEFAULT_TIMEOUT),
+            max_meta_bytes: MAX_META_BYTES,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+        }
+    );
+    let plugin = compiled(&GuestSpec::new(&canonical_meta(), &canonical_response())).unwrap();
+    assert_eq!(plugin.limits(), SandboxLimits::default());
+}
+
+#[test]
+fn fuel_exhaustion_in_lint_is_reported() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.lint = LintBehavior::InfiniteLoop;
+    let limits = SandboxLimits {
+        max_fuel: 10_000,
+        timeout: None,
+        ..SandboxLimits::default()
+    };
+    let wat = build_wat(&spec);
+    let plugin = CompiledPlugin::from_bytes_with_limits(wat.as_bytes(), limits).unwrap();
+    assert_eq!(plugin.limits().max_fuel, 10_000);
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::FuelExhausted { limit } => assert_eq!(limit, 10_000),
+        other => panic!("expected FuelExhausted, got {other:?}"),
+    }
+}
+
+#[test]
+fn fuel_exhaustion_during_metadata_load_is_reported() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.meta_infinite_loop = true;
+    let limits = SandboxLimits {
+        max_fuel: 10_000,
+        timeout: None,
+        ..SandboxLimits::default()
+    };
+    let wat = build_wat(&spec);
+    let error = CompiledPlugin::from_bytes_with_limits(wat.as_bytes(), limits)
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::FuelExhausted { limit } => assert_eq!(limit, 10_000),
+        other => panic!("expected FuelExhausted, got {other:?}"),
+    }
+}
+
+#[test]
+fn epoch_timeout_interrupts_infinite_lint_loop() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.lint = LintBehavior::InfiniteLoop;
+    let timeout = Duration::from_millis(50);
+    let limits = SandboxLimits {
+        max_fuel: u64::MAX,
+        timeout: Some(timeout),
+        ..SandboxLimits::default()
+    };
+    let wat = build_wat(&spec);
+    let plugin = CompiledPlugin::from_bytes_with_limits(wat.as_bytes(), limits).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let started = Instant::now();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    let elapsed = started.elapsed();
+    match error {
+        PluginHostError::Timeout { timeout: reported } => assert_eq!(reported, timeout),
+        other => panic!("expected Timeout, got {other:?}"),
+    }
+    assert!(
+        elapsed >= Duration::from_millis(30),
+        "timeout fired too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "timeout took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn initial_memory_limit_is_enforced() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.memory_pages = 32;
+    let limits = SandboxLimits {
+        max_memory_bytes: 64 * 1024,
+        timeout: None,
+        ..SandboxLimits::default()
+    };
+    let wat = build_wat(&spec);
+    let error = CompiledPlugin::from_bytes_with_limits(wat.as_bytes(), limits)
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::MemoryLimitExceeded { limit } => assert_eq!(limit, 64 * 1024),
+        other => panic!("expected MemoryLimitExceeded, got {other:?}"),
+    }
+}
+
+#[test]
+fn dynamic_memory_grow_is_capped() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.memory_pages = 1;
+    spec.lint = LintBehavior::GrowBeforeReturn { pages: 100 };
+    let limits = SandboxLimits {
+        max_memory_bytes: 128 * 1024,
+        timeout: None,
+        ..SandboxLimits::default()
+    };
+    let wat = build_wat(&spec);
+    let plugin = CompiledPlugin::from_bytes_with_limits(wat.as_bytes(), limits).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let error = plugin
+        .lint(ast_archive.as_slice(), None, None)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, PluginHostError::GuestTrap(_)),
+        "expected capped memory.grow to trap via the guest's check, got {error:?}"
+    );
+}
+
+fn wasi_import_wat(function: &str, signature: &str) -> String {
+    format!(
+        "(module\n\
+         \x20 (import \"wasi_snapshot_preview1\" \"{function}\" {signature})\n\
+         \x20 (memory (export \"memory\") 1)\n\
+         \x20 (func (export \"tzlint_abi_version\") (result i32) i32.const 1)\n\
+         \x20 (func (export \"tzlint_meta\") (result i64) i64.const 0)\n\
+         \x20 (func (export \"tzlint_alloc\") (param i32) (result i32) i32.const 0)\n\
+         \x20 (func (export \"tzlint_free\") (param i32 i32))\n\
+         \x20 (func (export \"tzlint_lint\") (param i32 i32) (result i64) i64.const 0)\n\
+         )\n"
+    )
+}
+
+#[test]
+fn wasi_imports_are_rejected_by_empty_linker() {
+    let imports = [
+        (
+            "path_open",
+            "(func (param i32 i32 i32 i32 i32 i64 i32 i32) (result i32))",
+        ),
+        ("environ_get", "(func (param i32 i32) (result i32))"),
+        ("fd_write", "(func (param i32 i32 i32 i32) (result i32))"),
+    ];
+    for (function, signature) in imports {
+        let wat = wasi_import_wat(function, signature);
+        let error = CompiledPlugin::from_bytes(wat.as_bytes()).err().unwrap();
+        assert!(
+            matches!(error, PluginHostError::Instantiate(_)),
+            "expected Instantiate for WASI import {function}, got {error:?}"
+        );
     }
 }

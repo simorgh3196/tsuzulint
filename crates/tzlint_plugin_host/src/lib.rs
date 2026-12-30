@@ -7,17 +7,22 @@
 //! network I/O; the caller supplies the `.wasm` bytes directly, keeping this crate a pure
 //! in-memory boundary (file/path loading belongs behind `Host` in M3g).
 //!
-//! # Isolation posture (M3d)
+//! # Isolation posture (M3d + M3e)
 //!
 //! - Instantiation uses an **empty** [`wasmtime::Linker`]: no WASI, no host functions, no imports.
 //!   A module that imports anything fails cleanly at instantiation.
+//! - Every guest store runs under [`SandboxLimits`]: fuel consumption, epoch-based timeouts, and
+//!   `StoreLimits` caps on memory bytes, table elements, instances, memories, and tables. Both
+//!   module loading (`tzlint_abi_version` / `tzlint_meta`) and each lint pass get fresh stores
+//!   with these limits so a hostile module cannot hang or exhaust the host during load.
 //! - All plugin output (`tzlint_meta`, `tzlint_lint`) is read through the checked
 //!   [`tzlint_abi::read_untrusted_meta`] / [`tzlint_abi::read_untrusted_response`] boundary and
-//!   size-capped ([`MAX_META_BYTES`], [`MAX_RESPONSE_BYTES`]).
+//!   size-capped by the configured limits (defaulting to [`MAX_META_BYTES`],
+//!   [`MAX_RESPONSE_BYTES`]).
 //! - Guest pointers and lengths are validated against the exported linear memory before any
-//!   read or write; guest allocation failures and traps become typed [`PluginHostError`] values.
-//! - M3e layers `SandboxLimits` (fuel/epoch, memory caps) onto the [`Engine`]/[`Store`] config and
-//!   M3f adds instance pooling; both can do so behind this crate's public API.
+//!   read or write; guest allocation failures, traps, and sandbox limit hits become typed
+//!   [`PluginHostError`] values.
+//! - M3f adds instance pooling behind this crate's public API.
 //!
 //! This crate is native-only: it is never a dependency of the `wasm32`-clean crates.
 
@@ -25,7 +30,9 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use tzlint_abi::wire::{ArchivedWireApplicability, ArchivedWireSeverity};
 use tzlint_abi::{
@@ -37,12 +44,54 @@ use tzlint_abi::{
 use tzlint_ast::NodeKind;
 use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Applicability, Diagnostic, Fix, RuleId, RuleMeta, Severity};
-use wasmtime::{Config, Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
+use wasmtime::{
+    Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
+    TypedFunc,
+};
 
 /// Maximum accepted guest metadata payload size (1 MiB).
 pub const MAX_META_BYTES: usize = 1024 * 1024;
 /// Maximum accepted guest lint-response payload size (16 MiB).
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default fuel budget for one guest store (instantiation plus its calls).
+pub const DEFAULT_MAX_FUEL: u64 = 50_000_000;
+/// Default maximum guest linear-memory bytes.
+pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+/// Default maximum elements in one guest table.
+pub const DEFAULT_MAX_TABLE_ELEMENTS: usize = 10_000;
+/// Default wall-clock timeout for one guest store.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resource limits applied to every guest store (both load and lint passes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxLimits {
+    /// Maximum fuel the guest may consume in one store.
+    pub max_fuel: u64,
+    /// Maximum size in bytes of each guest linear memory.
+    pub max_memory_bytes: usize,
+    /// Maximum number of elements in each guest table.
+    pub max_table_elements: usize,
+    /// Wall-clock timeout for a guest store; `None` disables epoch interruption timeouts.
+    pub timeout: Option<Duration>,
+    /// Maximum accepted metadata payload size in bytes.
+    pub max_meta_bytes: usize,
+    /// Maximum accepted lint-response payload size in bytes.
+    pub max_response_bytes: usize,
+}
+
+impl Default for SandboxLimits {
+    fn default() -> Self {
+        Self {
+            max_fuel: DEFAULT_MAX_FUEL,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+            max_table_elements: DEFAULT_MAX_TABLE_ELEMENTS,
+            timeout: Some(DEFAULT_TIMEOUT),
+            max_meta_bytes: MAX_META_BYTES,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+        }
+    }
+}
 
 /// Errors produced by compiling or running a plugin in the host.
 #[derive(Debug)]
@@ -103,6 +152,21 @@ pub enum PluginHostError {
     Boundary(BoundaryError),
     /// The plugin returned a structured lint response with a plugin-level error message.
     PluginReportedError(String),
+    /// The guest exhausted its configured fuel budget.
+    FuelExhausted {
+        /// Configured fuel limit.
+        limit: u64,
+    },
+    /// The guest exceeded its configured wall-clock timeout.
+    Timeout {
+        /// Configured timeout.
+        timeout: Duration,
+    },
+    /// A guest memory request exceeded the configured memory limit.
+    MemoryLimitExceeded {
+        /// Configured maximum linear-memory size in bytes.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for PluginHostError {
@@ -142,6 +206,15 @@ impl fmt::Display for PluginHostError {
             Self::PluginReportedError(message) => {
                 write!(f, "plugin reported error: {message}")
             }
+            Self::FuelExhausted { limit } => {
+                write!(f, "guest exhausted its fuel limit of {limit}")
+            }
+            Self::Timeout { timeout } => {
+                write!(f, "guest exceeded the execution timeout of {timeout:?}")
+            }
+            Self::MemoryLimitExceeded { limit } => {
+                write!(f, "guest memory request exceeds the limit of {limit} bytes")
+            }
         }
     }
 }
@@ -160,7 +233,10 @@ impl std::error::Error for PluginHostError {
             | Self::GuestAllocFailed { .. }
             | Self::InvalidGuestSlice { .. }
             | Self::PayloadTooLarge { .. }
-            | Self::PluginReportedError(_) => None,
+            | Self::PluginReportedError(_)
+            | Self::FuelExhausted { .. }
+            | Self::Timeout { .. }
+            | Self::MemoryLimitExceeded { .. } => None,
         }
     }
 }
@@ -244,6 +320,7 @@ pub struct CompiledPlugin {
     engine: Engine,
     module: Arc<Module>,
     metadata: PluginMetadata,
+    limits: SandboxLimits,
 }
 
 impl CompiledPlugin {
@@ -260,22 +337,52 @@ impl CompiledPlugin {
     /// [`PluginHostError::Instantiate`] when the module cannot be instantiated against the empty
     /// linker, [`PluginHostError::MissingExport`] when a required export or its signature is
     /// absent, [`PluginHostError::AbiVersionMismatch`] for a wrong ABI version,
-    /// [`PluginHostError::Boundary`] for invalid metadata bytes, and
+    /// [`PluginHostError::Boundary`] for invalid metadata bytes,
     /// [`PluginHostError::IncompatibleInterface`] for unknown or incompatible interface
-    /// requirements.
+    /// requirements, and sandbox faults ([`PluginHostError::FuelExhausted`],
+    /// [`PluginHostError::Timeout`], [`PluginHostError::MemoryLimitExceeded`]) from loading the
+    /// plugin metadata.
     pub fn from_bytes(wasm_bytes: &[u8]) -> Result<Self, PluginHostError> {
-        let config = Config::new();
+        Self::from_bytes_with_limits(wasm_bytes, SandboxLimits::default())
+    }
+
+    /// Compile and validate a WebAssembly plugin under explicit [`SandboxLimits`].
+    ///
+    /// The limits also apply to the initial metadata load (`tzlint_abi_version` and
+    /// `tzlint_meta`), so a hostile plugin cannot hang or exhaust memory while being loaded.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`from_bytes`](Self::from_bytes), classified against `limits`.
+    pub fn from_bytes_with_limits(
+        wasm_bytes: &[u8],
+        limits: SandboxLimits,
+    ) -> Result<Self, PluginHostError> {
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        config.epoch_interruption(true);
+        // Disable the page-rounded copy-on-write memory image so active data segments are
+        // initialized exactly rather than charged against fuel at the host page size (16 KiB on
+        // macOS vs 4 KiB on Linux). This keeps small fuel budgets deterministic across hosts.
+        config.memory_init_cow(false);
         let engine =
             Engine::new(&config).map_err(|error| PluginHostError::Compile(error.to_string()))?;
         let module = Module::new(&engine, wasm_bytes)
             .map_err(|error| PluginHostError::Compile(error.to_string()))?;
         let module = Arc::new(module);
-        let metadata = load_metadata(&engine, &module)?;
+        let metadata = load_metadata(&engine, &module, limits)?;
         Ok(Self {
             engine,
             module,
             metadata,
+            limits,
         })
+    }
+
+    /// The sandbox limits this compiled plugin applies to every guest store.
+    #[must_use]
+    pub fn limits(&self) -> SandboxLimits {
+        self.limits
     }
 
     /// The validated metadata decoded from the plugin's `tzlint_meta` export.
@@ -305,7 +412,9 @@ impl CompiledPlugin {
     /// [`PluginHostError::InvalidGuestSlice`] / [`PluginHostError::PayloadTooLarge`] for invalid
     /// guest buffers, [`PluginHostError::GuestTrap`] for a trapping guest call,
     /// [`PluginHostError::Boundary`] for malformed output, and
-    /// [`PluginHostError::PluginReportedError`] when the guest returns a structured error.
+    /// [`PluginHostError::PluginReportedError`] when the guest returns a structured error, and
+    /// the sandbox faults [`PluginHostError::FuelExhausted`], [`PluginHostError::Timeout`], and
+    /// [`PluginHostError::MemoryLimitExceeded`] when a limit is hit.
     pub fn lint(
         &self,
         ast_archive: &[u8],
@@ -321,17 +430,18 @@ impl CompiledPlugin {
                 max: u32::MAX as usize,
             })?;
 
-        let mut store = Store::new(&self.engine, ());
-        let linker: Linker<()> = Linker::new(&self.engine);
+        let mut store = create_store(&self.engine, self.limits)?;
+        let _watchdog = EpochWatchdog::new(&self.engine, self.limits.timeout)?;
+        let linker: Linker<HostState> = Linker::new(&self.engine);
         let instance = linker
             .instantiate(&mut store, &self.module)
-            .map_err(|error| PluginHostError::Instantiate(error.to_string()))?;
+            .map_err(|error| map_instantiate_error(error, &self.limits))?;
         let exports = GuestExports::resolve(&instance, &mut store)?;
 
         let directory_ptr = exports
             .alloc
             .call(&mut store, directory_len)
-            .map_err(|error| PluginHostError::GuestTrap(error.to_string()))?;
+            .map_err(|error| map_guest_error(error, &self.limits))?;
         validate_allocated_slice(&store, &exports.memory, directory_ptr, directory_len)?;
         exports
             .memory
@@ -353,8 +463,7 @@ impl CompiledPlugin {
         let _ = exports
             .free
             .call(&mut store, (directory_ptr, directory_len));
-        let packed_response =
-            lint_result.map_err(|error| PluginHostError::GuestTrap(error.to_string()))?;
+        let packed_response = lint_result.map_err(|error| map_guest_error(error, &self.limits))?;
 
         let (response_ptr, response_len) = unpack_ptr_len(packed_response);
         let response_bytes = read_guest_buffer(
@@ -363,7 +472,7 @@ impl CompiledPlugin {
             response_ptr,
             response_len,
             "response",
-            MAX_RESPONSE_BYTES,
+            self.limits.max_response_bytes,
         )?;
         // Release the response buffer once the host has copied it out of linear memory.
         let _ = exports.free.call(&mut store, (response_ptr, response_len));
@@ -402,18 +511,23 @@ fn build_request_directory(
     Ok(builder.finish_aligned()?)
 }
 
-fn load_metadata(engine: &Engine, module: &Module) -> Result<PluginMetadata, PluginHostError> {
-    let mut store = Store::new(engine, ());
-    let linker: Linker<()> = Linker::new(engine);
+fn load_metadata(
+    engine: &Engine,
+    module: &Module,
+    limits: SandboxLimits,
+) -> Result<PluginMetadata, PluginHostError> {
+    let mut store = create_store(engine, limits)?;
+    let _watchdog = EpochWatchdog::new(engine, limits.timeout)?;
+    let linker: Linker<HostState> = Linker::new(engine);
     let instance = linker
         .instantiate(&mut store, module)
-        .map_err(|error| PluginHostError::Instantiate(error.to_string()))?;
+        .map_err(|error| map_instantiate_error(error, &limits))?;
     let exports = GuestExports::resolve(&instance, &mut store)?;
 
     let abi_version = exports
         .abi_version
         .call(&mut store, ())
-        .map_err(|error| PluginHostError::GuestTrap(error.to_string()))?;
+        .map_err(|error| map_guest_error(error, &limits))?;
     if abi_version != tzlint_abi::ABI_VERSION {
         return Err(PluginHostError::AbiVersionMismatch {
             expected: tzlint_abi::ABI_VERSION,
@@ -424,7 +538,7 @@ fn load_metadata(engine: &Engine, module: &Module) -> Result<PluginMetadata, Plu
     let packed_meta = exports
         .meta
         .call(&mut store, ())
-        .map_err(|error| PluginHostError::GuestTrap(error.to_string()))?;
+        .map_err(|error| map_guest_error(error, &limits))?;
     let (meta_ptr, meta_len) = unpack_ptr_len(packed_meta);
     let meta_bytes = read_guest_buffer(
         &store,
@@ -432,12 +546,179 @@ fn load_metadata(engine: &Engine, module: &Module) -> Result<PluginMetadata, Plu
         meta_ptr,
         meta_len,
         "metadata",
-        MAX_META_BYTES,
+        limits.max_meta_bytes,
     )?;
     let _ = exports.free.call(&mut store, (meta_ptr, meta_len));
 
     let archived = read_untrusted_meta(meta_bytes.as_slice())?;
     decode_metadata(archived)
+}
+
+/// Per-store host state carrying the wasmtime resource limiter.
+struct HostState {
+    limits: StoreLimits,
+}
+
+fn create_store(
+    engine: &Engine,
+    limits: SandboxLimits,
+) -> Result<Store<HostState>, PluginHostError> {
+    let store_limits = StoreLimitsBuilder::new()
+        .memory_size(limits.max_memory_bytes)
+        .table_elements(limits.max_table_elements)
+        .instances(1)
+        .memories(1)
+        .tables(1)
+        .build();
+    let mut store = Store::new(
+        engine,
+        HostState {
+            limits: store_limits,
+        },
+    );
+    store.limiter(|state| &mut state.limits);
+    store.set_fuel(limits.max_fuel).map_err(|error| {
+        PluginHostError::Instantiate(format!("failed to configure guest fuel: {error}"))
+    })?;
+    store.set_epoch_deadline(1);
+    Ok(store)
+}
+
+fn map_guest_error(error: wasmtime::Error, limits: &SandboxLimits) -> PluginHostError {
+    if let Some(trap) = error.downcast_ref::<Trap>() {
+        match trap {
+            Trap::OutOfFuel => {
+                return PluginHostError::FuelExhausted {
+                    limit: limits.max_fuel,
+                };
+            }
+            Trap::Interrupt => {
+                return PluginHostError::Timeout {
+                    timeout: limits.timeout.unwrap_or_default(),
+                };
+            }
+            _ => {}
+        }
+    }
+    PluginHostError::GuestTrap(error.to_string())
+}
+
+fn map_instantiate_error(error: wasmtime::Error, limits: &SandboxLimits) -> PluginHostError {
+    if let Some(trap) = error.downcast_ref::<Trap>() {
+        match trap {
+            Trap::OutOfFuel => {
+                return PluginHostError::FuelExhausted {
+                    limit: limits.max_fuel,
+                };
+            }
+            Trap::Interrupt => {
+                return PluginHostError::Timeout {
+                    timeout: limits.timeout.unwrap_or_default(),
+                };
+            }
+            _ => {}
+        }
+    }
+    if format!("{error:#}").contains("exceeds memory limits") {
+        return PluginHostError::MemoryLimitExceeded {
+            limit: limits.max_memory_bytes,
+        };
+    }
+    PluginHostError::Instantiate(error.to_string())
+}
+
+struct WatchdogState {
+    cancelled: Mutex<bool>,
+    wake: Condvar,
+}
+
+/// RAII epoch watchdog: cancels and joins its helper thread on drop so no thread leaks.
+struct EpochWatchdog {
+    state: Option<Arc<WatchdogState>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl EpochWatchdog {
+    fn new(engine: &Engine, timeout: Option<Duration>) -> Result<Self, PluginHostError> {
+        let Some(timeout) = timeout else {
+            return Ok(Self {
+                state: None,
+                handle: None,
+            });
+        };
+        let state = Arc::new(WatchdogState {
+            cancelled: Mutex::new(false),
+            wake: Condvar::new(),
+        });
+        let worker_state = Arc::clone(&state);
+        let engine = engine.clone();
+        let handle = thread::Builder::new()
+            .name(String::from("tzlint-epoch-watchdog"))
+            .spawn(move || run_watchdog(&engine, &worker_state, timeout))
+            .map_err(|error| {
+                PluginHostError::Instantiate(format!(
+                    "failed to spawn epoch watchdog thread: {error}"
+                ))
+            })?;
+        Ok(Self {
+            state: Some(state),
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for EpochWatchdog {
+    fn drop(&mut self) {
+        let Some(state) = self.state.take() else {
+            return;
+        };
+        {
+            let mut cancelled = match state.cancelled.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *cancelled = true;
+            state.wake.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_watchdog(engine: &Engine, state: &WatchdogState, timeout: Duration) {
+    let mut cancelled = match state.cancelled.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut timed_out = false;
+    if !*cancelled {
+        let started = Instant::now();
+        loop {
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                timed_out = true;
+                break;
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            let (guard, wait) = match state.wake.wait_timeout(cancelled, remaining) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            cancelled = guard;
+            if *cancelled {
+                break;
+            }
+            if wait.timed_out() {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    drop(cancelled);
+    if timed_out {
+        engine.increment_epoch();
+    }
 }
 
 struct GuestExports {
@@ -450,7 +731,7 @@ struct GuestExports {
 }
 
 impl GuestExports {
-    fn resolve(instance: &Instance, store: &mut Store<()>) -> Result<Self, PluginHostError> {
+    fn resolve(instance: &Instance, store: &mut Store<HostState>) -> Result<Self, PluginHostError> {
         let memory = instance
             .get_memory(&mut *store, "memory")
             .ok_or(PluginHostError::MissingExport("memory"))?;
@@ -481,7 +762,7 @@ impl GuestExports {
 }
 
 fn validate_allocated_slice(
-    store: &Store<()>,
+    store: &Store<HostState>,
     memory: &Memory,
     ptr: u32,
     len: u32,
@@ -518,7 +799,7 @@ fn validate_allocated_slice(
 }
 
 fn read_guest_buffer(
-    store: &Store<()>,
+    store: &Store<HostState>,
     memory: &Memory,
     ptr: u32,
     len: u32,
