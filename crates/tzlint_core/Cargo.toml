@@ -36,4 +36,9 @@ url = { workspace = true }
 # fetches remote `$ref`s, so no HTTP client is needed. Keeps the lone vetted HTTP client `ureq`
 # (CLI host) as the only network stack in the tree.
 jsonschema = { version = "=0.66.1", default-features = false }
+# Property-testing harness used ONLY by `tests/proptest_invariants.rs`. Dev-only: never shipped,
+# never in the wasm32 lib build. `default-features = false, features = ["std"]` drops the
+# `fork`/`rusty-fork`/`tempfile` process-isolation stack (and the optional `bit-set` feature), so
+# the dev graph stays small and portable across Windows/macOS/Linux.
+proptest = { version = "1", default-features = false, features = ["std"] }
 serde_json = { workspace = true }

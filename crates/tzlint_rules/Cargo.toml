@@ -33,3 +33,8 @@ regex-lite = { workspace = true }
 # `src/test_support.rs`). A dev-dependency — never part of the normal graph — so it does not
 # create a cycle even once `tzlint_core` references the rule registry.
 tzlint_core = { path = "../tzlint_core", version = "0.1.0" }
+# Property-testing harness used ONLY by `tests/proptest_metamorphic.rs`. Dev-only: never shipped,
+# never in the normal dependency graph. `default-features = false, features = ["std"]` drops the
+# `fork`/`rusty-fork`/`tempfile` process-isolation stack (and the optional `bit-set` feature), so
+# the dev graph stays small and portable across Windows/macOS/Linux.
+proptest = { version = "1", default-features = false, features = ["std"] }
