@@ -19,15 +19,13 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use tzlint_ast::morphology::Lang;
 use tzlint_core::io::{MAX_CONFIG, MAX_FILE};
 use tzlint_core::{
     CacheKey, Config, ConfigFormat, DictId, DictSource, DocumentCache, Host, MorphologyRegistry,
-    PluginRule, ProcessorConfig, RegionRules, Registry, cache_key_with_fingerprint,
-    config_fingerprint, discover, lint_document, provision_dictionary,
-    provision_dictionary_from_url,
+    ProcessorConfig, RegionRules, Registry, cache_key_with_fingerprint, config_fingerprint,
+    discover, lint_document, provision_dictionary, provision_dictionary_from_url,
 };
 use tzlint_morphology_native::LinderaProvider;
 use tzlint_pdk::{Diagnostic, WhitespaceProvider};
@@ -36,9 +34,11 @@ use crate::cli::{Cli, Command, OutputFormat, PrhCommand, RuleListFormat, RulesCo
 use crate::expand;
 use crate::output::{self, FileReport};
 use crate::prh_dict;
+#[cfg(test)]
+use crate::rules::region_rules_for;
 use crate::rules::{
-    any_effective_rules_with_plugins, processor_config_for, region_rules_for, rule_info,
-    rule_infos, unknown_rule_ids_excluding,
+    any_effective_rules_with_plugins, processor_config_for, region_rules_for_with_plugins,
+    rule_info, rule_infos, unknown_rule_ids_excluding,
 };
 
 /// The path label used for diagnostics linted from standard input.
@@ -93,33 +93,29 @@ fn morphology_fingerprint_for(config: &Config, rules: &RegionRules) -> Vec<u8> {
 }
 
 /// Build the lint plan for one normalized extension (`None` = stdin/Markdown).
-fn plan_for(config: &Config, ext: Option<&str>, plugins: &[Arc<dyn PluginRule>]) -> Plan {
+fn plan_for(
+    config: &Config,
+    ext: Option<&str>,
+    plugins: &crate::plugins::LoadedPlugins,
+) -> Result<Plan, String> {
     let pcfg = processor_config_for(config, ext);
-    let rr = region_rules_for(config, ext).with_plugins(plugins.to_vec());
+    let rr = region_rules_for_with_plugins(config, ext, plugins)?;
     let morphology_fingerprint = morphology_fingerprint_for(config, &rr);
-    let plugin_versions = plugins
-        .iter()
-        .map(|plugin| {
-            (
-                plugin.meta().id.as_str().to_string(),
-                crate::plugins::hex_digest(plugin.fingerprint()),
-            )
-        })
-        .collect();
-    Plan {
+    let plugin_versions = plugins.plugin_versions();
+    Ok(Plan {
         processor_config: pcfg,
         region_rules: rr,
         morphology_fingerprint,
         plugin_versions,
-    }
+    })
 }
 
 /// Precompute one [`Plan`] per distinct normalized extension in the run (plus `None` for stdin).
 fn build_plans(
     config: &Config,
     inputs: &expand::Inputs,
-    plugins: &[Arc<dyn PluginRule>],
-) -> PlanMap {
+    plugins: &crate::plugins::LoadedPlugins,
+) -> Result<PlanMap, String> {
     let mut plans = PlanMap::new();
     let mut exts: Vec<Option<String>> = Vec::new();
     if inputs.stdin {
@@ -132,10 +128,10 @@ fn build_plans(
         if plans.contains_key(&ext) {
             continue;
         }
-        let plan = plan_for(config, ext.as_deref(), plugins);
+        let plan = plan_for(config, ext.as_deref(), plugins)?;
         plans.insert(ext, plan);
     }
-    plans
+    Ok(plans)
 }
 
 /// Lint one source using a precomputed plan.
@@ -307,8 +303,7 @@ fn lint(
     let (mut config, base_dir) = load_config(cli, host, cwd, stderr)?;
     prh_dict::apply_prh_dictionaries(&mut config, host, &base_dir, stderr);
     let loaded_plugins = crate::plugins::load_plugins_detailed(host, &base_dir, &config)?;
-    let plugin_rules = loaded_plugins.active_rules();
-    note_if_no_rules(&config, loaded_plugins.active.len(), stderr);
+    note_if_no_rules(&config, &loaded_plugins, stderr);
     note_unknown_rules(&config, &loaded_plugins.known_ids, stderr);
     // One processor registry for the whole run, shared by every file and the stdin source.
     let registry = Registry::with_builtins();
@@ -321,7 +316,7 @@ fn lint(
 
     // Precompute one plan per distinct extension (plus `None` for stdin) and fingerprint the
     // config once for the whole run.
-    let plans = build_plans(&config, &inputs, &plugin_rules);
+    let plans = build_plans(&config, &inputs, &loaded_plugins)?;
     let config_fp = config_fingerprint(&config).ok();
 
     // Persistent cache: load the on-disk file (best-effort) so a repeat run on unchanged content
@@ -631,8 +626,7 @@ fn fix(
     let (mut config, base_dir) = load_config(cli, host, cwd, stderr)?;
     prh_dict::apply_prh_dictionaries(&mut config, host, &base_dir, stderr);
     let loaded_plugins = crate::plugins::load_plugins_detailed(host, &base_dir, &config)?;
-    let plugin_rules = loaded_plugins.active_rules();
-    note_if_no_rules(&config, loaded_plugins.active.len(), stderr);
+    note_if_no_rules(&config, &loaded_plugins, stderr);
     note_unknown_rules(&config, &loaded_plugins.known_ids, stderr);
     let registry = Registry::with_builtins();
 
@@ -641,7 +635,7 @@ fn fix(
     note_expansion(&inputs.notes, stderr);
 
     // Precompute one plan per distinct extension (plus `None` for stdin).
-    let plans = build_plans(&config, &inputs, &plugin_rules);
+    let plans = build_plans(&config, &inputs, &loaded_plugins)?;
 
     // One morphology registry for the whole fix run, provisioned once — but only when configured AND
     // a JA rule is active for the run's actual inputs (above); a provisioning failure aborts before
@@ -860,8 +854,13 @@ fn rules_cmd(
     let stderr: &mut dyn Write = &mut *streams.stderr;
     // `rules` reports the configured rule set; ja-prh dictionaries affect lint/fix output, not the
     // listing, so they are not loaded here (avoids I/O for a query command).
-    let (config, _base_dir) = load_config(cli, host, cwd, stderr)?;
-    note_unknown_rules(&config, &[], stderr);
+    let (config, base_dir) = load_config(cli, host, cwd, stderr)?;
+    let known_plugin_ids = if config.plugins.is_empty() {
+        Vec::new()
+    } else {
+        crate::plugins::load_plugins_detailed(host, &base_dir, &config)?.known_ids
+    };
+    note_unknown_rules(&config, &known_plugin_ids, stderr);
     match command {
         RulesCommand::List { format } => {
             let infos = rule_infos(&config);
@@ -985,22 +984,22 @@ fn lsp(
     let (mut config, base_dir) = load_config(cli, host, cwd, stderr)?;
     prh_dict::apply_prh_dictionaries(&mut config, host, &base_dir, stderr);
     let loaded_plugins = crate::plugins::load_plugins_detailed(host, &base_dir, &config)?;
-    let plugin_rules = loaded_plugins.active_rules();
-    note_if_no_rules(&config, loaded_plugins.active.len(), stderr);
+    note_if_no_rules(&config, &loaded_plugins, stderr);
     note_unknown_rules(&config, &loaded_plugins.known_ids, stderr);
     // The server may receive Markdown, CSV, or TSV documents, so build a plan for each format
     // and provision morphology if any of them needs a dictionary (same gate as lint/fix).
     let mut plans = PlanMap::new();
-    plans.insert(None, plan_for(&config, None, &plugin_rules));
+    plans.insert(None, plan_for(&config, None, &loaded_plugins)?);
     plans.insert(
         Some("csv".to_string()),
-        plan_for(&config, Some("csv"), &plugin_rules),
+        plan_for(&config, Some("csv"), &loaded_plugins)?,
     );
     plans.insert(
         Some("tsv".to_string()),
-        plan_for(&config, Some("tsv"), &plugin_rules),
+        plan_for(&config, Some("tsv"), &loaded_plugins)?,
     );
     let morphology = build_morphology_registry(host, cwd, &config, &plans)?;
+    let plugin_rules = loaded_plugins.lsp_rules(&config)?;
     let server = tzlint_lsp::LspServer::new_with_plugins(config, morphology, plugin_rules);
     let code = tzlint_lsp::run_streams(server, stdin, stdout);
     Ok(if code == 0 {
@@ -1073,10 +1072,14 @@ fn config_base_dir(config_path: &Path, cwd: &Path) -> PathBuf {
 
 /// Print a one-line note to stderr when the resolved rule set is empty (every built-in rule was
 /// turned off by config), so an empty result is not mistaken for "your text is clean".
-fn note_if_no_rules(config: &Config, active_plugins: usize, stderr: &mut dyn Write) {
+fn note_if_no_rules(
+    config: &Config,
+    loaded_plugins: &crate::plugins::LoadedPlugins,
+    stderr: &mut dyn Write,
+) {
     // A column overlay (`formats.*.columns.*.rules`) can re-enable a rule the base disabled, so
     // check the effective set across base AND overlays — not just the base.
-    if !any_effective_rules_with_plugins(config, active_plugins) {
+    if !any_effective_rules_with_plugins(config, loaded_plugins) {
         let _ = writeln!(
             stderr,
             "note: every built-in rule is disabled by config; the pipeline runs but reports nothing"
@@ -1934,6 +1937,22 @@ mod tests {
                 .any(|l| l.contains("no-hankaku-kana") && l.contains("off")),
             "{out}"
         );
+    }
+
+    #[test]
+    fn rules_list_suppresses_unknown_rule_note_for_configured_plugin() {
+        let wasm = make_plugin_wasm("acme/test", "no foo", "bar");
+        let host = MockHost::new();
+        host.put(
+            "c.json",
+            r#"{"plugins":["rule.wasm"],"rules":{"acme/test": true}}"#,
+        );
+        host.put_bytes("/work/rule.wasm", &wasm);
+        let mut c = rules_list_cli(RuleListFormat::Text);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Clean, "{err}");
+        assert!(!err.contains("unknown rule"), "{err}");
     }
 
     #[test]
@@ -2913,6 +2932,135 @@ mod tests {
         assert_eq!(status, ExitStatus::Clean, "out={out} err={err}");
         assert!(out.contains("0 issue(s) found"), "{out}");
         assert!(!err.contains("unknown rule"), "{err}");
+    }
+
+    #[test]
+    fn plugin_disabled_at_top_level_runs_when_enabled_in_csv_column() {
+        let wasm = make_plugin_wasm("acme/test", "no foo", "bar");
+        let host = MockHost::new();
+        let base_off = all_builtins_off_rules();
+        let config_json = format!(
+            r#"{{
+                "plugins": ["rule.wasm"],
+                "rules": {{ {base_off}, "acme/test": false }},
+                "formats": {{
+                    "csv": {{
+                        "header": true,
+                        "columns": {{
+                            "body": {{
+                                "parse-mode": "plain",
+                                "rules": {{ "acme/test": true }}
+                            }}
+                        }}
+                    }}
+                }}
+            }}"#
+        );
+        let source = "id,body\n1,foo\n";
+        let diagnostics = assert_plugin_csv_lsp_matches_cli(
+            &host,
+            &wasm,
+            &config_json,
+            "file:///tmp/data.csv",
+            source,
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].0, "acme/test");
+        assert_eq!(diagnostics[0].1, 2, "diagnostic should be a warning");
+    }
+
+    #[test]
+    fn plugin_column_overlay_disables_and_overrides_severity() {
+        let wasm = make_plugin_wasm("acme/test", "no foo", "bar");
+        let host = MockHost::new();
+        let base_off = all_builtins_off_rules();
+        let config_json = format!(
+            r#"{{
+                "plugins": ["rule.wasm"],
+                "rules": {{ {base_off}, "acme/test": true }},
+                "formats": {{
+                    "csv": {{
+                        "header": true,
+                        "columns": {{
+                            "title": {{
+                                "parse-mode": "plain",
+                                "rules": {{ "acme/test": false }}
+                            }},
+                            "body": {{
+                                "parse-mode": "plain",
+                                "rules": {{ "acme/test": {{ "severity": "error" }} }}
+                            }}
+                        }}
+                    }}
+                }}
+            }}"#
+        );
+        let source = "title,body\nfoo,foo\n";
+        let diagnostics = assert_plugin_csv_lsp_matches_cli(
+            &host,
+            &wasm,
+            &config_json,
+            "file:///tmp/data.csv",
+            source,
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].0, "acme/test");
+        assert_eq!(
+            diagnostics[0].1, 1,
+            "column severity override should be error"
+        );
+    }
+
+    fn assert_plugin_csv_lsp_matches_cli(
+        host: &MockHost,
+        wasm: &[u8],
+        config_json: &str,
+        uri: &str,
+        source: &str,
+    ) -> Vec<ParityDiagnostic> {
+        host.put("data.csv", source);
+        host.put("c.json", config_json);
+        host.put_bytes("/work/rule.wasm", wasm);
+
+        let mut lint_cli = lint_cli("data.csv", OutputFormat::Json);
+        lint_cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&lint_cli, host);
+        assert_eq!(status, ExitStatus::Findings, "err={err} out={out}");
+        let cli_diags = cli_diagnostics_for_parity(&out);
+
+        let mut lsp_cli = cli(Command::Lsp);
+        lsp_cli.config = Some(PathBuf::from("c.json"));
+        let mut input = Vec::new();
+        for message in [
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {}
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": source}}
+            }),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+        ] {
+            input.extend_from_slice(&tzlint_lsp::encode_frame(&message.to_string()));
+        }
+        let (status, lsp_out, err) = run_capture_stdin(&lsp_cli, host, &input);
+        assert_eq!(status, ExitStatus::Clean, "err={err}");
+        let frames = lsp_frames(lsp_out.as_bytes());
+        let published = frames
+            .iter()
+            .find(|frame| frame["method"] == "textDocument/publishDiagnostics")
+            .expect("publishDiagnostics");
+        let lsp_diags = lsp_diagnostics_for_parity(published);
+        assert_eq!(
+            lsp_diags, cli_diags,
+            "CLI/LSP column plugin diagnostics diverged"
+        );
+        cli_diags
     }
 
     #[test]

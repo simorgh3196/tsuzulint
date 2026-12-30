@@ -4,6 +4,8 @@
 //! time (the source is kept alongside the diagnostics for exactly this). Diagnostics arrive
 //! already in the engine's stable total order, so no re-sorting happens here.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -33,6 +35,26 @@ fn severity_str(severity: Severity) -> &'static str {
     }
 }
 
+/// Neutralize terminal control sequences in untrusted diagnostic text (e.g. plugin messages)
+/// before it is written to a terminal or log line. JSON/SARIF renderers keep strings lossless.
+fn sanitize_terminal_text(text: &str) -> Cow<'_, str> {
+    let needs_escape = text
+        .chars()
+        .any(|ch| matches!(ch, '\u{00}'..='\u{1f}' | '\u{7f}'..='\u{9f}'));
+    if !needs_escape {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\u{00}'..='\u{1f}' | '\u{7f}'..='\u{9f}') {
+            let _ = write!(out, "\\u{{{:x}}}", ch as u32);
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Render `reports` as text: one `path:line:col: severity: message [rule]` line per
 /// diagnostic, then a one-line summary.
 pub fn render_text(writer: &mut dyn Write, reports: &[FileReport]) -> io::Result<()> {
@@ -41,6 +63,7 @@ pub fn render_text(writer: &mut dyn Write, reports: &[FileReport]) -> io::Result
         let index = LineIndex::new(&report.source);
         for diagnostic in &report.diagnostics {
             let (line, column) = index.position(&report.source, diagnostic.span.start);
+            let message = sanitize_terminal_text(&diagnostic.message);
             writeln!(
                 writer,
                 "{}:{}:{}: {}: {} [{}]",
@@ -48,7 +71,7 @@ pub fn render_text(writer: &mut dyn Write, reports: &[FileReport]) -> io::Result
                 line,
                 column,
                 severity_str(diagnostic.severity),
-                diagnostic.message,
+                message,
                 diagnostic.rule_id,
             )?;
             total_issues += 1;
@@ -342,6 +365,25 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("1 file(s) checked, 1 issue(s) found"), "{out}");
+    }
+
+    #[test]
+    fn render_text_neutralizes_terminal_control_sequences() {
+        let diag = Diagnostic::new(
+            "acme/evil",
+            Severity::Warning,
+            Span::new(0, 1),
+            "\u{1b}[31mfake\u{1b}[0m\r\n\u{9b}2J",
+        );
+        let out = render_text_string(&[report("doc.md", "x", vec![diag])]);
+        assert!(
+            !out.contains('\u{1b}') && !out.contains('\r') && !out.contains('\u{9b}'),
+            "control sequences must be neutralized: {out:?}"
+        );
+        assert!(
+            out.contains("\\u{1b}[31mfake\\u{1b}[0m\\u{d}\\u{a}\\u{9b}2J"),
+            "{out:?}"
+        );
     }
 
     #[test]
