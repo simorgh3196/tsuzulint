@@ -185,6 +185,16 @@ impl RawConfig {
                     delimiter,
                 });
             }
+            // Reject delimiters that collide with CSV/TSV quoting, line endings, or the internal
+            // NUL sentinel.
+            if let Some(delimiter) = raw.delimiter
+                && matches!(delimiter, '\n' | '\r' | '"' | '\0')
+            {
+                return Err(ConfigError::InvalidDelimiter {
+                    format: fmt_id,
+                    delimiter,
+                });
+            }
             let mut columns = Vec::new();
             for (key, raw_col) in raw.columns {
                 let selector = match key.parse::<u32>() {
@@ -757,6 +767,25 @@ mod formats_parsing {
             matches!(err, ConfigError::NonAsciiDelimiter { ref format, delimiter } if format == "csv" && delimiter == '；'),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn colliding_delimiters_are_rejected() {
+        for expected in ['\n', '\r', '"', '\0'] {
+            let delimiter = serde_json::to_string(&expected).unwrap();
+            let json = format!(
+                r#"{{ "formats": {{ "csv": {{ "header": true, "delimiter": {delimiter}, "columns": {{ "1": {{}} }} }} }} }}"#
+            );
+            let err = parse(&json).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidDelimiter { ref format, delimiter }
+                        if format == "csv" && delimiter == expected
+                ),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

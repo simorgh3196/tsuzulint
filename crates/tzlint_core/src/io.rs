@@ -229,7 +229,14 @@ mod native {
             // If `path` is a symlink, the final `rename` replaces the link with a regular
             // file (standard atomic-write semantics); it does not write through to the link
             // target.
+            // Preserve an existing file's permissions across the temp-file swap (Unix).
+            #[cfg(unix)]
+            let existing_permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
             let mut tmp = TempFile::create(path)?;
+            #[cfg(unix)]
+            if let Some(permissions) = existing_permissions {
+                tmp.set_permissions(permissions)?;
+            }
             tmp.write_all_synced(contents)?; // on error the guard removes the temp on drop
             tmp.commit(path)?; // rename over the target (atomic on POSIX)
             fsync_parent(path);
@@ -319,6 +326,16 @@ mod native {
             Err(IoError::Other(
                 "could not create a unique temporary file".to_string(),
             ))
+        }
+
+        #[cfg(unix)]
+        fn set_permissions(&self, permissions: std::fs::Permissions) -> Result<(), IoError> {
+            let file = self
+                .file
+                .as_ref()
+                .ok_or_else(|| IoError::Other("temporary file already committed".to_string()))?;
+            file.set_permissions(permissions)?;
+            Ok(())
         }
 
         fn write_all_synced(&mut self, contents: &[u8]) -> Result<(), IoError> {
@@ -638,6 +655,23 @@ mod native {
                 host.read_to_string(&path, 4),
                 Err(IoError::TooLarge { limit: 4 })
             ));
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn write_atomic_preserves_existing_file_permissions() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = temp_dir();
+            let path = dir.join("script.sh");
+            let host = NativeHost;
+            host.write_atomic(&path, b"old").unwrap();
+            let perms = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(&path, perms).unwrap();
+            host.write_atomic(&path, b"new").unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "existing file mode must be preserved");
+            assert_eq!(host.read_to_string(&path, MAX_FILE).unwrap(), "new");
             std::fs::remove_dir_all(&dir).ok();
         }
 

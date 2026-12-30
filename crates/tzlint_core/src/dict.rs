@@ -147,13 +147,15 @@ pub fn provision_dictionary_from_url(
     url: &str,
     pinned_hash: &[u8; 32],
 ) -> Result<Vec<u8>, DictError> {
+    // Guard the URL *before* any cache or network access, so a forbidden URL is rejected even
+    // when the pinned dictionary is already cached.
+    let validated = validate_dictionary_url(url)?;
     let cache_path = cache_dir.join(cache_file_name(pinned_hash));
     if let Some(hit) = try_cache_hit(host, &cache_path, pinned_hash)? {
         return Ok(hit);
     }
 
-    // Guard the URL *before* any network access, then fetch through the single egress boundary.
-    let validated = validate_dictionary_url(url)?;
+    // Fetch through the single egress boundary.
     let compressed = host.fetch(validated.as_str(), MAX_DICT)?;
     verify_decompress_and_cache(host, cache_dir, &cache_path, &compressed, pinned_hash)
 }
@@ -490,6 +492,26 @@ mod tests {
         assert_eq!(second, PAYLOAD.as_bytes());
         assert_eq!(host.fetches.get(), 1, "a cache hit must not fetch");
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn provision_from_url_rejects_an_unsafe_url_even_when_pinned_cache_exists() {
+        let dir = temp_dir();
+        let cache_dir = dir.join("cache");
+        let pinned = pin_of(FIXTURE);
+        let host = FetchHost::serving(FIXTURE);
+
+        // Prime the cache with a verified hit so the cache path would otherwise return early.
+        provision_dictionary_from_url(&host, &cache_dir, SOURCE_URL, &pinned).unwrap();
+        assert_eq!(host.fetches.get(), 1);
+
+        // Even with the pin cached, a forbidden URL must be rejected before the cache lookup.
+        let err =
+            provision_dictionary_from_url(&host, &cache_dir, "https://127.0.0.1/d.zst", &pinned)
+                .unwrap_err();
+        assert!(matches!(err, DictError::InvalidUrl(_)));
+        assert_eq!(host.fetches.get(), 1, "cached rejection must not fetch");
         std::fs::remove_dir_all(&dir).ok();
     }
 
