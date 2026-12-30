@@ -33,11 +33,13 @@ impl std::error::Error for ParseError {}
 /// every [`Span`] is a byte offset into it (so spans match what the user sees). The root of
 /// the tree is always [`NodeId(0)`](NodeId), a `Root` node spanning the whole document.
 pub fn parse(source: &str) -> Result<Ast, ParseError> {
+    // Span offsets are u32, so the source must fit in `MAX_SOURCE_LEN`. Check the original
+    // source length *before* BOM stripping so a BOM-prefixed `&str` over the limit is rejected
+    // rather than silently accepted (the BOM rebase could otherwise saturate downstream).
+    // Reject oversize input rather than silently truncating offsets. (A smaller MAX_FILE cap
+    // arrives with the io layer.)
+    check_source_len(source.len())?;
     let text = source.strip_prefix('\u{feff}').unwrap_or(source);
-    // Span offsets are u32, so the source must fit in `MAX_SOURCE_LEN`. Reject oversize
-    // input rather than silently truncating offsets. (A smaller MAX_FILE cap arrives with
-    // the io layer.)
-    check_source_len(text.len())?;
     // markdown-rs's `to_mdast` recurses on block-container nesting and *aborts* (stack
     // overflow, which is uncatchable) on pathological input — e.g. `"> ".repeat(5000)`
     // (~10 KB) or an indent-nested list — so a byte-size cap alone would not catch it.

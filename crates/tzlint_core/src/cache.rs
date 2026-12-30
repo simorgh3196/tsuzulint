@@ -18,11 +18,11 @@
 //! a version bump that does not alter linting never needlessly invalidates the cache. Bump the
 //! relevant const whenever the corresponding behavior changes (see each const's doc).
 //!
-//! **Scope:** only the in-memory cache exists; persistence is deferred to the CLI (M1g),
-//! where a `Cache` trait would gain a native-only `Host`-backed implementation keyed by
-//! [`CacheKey::to_hex`], stamping the version blob per entry and discarding on mismatch so an
-//! upgraded binary can never serve a stale on-disk hit. Keeping the cache in-memory-only means a
-//! stale result cannot outlive the process.
+//! **Scope:** [`DocumentCache`] is bounded, process-local, and can be persisted between runs
+//! through the [`Host`] abstraction ([`DocumentCache::load`]/[`DocumentCache::save`]) keyed by
+//! [`CacheKey::to_hex`]. Entries are content-/config-/version-addressed, and the version blob
+//! and behavior constants below turn over when behavior changes, so an upgraded binary never
+//! serves a stale on-disk hit.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -46,7 +46,7 @@ const PARSER_VERSION: &str = "markdown@1.0";
 const AST_TRANSFORM_VERSION: &str = "v1";
 /// Engine traversal/dispatch and the diagnostic sort order. Bump on any change to
 /// `Engine::lint`'s walk or its `(span.start, span.end, rule_id, message)` ordering.
-const ENGINE_BEHAVIOR_VERSION: &str = "v1";
+const ENGINE_BEHAVIOR_VERSION: &str = "v2";
 /// The frozen `AstCoreV1` ABI tag.
 const ASTCORE_VERSION: &str = "v1";
 

@@ -471,9 +471,17 @@ impl MorphologyBuilder {
         });
     }
 
-    /// Finish into a [`MorphologyV1`].
+    /// Finish into a [`MorphologyV1`], guaranteeing tokens are in `(node, surface.start)` order
+    /// so [`ArchivedMorphologyV1::tokens_of`]'s binary search is valid even if a provider pushed
+    /// tokens out of node order. Already-sorted input is left untouched (zero swaps/allocations).
     #[must_use]
-    pub fn finish(self) -> MorphologyV1 {
+    pub fn finish(mut self) -> MorphologyV1 {
+        if !self
+            .tokens
+            .is_sorted_by_key(|t| (t.node.0, t.surface.start))
+        {
+            self.tokens.sort_by_key(|t| (t.node.0, t.surface.start));
+        }
         MorphologyV1 {
             interface_version: MORPHOLOGY_INTERFACE_VERSION,
             tokens: self.tokens,
@@ -965,6 +973,53 @@ mod tests {
     fn checked_access_rejects_garbage() {
         let garbage = [0xFFu8; 12];
         assert!(access_morphology(&garbage).is_err());
+    }
+
+    #[test]
+    fn finish_sorts_out_of_order_tokens_by_node_and_surface() {
+        let mut b = MorphologyBuilder::new();
+        for (node, surface) in [
+            (NodeId(5), Span::new(10, 11)),
+            (NodeId(1), Span::new(0, 1)),
+            (NodeId(5), Span::new(2, 3)),
+            (NodeId(2), Span::new(5, 6)),
+        ] {
+            b.push_token(
+                TokenAttrs {
+                    node,
+                    surface,
+                    lang: Lang::JA,
+                    tagset: Tagset::NONE,
+                    flags: 0,
+                },
+                None,
+                None,
+                &[],
+            );
+        }
+        let bytes = to_archive_morphology(&b.finish()).unwrap();
+        let archived = access_morphology(&bytes).unwrap();
+
+        let one: Vec<_> = archived
+            .tokens_of(NodeId(1))
+            .map(|t| (t.node(), t.surface()))
+            .collect();
+        assert_eq!(one, vec![(NodeId(1), Span::new(0, 1))]);
+
+        let two: Vec<_> = archived
+            .tokens_of(NodeId(2))
+            .map(|t| (t.node(), t.surface()))
+            .collect();
+        assert_eq!(two, vec![(NodeId(2), Span::new(5, 6))]);
+
+        let five: Vec<_> = archived
+            .tokens_of(NodeId(5))
+            .map(|t| (t.node(), t.surface()))
+            .collect();
+        assert_eq!(
+            five,
+            vec![(NodeId(5), Span::new(2, 3)), (NodeId(5), Span::new(10, 11)),]
+        );
     }
 
     #[test]

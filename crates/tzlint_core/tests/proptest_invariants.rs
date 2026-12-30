@@ -313,15 +313,30 @@ proptest! {
 
     #[test]
     fn ssrf_ipv4_ipv6_transition_forms_consistent((v4, url) in (v4_strategy(), url_string())) {
+        let [a, b, c, d] = v4.octets();
+        let hi = (u16::from(a) << 8) | u16::from(b);
+        let lo = (u16::from(c) << 8) | u16::from(d);
+        // Teredo (2001:0000::/32) is blocked as a whole prefix, with the embedded IPv4 in either
+        // the server position (segs[2..=3]) or the client position (segs[6..=7], XOR 0xffff).
+        let teredo_forms = [
+            Ipv6Addr::new(0x2001, 0x0000, hi, lo, 0, 0, 0x0808, 0x0808),
+            Ipv6Addr::new(0x2001, 0x0000, 0x0808, 0x0808, 0, 0, hi ^ 0xffff, lo ^ 0xffff),
+        ];
+        for form in teredo_forms {
+            prop_assert!(
+                is_blocked_ip(IpAddr::V6(form)),
+                "Teredo transition form {} must always be blocked",
+                form
+            );
+        }
         if is_blocked_ip(IpAddr::V4(v4)) {
-            let [a, b, c, d] = v4.octets();
-            let hi = (u16::from(a) << 8) | u16::from(b);
-            let lo = (u16::from(c) << 8) | u16::from(d);
             let forms = [
                 // IPv4-mapped ::ffff:a.b.c.d
                 Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, hi, lo),
                 // IPv4-compatible ::a.b.c.d
                 Ipv6Addr::new(0, 0, 0, 0, 0, 0, hi, lo),
+                // IPv4-translated ::ffff:0:a.b.c.d
+                Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, hi, lo),
                 // NAT64 well-known prefix 64:ff9b::a.b.c.d
                 Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, hi, lo),
                 // 6to4 2002:aabb:ccdd::1
