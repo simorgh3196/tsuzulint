@@ -5,17 +5,20 @@
 //! stays free of `wasmtime`. Plugin bytes are read exclusively through `Host::read_bytes` with
 //! [`MAX_PLUGIN_BYTES`], verified against an optional BLAKE3 pin, then compiled once and shared
 //! behind an `Arc` across plans/workers.
+//!
+//! A configured `.wasm` module is a **plugin pack** carrying `1..=N` rules. For any rule-settings
+//! map (the base config or a CSV/TSV column overlay), all active rules of one pack are resolved
+//! into a single [`WasmPluginPack`] adapter, so the core invokes the guest **once** per
+//! document/cell for the whole pack. A pack with zero active rules is skipped completely.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-use std::collections::BTreeMap;
 
 use tzlint_ast::morphology::Lang;
 use tzlint_core::{Config, Host, MAX_PLUGIN_BYTES, PluginRule, RuleSetting};
 use tzlint_pdk::{Diagnostic, RuleId, RuleMeta, Severity};
-use tzlint_plugin_host::CompiledPlugin;
+use tzlint_plugin_host::{ActiveRuleConfig, CompiledPlugin, WireSeverity};
 
 /// Lowercase hex encoding of a digest / fingerprint.
 pub fn hex_digest(bytes: &[u8]) -> String {
@@ -27,42 +30,31 @@ pub fn hex_digest(bytes: &[u8]) -> String {
     out
 }
 
-/// A compiled plugin adapted to the core's [`PluginRule`] seam.
-///
-/// Carries the resolved [`RuleMeta`] (including any configured severity override), the serialized
-/// per-rule options JSON passed as the `rule-options` interface, and the BLAKE3 content hash of
-/// the `.wasm` module (the cache-invalidation fingerprint).
-pub struct WasmPluginRule {
-    plugin: Arc<CompiledPlugin>,
-    meta: RuleMeta,
-    options_json: Option<String>,
-    blake3_hash: [u8; 32],
-    severity_override: Option<Severity>,
-}
-
-impl WasmPluginRule {
-    /// Wrap an already-compiled shared plugin. Used for per-column adapters so column overlays
-    /// re-wrap the same compiled module cheaply instead of recompiling WASM.
-    fn from_shared(
-        plugin: Arc<CompiledPlugin>,
-        meta: RuleMeta,
-        options_json: Option<String>,
-        blake3_hash: [u8; 32],
-        severity_override: Option<Severity>,
-    ) -> Self {
-        WasmPluginRule {
-            plugin,
-            meta,
-            options_json,
-            blake3_hash,
-            severity_override,
-        }
+/// The wire severity corresponding to a PDK [`Severity`].
+fn to_wire_severity(severity: Severity) -> WireSeverity {
+    match severity {
+        Severity::Error => WireSeverity::Error,
+        Severity::Warning => WireSeverity::Warning,
+        Severity::Info => WireSeverity::Info,
+        Severity::Hint => WireSeverity::Hint,
     }
 }
 
-impl PluginRule for WasmPluginRule {
-    fn meta(&self) -> &RuleMeta {
-        &self.meta
+/// A compiled multi-rule plugin pack resolved to the rules active for one dispatch context.
+///
+/// Carries the effective [`RuleMeta`]s (including any configured severity overrides), the
+/// serialized per-rule run configuration passed as the `run-config` interface, and the BLAKE3
+/// content hash of the `.wasm` module (the cache-invalidation fingerprint).
+pub struct WasmPluginPack {
+    plugin: Arc<CompiledPlugin>,
+    metas: Vec<RuleMeta>,
+    active_configs: Vec<ActiveRuleConfig>,
+    blake3_hash: [u8; 32],
+}
+
+impl PluginRule for WasmPluginPack {
+    fn metas(&self) -> &[RuleMeta] {
+        &self.metas
     }
 
     fn lint_archive(
@@ -70,20 +62,9 @@ impl PluginRule for WasmPluginRule {
         ast_archive: &[u8],
         morphology_archive: Option<&[u8]>,
     ) -> Result<Vec<Diagnostic>, String> {
-        let mut diagnostics = self
-            .plugin
-            .lint(
-                ast_archive,
-                morphology_archive,
-                self.options_json.as_deref(),
-            )
-            .map_err(|error| error.to_string())?;
-        if let Some(severity) = self.severity_override {
-            for diagnostic in &mut diagnostics {
-                diagnostic.severity = severity;
-            }
-        }
-        Ok(diagnostics)
+        self.plugin
+            .lint(ast_archive, morphology_archive, &self.active_configs)
+            .map_err(|error| error.to_string())
     }
 
     fn fingerprint(&self) -> &[u8] {
@@ -91,95 +72,123 @@ impl PluginRule for WasmPluginRule {
     }
 }
 
-/// One plugin successfully loaded and enabled under the current config.
-#[allow(dead_code)]
-pub struct LoadedPlugin {
-    /// The plugin's rule id (as declared in its metadata).
-    pub rule_id: RuleId,
-    /// BLAKE3 digest of the `.wasm` bytes (used as the cache rule-version contribution).
-    pub blake3_hash: [u8; 32],
-    /// The plugin adapter ready to attach to a [`tzlint_core::RegionRules`].
-    pub rule: Arc<dyn PluginRule>,
-}
-
-impl LoadedPlugin {
-    /// The hex BLAKE3 digest for cache-key rule versions.
-    #[must_use]
-    #[allow(dead_code)]
-    pub fn version_hex(&self) -> String {
-        hex_digest(self.blake3_hash.as_slice())
-    }
+/// One validated rule declared by a compiled plugin pack.
+#[derive(Debug, Clone)]
+pub(crate) struct PluginRuleEntrySource {
+    /// Static rule metadata (original default severity / languages / node kinds).
+    pub(crate) rule_meta: RuleMeta,
+    /// Whether the rule runs when configuration does not explicitly mention it.
+    pub(crate) default_enabled: bool,
+    /// Human-readable description from plugin metadata (untrusted).
+    pub(crate) description: String,
+    /// Plugin version string from plugin metadata (untrusted).
+    pub(crate) plugin_version: String,
 }
 
 /// A compiled plugin source shared by the base and per-column adapters.
 struct PluginSource {
-    rule_id: RuleId,
-    blake3_hash: [u8; 32],
     compiled: Arc<CompiledPlugin>,
-    meta: RuleMeta,
+    blake3_hash: [u8; 32],
+    rules: Vec<PluginRuleEntrySource>,
 }
 
 impl PluginSource {
-    fn is_active(&self, setting: Option<&RuleSetting>, lang: Option<Lang>) -> bool {
-        !matches!(setting, Some(RuleSetting::Off)) && self.meta.applies_to(lang)
-    }
-
-    fn options_json_for(&self, setting: Option<&RuleSetting>) -> Result<Option<String>, String> {
-        match setting {
-            Some(RuleSetting::On { options, .. }) if !options.is_null() => {
-                serde_json::to_string(options)
-                    .map(Some)
-                    .map_err(|error| format!("plugin '{}' options: {error}", self.rule_id))
+    /// Resolve all active rules of this pack into one adapter for `(rules, lang)`, or `None` when
+    /// zero rules are active (so WASM is never invoked for an inactive pack).
+    fn resolve_pack(
+        &self,
+        rules: &BTreeMap<RuleId, RuleSetting>,
+        lang: Option<Lang>,
+    ) -> Result<Option<WasmPluginPack>, String> {
+        let mut metas = Vec::new();
+        let mut active_configs = Vec::new();
+        for rule in &self.rules {
+            let setting = rules.get(&rule.rule_meta.id);
+            if !is_rule_active(rule, setting, lang) {
+                continue;
             }
-            _ => Ok(None),
+            let severity_override = match setting {
+                Some(RuleSetting::On { severity, .. }) => *severity,
+                _ => None,
+            };
+            let options_json = match setting {
+                Some(RuleSetting::On { options, .. }) if !options.is_null() => {
+                    Some(serde_json::to_string(options).map_err(|error| {
+                        format!("plugin '{}' options: {error}", rule.rule_meta.id.as_str())
+                    })?)
+                }
+                _ => None,
+            };
+            let effective_severity = severity_override.unwrap_or(rule.rule_meta.default_severity);
+            let mut meta = rule.rule_meta.clone();
+            meta.default_severity = effective_severity;
+            active_configs.push(ActiveRuleConfig {
+                rule_id: meta.id.as_str().to_string(),
+                severity: to_wire_severity(effective_severity),
+                options_json,
+            });
+            metas.push(meta);
         }
-    }
-
-    fn adapter_for(&self, setting: Option<&RuleSetting>) -> Result<Arc<dyn PluginRule>, String> {
-        let severity_override = match setting {
-            Some(RuleSetting::On { severity, .. }) => *severity,
-            _ => None,
-        };
-        let options_json = self.options_json_for(setting)?;
-        let mut meta = self.meta.clone();
-        if let Some(severity) = severity_override {
-            meta.default_severity = severity;
+        if metas.is_empty() {
+            return Ok(None);
         }
-        Ok(Arc::new(WasmPluginRule::from_shared(
-            Arc::clone(&self.compiled),
-            meta,
-            options_json,
-            self.blake3_hash,
-            severity_override,
-        )))
+        Ok(Some(WasmPluginPack {
+            plugin: Arc::clone(&self.compiled),
+            metas,
+            active_configs,
+            blake3_hash: self.blake3_hash,
+        }))
     }
 }
 
-/// The detailed load result: active plugins to attach plus every plugin rule id discovered (even
-/// ones disabled by `config.rules`), so unknown-rule warnings do not flag configured plugins.
+/// Rule activation under explicit `(setting, language)`:
+/// - `Off` disables,
+/// - `On` enables even opt-in (`default_enabled == false`) rules when language-applicable,
+/// - absent uses the rule's metadata default + language applicability.
+fn is_rule_active(
+    rule: &PluginRuleEntrySource,
+    setting: Option<&RuleSetting>,
+    lang: Option<Lang>,
+) -> bool {
+    match setting {
+        Some(RuleSetting::Off) => false,
+        Some(RuleSetting::On { .. }) => rule.rule_meta.applies_to(lang),
+        None => rule.default_enabled && rule.rule_meta.applies_to(lang),
+    }
+}
+
+/// The detailed load result: every compiled/validated configured plugin plus every discovered
+/// rule id, so unknown-rule warnings do not flag configured plugin rules.
 pub(crate) struct LoadedPlugins {
-    /// Every compiled/validated configured plugin, including top-level-disabled ones that a
+    /// Every compiled/validated configured plugin, including top-level-disabled rules that a
     /// column overlay can re-enable.
     sources: Vec<PluginSource>,
-    /// Plugins active under the top-level `config.rules` (used for the base plan).
-    pub(crate) active: Vec<LoadedPlugin>,
     pub(crate) known_ids: Vec<String>,
 }
 
 impl LoadedPlugins {
-    /// Whether any configured plugin is active under `rules` for `lang`.
+    /// Iterate every rule declared by every configured plugin pack.
+    pub(crate) fn rule_entries(&self) -> impl Iterator<Item = &PluginRuleEntrySource> {
+        self.sources.iter().flat_map(|source| source.rules.iter())
+    }
+
+    /// Whether any configured plugin rule is active under `rules` for `lang`.
     pub(crate) fn has_active(
         &self,
         rules: &BTreeMap<RuleId, RuleSetting>,
         lang: Option<Lang>,
     ) -> bool {
-        self.sources
-            .iter()
-            .any(|source| source.is_active(rules.get(&source.rule_id), lang))
+        self.sources.iter().any(|source| {
+            source
+                .rules
+                .iter()
+                .any(|rule| is_rule_active(rule, rules.get(&rule.rule_meta.id), lang))
+        })
     }
 
     /// Resolve active plugin adapters for a rule-settings map (e.g. a base map or a column
-    /// overlay merged over it). Reuses the shared compiled plugin; no WASM recompilation.
+    /// overlay merged over it). One adapter per plugin pack with at least one active rule;
+    /// reuses the shared compiled plugin without recompiling WASM.
     pub(crate) fn rules_for_settings(
         &self,
         rules: &BTreeMap<RuleId, RuleSetting>,
@@ -187,25 +196,24 @@ impl LoadedPlugins {
     ) -> Result<Vec<Arc<dyn PluginRule>>, String> {
         let mut out = Vec::new();
         for source in &self.sources {
-            let setting = rules.get(&source.rule_id);
-            if source.is_active(setting, lang) {
-                out.push(source.adapter_for(setting)?);
+            if let Some(pack) = source.resolve_pack(rules, lang)? {
+                out.push(Arc::new(pack) as Arc<dyn PluginRule>);
             }
         }
         Ok(out)
     }
 
-    /// `(plugin rule id, BLAKE3 hex)` pairs for every configured plugin, for the cache key.
+    /// `(plugin rule id, BLAKE3 hex)` pairs for every rule of every configured plugin pack, for
+    /// the cache key.
     pub(crate) fn plugin_versions(&self) -> Vec<(String, String)> {
-        self.sources
-            .iter()
-            .map(|source| {
-                (
-                    source.rule_id.as_str().to_string(),
-                    hex_digest(&source.blake3_hash),
-                )
-            })
-            .collect()
+        let mut out = Vec::new();
+        for source in &self.sources {
+            let digest = hex_digest(&source.blake3_hash);
+            for rule in &source.rules {
+                out.push((rule.rule_meta.id.as_str().to_string(), digest.clone()));
+            }
+        }
+        out
     }
 }
 
@@ -219,12 +227,11 @@ fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
     }
 }
 
-/// Load every configured plugin that is enabled and applicable under `config`.
+/// Load every configured plugin, returning all plugins active under `config`'s base rule map.
 ///
 /// Reads each `.wasm` through `host.read_bytes` (bounded by [`MAX_PLUGIN_BYTES`]), verifies an
-/// optional BLAKE3 pin, compiles it, and checks for duplicate / built-in-colliding rule ids.
-/// Disabled (`rules.<id>: false`) or language-inapplicable plugins are loaded for their metadata
-/// (so their ids are known) but not included in the returned active list.
+/// optional BLAKE3 pin, compiles it, and validates every declared rule id (non-empty, unique
+/// within and across packs, and not colliding with a built-in rule id).
 ///
 /// # Errors
 ///
@@ -235,29 +242,24 @@ pub fn load_plugins(
     host: &dyn Host,
     base_dir: &Path,
     config: &Config,
-) -> Result<Vec<LoadedPlugin>, String> {
-    Ok(load_plugins_detailed(host, base_dir, config)?.active)
+) -> Result<Vec<Arc<dyn PluginRule>>, String> {
+    let loaded = load_plugins_detailed(host, base_dir, config)?;
+    loaded.rules_for_settings(&config.rules, config.document_lang())
 }
 
-/// Detailed variant of [`load_plugins`] that also returns every discovered plugin rule id.
+/// Detailed variant of [`load_plugins`] that also exposes metadata for every discovered rule.
 pub(crate) fn load_plugins_detailed(
     host: &dyn Host,
     base_dir: &Path,
     config: &Config,
 ) -> Result<LoadedPlugins, String> {
     let mut sources = Vec::new();
-    let mut active = Vec::new();
     let mut known_ids = Vec::new();
     if config.plugins.is_empty() {
-        return Ok(LoadedPlugins {
-            sources,
-            active,
-            known_ids,
-        });
+        return Ok(LoadedPlugins { sources, known_ids });
     }
 
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let doc_lang = config.document_lang();
 
     for entry in &config.plugins {
         let resolved = resolve_path(base_dir, &entry.path);
@@ -278,47 +280,41 @@ pub(crate) fn load_plugins_detailed(
 
         let compiled = CompiledPlugin::from_bytes(&wasm_bytes)
             .map_err(|error| format!("plugin '{}': {error}", entry.path))?;
-        let meta = compiled.metadata().to_rule_meta();
-        let rule_id = meta.id.clone();
-        if rule_id.as_str().trim().is_empty() {
-            return Err(format!("plugin '{}' has an empty rule id", entry.path));
-        }
-        let canonical = tzlint_rules::resolve_rule_id(rule_id.as_str());
-        if tzlint_rules::RULE_IDS.contains(&canonical) {
-            return Err(format!(
-                "plugin '{}' declares rule id `{rule_id}`, which collides with a built-in rule",
-                entry.path
-            ));
-        }
-        if !seen_ids.insert(rule_id.as_str().to_string()) {
-            return Err(format!(
-                "plugin '{}' declares duplicate plugin rule id `{rule_id}`",
-                entry.path
-            ));
-        }
-        known_ids.push(rule_id.as_str().to_string());
-
-        let source = PluginSource {
-            rule_id,
-            blake3_hash: hash,
-            compiled: Arc::new(compiled),
-            meta,
-        };
-        let setting = config.rules.get(&source.rule_id);
-        if source.is_active(setting, doc_lang) {
-            let rule = source.adapter_for(setting)?;
-            active.push(LoadedPlugin {
-                rule_id: source.rule_id.clone(),
-                blake3_hash: hash,
-                rule,
+        let metadata = compiled.metadata();
+        let plugin_version = metadata.plugin_version.clone();
+        let mut rules = Vec::with_capacity(metadata.rules.len());
+        for rule_metadata in &metadata.rules {
+            let rule_id = &rule_metadata.rule_id;
+            if rule_id.as_str().trim().is_empty() {
+                return Err(format!("plugin '{}' has an empty rule id", entry.path));
+            }
+            let canonical = tzlint_rules::resolve_rule_id(rule_id.as_str());
+            if tzlint_rules::RULE_IDS.contains(&canonical) {
+                return Err(format!(
+                    "plugin '{}' declares rule id `{rule_id}`, which collides with a built-in rule",
+                    entry.path
+                ));
+            }
+            if !seen_ids.insert(rule_id.as_str().to_string()) {
+                return Err(format!(
+                    "plugin '{}' declares duplicate plugin rule id `{rule_id}`",
+                    entry.path
+                ));
+            }
+            known_ids.push(rule_id.as_str().to_string());
+            rules.push(PluginRuleEntrySource {
+                rule_meta: rule_metadata.to_rule_meta(),
+                default_enabled: rule_metadata.default_enabled,
+                description: rule_metadata.description.clone(),
+                plugin_version: plugin_version.clone(),
             });
         }
-        sources.push(source);
+        sources.push(PluginSource {
+            compiled: Arc::new(compiled),
+            blake3_hash: hash,
+            rules,
+        });
     }
 
-    Ok(LoadedPlugins {
-        sources,
-        active,
-        known_ids,
-    })
+    Ok(LoadedPlugins { sources, known_ids })
 }

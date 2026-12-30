@@ -35,6 +35,9 @@ const RULE_DESCRIPTION: &str = "Reports `FIXME` occurrences with a `FIXED` repla
 const MESSAGE: &str = "forbidden word `FIXME`; use `FIXED`";
 const TRIPLE_BANG_RULE_ID: &str = "conformance/no-triple-bang";
 const TRIPLE_BANG_DESCRIPTION: &str = "Reports `!!!` occurrences with a `!` replacement.";
+const TRIPLE_BANG_MESSAGE: &str = "triple exclamation mark `!!!`; use `!`";
+const TRIPLE_BANG_PATTERN: &str = "!!!";
+const TRIPLE_BANG_REPLACEMENT: &str = "!";
 
 /// Canonical Markdown document for metadata, diagnostics, and golden wire vectors.
 const DOCUMENT: &str = "# Heading\n\nFirst FIXME and second FIXME.\n";
@@ -42,6 +45,9 @@ const DOCUMENT: &str = "# Heading\n\nFirst FIXME and second FIXME.\n";
 /// Multi-byte UTF-8 document for native-vs-plugin dispatch parity.
 const PARITY_DOCUMENT: &str = "# 見出し\n\n日本語の FIXME と二つ目の FIXME です。\n";
 const PARITY_FIXED: &str = "# 見出し\n\n日本語の FIXED と二つ目の FIXED です。\n";
+const MULTI_RULE_PARITY_DOCUMENT: &str =
+    "# 見出し\n\n日本語の FIXME と !!! と二つ目の FIXME です。\n";
+const MULTI_RULE_PARITY_FIXED: &str = "# 見出し\n\n日本語の FIXED と ! と二つ目の FIXED です。\n";
 
 const FORBIDDEN: &str = "FIXME";
 const REPLACEMENT: &str = "FIXED";
@@ -166,28 +172,71 @@ impl Rule for NativeNoForbiddenWord {
     }
 }
 
+struct NativeNoTripleBang {
+    meta: RuleMeta,
+}
+
+impl NativeNoTripleBang {
+    fn new() -> Self {
+        Self {
+            meta: RuleMeta::new(TRIPLE_BANG_RULE_ID, Severity::Warning, vec![NodeKind::TEXT]),
+        }
+    }
+}
+
+impl Rule for NativeNoTripleBang {
+    fn meta(&self) -> &RuleMeta {
+        &self.meta
+    }
+
+    fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
+        let node_span = node.span();
+        for (offset, matched) in node.text().match_indices(TRIPLE_BANG_PATTERN) {
+            let start = node_span.start + u32::try_from(offset).unwrap();
+            let end = start + u32::try_from(matched.len()).unwrap();
+            let span = Span::new(start, end);
+            cx.report_with_fixes(
+                span,
+                TRIPLE_BANG_MESSAGE,
+                [Fix::replace(span, TRIPLE_BANG_REPLACEMENT)],
+            );
+        }
+    }
+}
+
 struct ConformancePluginRule {
     plugin: CompiledPlugin,
-    meta: RuleMeta,
+    metas: Vec<RuleMeta>,
+    active_rules: Vec<ActiveRuleConfig>,
 }
 
 impl ConformancePluginRule {
     fn new(plugin: &CompiledPlugin) -> Self {
-        let meta = plugin
-            .metadata()
-            .rule(RULE_ID)
-            .expect("conformance pack must declare the forbidden-word rule")
-            .to_rule_meta();
+        Self::with_active(plugin, active_forbidden_word())
+    }
+
+    fn with_active(plugin: &CompiledPlugin, active_rules: Vec<ActiveRuleConfig>) -> Self {
+        let metadata = plugin.metadata();
+        let metas = active_rules
+            .iter()
+            .map(|config| {
+                metadata
+                    .rule(&config.rule_id)
+                    .expect("conformance pack must declare every active rule")
+                    .to_rule_meta()
+            })
+            .collect();
         Self {
             plugin: plugin.clone(),
-            meta,
+            metas,
+            active_rules,
         }
     }
 }
 
 impl PluginRule for ConformancePluginRule {
-    fn meta(&self) -> &RuleMeta {
-        &self.meta
+    fn metas(&self) -> &[RuleMeta] {
+        &self.metas
     }
 
     fn lint_archive(
@@ -196,7 +245,7 @@ impl PluginRule for ConformancePluginRule {
         morphology_archive: Option<&[u8]>,
     ) -> Result<Vec<Diagnostic>, String> {
         self.plugin
-            .lint(ast_archive, morphology_archive, &active_forbidden_word())
+            .lint(ast_archive, morphology_archive, &self.active_rules)
             .map_err(|error| error.to_string())
     }
 }
@@ -330,6 +379,77 @@ fn native_vs_plugin_dispatch_parity_with_utf8_spans() {
     );
     assert_eq!(plugin_fixed, native_fixed);
     assert_eq!(native_fixed, PARITY_FIXED);
+}
+
+#[test]
+fn multi_rule_pack_dispatch_parity_single_pass() {
+    let plugin = CompiledPlugin::from_bytes(CONFORMANCE_WASM).unwrap();
+    let registry = Registry::with_builtins();
+    let config = ProcessorConfig::default();
+
+    let native_rules = RegionRules::base_only(vec![
+        Box::new(NativeNoForbiddenWord::new()),
+        Box::new(NativeNoTripleBang::new()),
+    ]);
+    let pack = ConformancePluginRule::with_active(
+        &plugin,
+        vec![forbidden_word_config(None), triple_bang_config()],
+    );
+    assert_eq!(pack.metas().len(), 2);
+    assert_eq!(pack.metas().first().unwrap().id.as_str(), RULE_ID);
+    assert_eq!(
+        pack.metas().get(1).unwrap().id.as_str(),
+        TRIPLE_BANG_RULE_ID
+    );
+    let plugin_rules = RegionRules::base_only(Vec::new()).with_plugins(vec![Arc::new(pack)]);
+
+    let native_diagnostics = lint_document(
+        Some("md"),
+        MULTI_RULE_PARITY_DOCUMENT,
+        &registry,
+        &config,
+        &native_rules,
+        None,
+    )
+    .unwrap();
+    let plugin_diagnostics = lint_document(
+        Some("md"),
+        MULTI_RULE_PARITY_DOCUMENT,
+        &registry,
+        &config,
+        &plugin_rules,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(plugin_diagnostics, native_diagnostics);
+    assert_eq!(native_diagnostics.len(), 3);
+    assert_eq!(
+        native_diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.rule_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![RULE_ID, TRIPLE_BANG_RULE_ID, RULE_ID]
+    );
+
+    let native_fixed = fix(
+        Some("md"),
+        MULTI_RULE_PARITY_DOCUMENT,
+        &registry,
+        &config,
+        &native_rules,
+        None,
+    );
+    let plugin_fixed = fix(
+        Some("md"),
+        MULTI_RULE_PARITY_DOCUMENT,
+        &registry,
+        &config,
+        &plugin_rules,
+        None,
+    );
+    assert_eq!(plugin_fixed, native_fixed);
+    assert_eq!(native_fixed, MULTI_RULE_PARITY_FIXED);
 }
 
 #[test]

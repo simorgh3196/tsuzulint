@@ -37,8 +37,8 @@ use crate::prh_dict;
 #[cfg(test)]
 use crate::rules::region_rules_for;
 use crate::rules::{
-    any_effective_rules_with_plugins, processor_config_for, region_rules_for_with_plugins,
-    rule_info, rule_infos, unknown_rule_ids_excluding,
+    any_effective_rules_with_plugins, plugin_rule_info, plugin_rule_infos, processor_config_for,
+    region_rules_for_with_plugins, rule_info, rule_infos, unknown_rule_ids_excluding,
 };
 
 /// The path label used for diagnostics linted from standard input.
@@ -887,15 +887,12 @@ fn rules_cmd(
     // `rules` reports the configured rule set; ja-prh dictionaries affect lint/fix output, not the
     // listing, so they are not loaded here (avoids I/O for a query command).
     let (config, base_dir) = load_config(cli, host, cwd, stderr)?;
-    let known_plugin_ids = if config.plugins.is_empty() {
-        Vec::new()
-    } else {
-        crate::plugins::load_plugins_detailed(host, &base_dir, &config)?.known_ids
-    };
-    note_unknown_rules(&config, &known_plugin_ids, stderr);
+    let loaded_plugins = crate::plugins::load_plugins_detailed(host, &base_dir, &config)?;
+    note_unknown_rules(&config, &loaded_plugins.known_ids, stderr);
     match command {
         RulesCommand::List { format } => {
-            let infos = rule_infos(&config);
+            let mut infos = rule_infos(&config);
+            infos.extend(plugin_rule_infos(&config, &loaded_plugins));
             match format {
                 RuleListFormat::Text => {
                     output::render_rule_list_text(stdout, &infos).map_err(|e| e.to_string())?;
@@ -906,22 +903,26 @@ fn rules_cmd(
             }
             Ok(ExitStatus::Clean)
         }
-        RulesCommand::Explain { id } => match rule_info(&config, id) {
-            Some(info) => {
-                output::render_rule_explain(stdout, &info).map_err(|e| e.to_string())?;
-                Ok(ExitStatus::Clean)
+        RulesCommand::Explain { id } => {
+            let info =
+                rule_info(&config, id).or_else(|| plugin_rule_info(&config, id, &loaded_plugins));
+            match info {
+                Some(info) => {
+                    output::render_rule_explain(stdout, &info).map_err(|e| e.to_string())?;
+                    Ok(ExitStatus::Clean)
+                }
+                None => {
+                    // Not a built-in or configured plugin rule (likely a typo). Name it and exit
+                    // `Error` rather than printing a misleading "all defaults" block.
+                    let _ = writeln!(
+                        stderr,
+                        "error: unknown rule '{}'",
+                        output::sanitize_terminal_text(id)
+                    );
+                    Ok(ExitStatus::Error)
+                }
             }
-            None => {
-                // Not a built-in rule (likely a typo). Name it and exit `Error` rather than
-                // printing a misleading "all defaults" block for a rule that does not exist.
-                let _ = writeln!(
-                    stderr,
-                    "error: unknown rule '{}'",
-                    output::sanitize_terminal_text(id)
-                );
-                Ok(ExitStatus::Error)
-            }
-        },
+        }
     }
 }
 
@@ -2758,6 +2759,11 @@ mod tests {
         apply_code_action_edits(text, edits)
     }
 
+    /// The checked-in first-party two-rule conformance pack (`default_enabled` rule plus an
+    /// opt-in `default_enabled = false` rule and JSON `word` options).
+    const CONFORMANCE_WASM: &[u8] =
+        include_bytes!("../../tzlint_plugin_host/tests/fixtures/conformance_plugin.wasm");
+
     fn wat_data(bytes: &[u8]) -> String {
         use std::fmt::Write as _;
         let mut escaped = String::with_capacity(bytes.len() * 3);
@@ -2771,21 +2777,24 @@ mod tests {
     fn make_plugin_wasm(rule_id: &str, message: &str, replacement: &str) -> Vec<u8> {
         use tzlint_abi::{
             ABI_VERSION, AST_CORE_MAJOR, IFACE_AST_CORE, InterfaceRequirement, LintResponseV1,
-            PluginMetaV1, WireApplicability, WireDiagnostic, WireFix, WireSeverity, pack_ptr_len,
-            to_archive_meta, to_archive_response,
+            PluginMetaV1, WireApplicability, WireDiagnostic, WireFix, WireRuleMeta, WireSeverity,
+            encode_meta_directory, encode_response_directory, pack_ptr_len,
         };
         let meta = PluginMetaV1 {
-            rule_id: rule_id.to_string(),
-            description: "Test plugin".to_string(),
-            default_severity: WireSeverity::Warning,
-            requires_interfaces: vec![InterfaceRequirement {
-                name: IFACE_AST_CORE.to_string(),
-                major: AST_CORE_MAJOR,
-                minor: 0,
-            }],
-            node_kinds: vec![tzlint_ast::NodeKind::TEXT],
-            applicability: WireApplicability::Universal,
             plugin_version: "1.0.0".to_string(),
+            rules: vec![WireRuleMeta {
+                rule_id: rule_id.to_string(),
+                description: "Test plugin".to_string(),
+                default_severity: WireSeverity::Warning,
+                default_enabled: true,
+                requires_interfaces: vec![InterfaceRequirement {
+                    name: IFACE_AST_CORE.to_string(),
+                    major: AST_CORE_MAJOR,
+                    minor: 0,
+                }],
+                node_kinds: vec![tzlint_ast::NodeKind::TEXT],
+                applicability: WireApplicability::Universal,
+            }],
         };
         let response = LintResponseV1 {
             diagnostics: vec![WireDiagnostic {
@@ -2800,10 +2809,17 @@ mod tests {
             }],
             error: None,
         };
-        let meta_bytes = to_archive_meta(&meta).expect("archive meta");
-        let response_bytes = to_archive_response(&response).expect("archive response");
-        let meta_packed = pack_ptr_len(1024, meta_bytes.len() as u32);
-        let response_packed = pack_ptr_len(8192, response_bytes.len() as u32);
+        let meta_bytes = encode_meta_directory(&meta).expect("encode meta directory");
+        let response_bytes =
+            encode_response_directory(&response).expect("encode response directory");
+        let meta_packed = pack_ptr_len(
+            1024,
+            u32::try_from(meta_bytes.len()).expect("meta directory length fits u32"),
+        );
+        let response_packed = pack_ptr_len(
+            8192,
+            u32::try_from(response_bytes.len()).expect("response directory length fits u32"),
+        );
         let wat = format!(
             r#"(module
   (memory (export "memory") 1)
@@ -3025,113 +3041,43 @@ mod tests {
 
     #[test]
     fn plugin_column_overlay_options_and_reset_match_between_cli_and_lsp() {
-        // Guest returns a diagnostic only when the request directory carries `rule-options`
-        // (entry_count >= 2); when options are absent (`true` reset), it returns no diagnostic.
-        let meta = tzlint_abi::PluginMetaV1 {
-            rule_id: "acme/opts".to_string(),
-            description: "checks rule-options presence".to_string(),
-            default_severity: tzlint_abi::WireSeverity::Warning,
-            requires_interfaces: vec![tzlint_abi::InterfaceRequirement {
-                name: tzlint_abi::IFACE_AST_CORE.to_string(),
-                major: tzlint_abi::AST_CORE_MAJOR,
-                minor: 0,
-            }],
-            node_kinds: vec![tzlint_ast::NodeKind::TEXT],
-            applicability: tzlint_abi::WireApplicability::Universal,
-            plugin_version: "0.1.0".to_string(),
-        };
-        let diag_resp = tzlint_abi::LintResponseV1 {
-            diagnostics: vec![tzlint_abi::WireDiagnostic {
-                rule_id: "acme/opts".to_string(),
-                severity: tzlint_abi::WireSeverity::Warning,
-                span: tzlint_ast::Span::new(0, 3),
-                message: "has options".to_string(),
-                fixes: Vec::new(),
-            }],
-            error: None,
-        };
-        let empty_resp = tzlint_abi::LintResponseV1 {
-            diagnostics: Vec::new(),
-            error: None,
-        };
-        let meta_bytes = tzlint_abi::to_archive_meta(&meta).expect("archive meta");
-        let diag_bytes = tzlint_abi::to_archive_response(&diag_resp).expect("archive diag");
-        let empty_bytes = tzlint_abi::to_archive_response(&empty_resp).expect("archive empty");
-        let meta_packed = tzlint_abi::pack_ptr_len(1024, meta_bytes.len() as u32);
-        let diag_packed = tzlint_abi::pack_ptr_len(4096, diag_bytes.len() as u32);
-        let empty_packed = tzlint_abi::pack_ptr_len(8192, empty_bytes.len() as u32);
-        let wat = format!(
-            r#"(module
-  (memory (export "memory") 1)
-  (global $heap (mut i32) (i32.const 16384))
-  (data (i32.const 1024) "{meta}")
-  (data (i32.const 4096) "{diag}")
-  (data (i32.const 8192) "{empty}")
-  (func (export "tzlint_abi_version") (result i32)
-    i32.const {abi})
-  (func (export "tzlint_meta") (result i64)
-    i64.const 0x{meta_packed:016x})
-  (func (export "tzlint_alloc") (param $len i32) (result i32)
-    (local $ptr i32)
-    (if (result i32)
-      (i32.eqz (local.get $len))
-      (then (i32.const 0))
-      (else
-        (local.set $ptr (global.get $heap))
-        (global.set $heap
-          (i32.add (local.get $ptr)
-            (i32.and (i32.add (local.get $len) (i32.const 15)) (i32.const -16))))
-        (local.get $ptr))))
-  (func (export "tzlint_free") (param i32 i32))
-  (func (export "tzlint_lint") (param $dir_ptr i32) (param $dir_len i32) (result i64)
-    ;; Interface directory header offset 8 holds `entry_count: u32` (LE).
-    (if (result i64)
-      (i32.ge_u (i32.load (i32.add (local.get $dir_ptr) (i32.const 8))) (i32.const 2))
-      (then (i64.const 0x{diag_packed:016x}))
-      (else (i64.const 0x{empty_packed:016x})))))
-"#,
-            meta = wat_data(meta_bytes.as_slice()),
-            diag = wat_data(diag_bytes.as_slice()),
-            empty = wat_data(empty_bytes.as_slice()),
-            abi = tzlint_abi::ABI_VERSION,
-        );
-        let wasm = wat::parse_str(&wat).expect("compile options WAT fixture");
-
         let host = MockHost::new();
         let base_off = all_builtins_off_rules();
         let config_json = format!(
             r#"{{
                 "plugins": ["rule.wasm"],
-                "rules": {{ {base_off}, "acme/opts": {{ "options": {{ "max": 5 }} }} }},
+                "rules": {{ {base_off}, "conformance/no-forbidden-word": {{ "options": {{ "word": "TODO" }} }} }},
                 "formats": {{
                     "csv": {{
                         "header": true,
                         "columns": {{
                             "title": {{
                                 "parse-mode": "plain",
-                                "rules": {{ "acme/opts": true }}
+                                "rules": {{ "conformance/no-forbidden-word": true }}
                             }},
                             "body": {{
                                 "parse-mode": "plain",
-                                "rules": {{ "acme/opts": {{ "options": {{ "max": 1 }} }} }}
+                                "rules": {{ "conformance/no-forbidden-word": {{ "options": {{ "word": "TODO" }} }} }}
                             }}
                         }}
                     }}
                 }}
             }}"#
         );
-        let source = "title,body\nfoo,bar\n";
+        // `title` resets options to the default `FIXME` (so `TODO` does not fire); `body`
+        // keeps the custom `word: TODO` option and fires on the second cell.
+        let source = "title,body\nTODO,TODO\n";
         let diagnostics = assert_plugin_csv_lsp_matches_cli(
             &host,
-            &wasm,
+            CONFORMANCE_WASM,
             &config_json,
             "file:///tmp/data.csv",
             source,
         );
-        // Only `body` retains options (column `title` resets to `true` => no options).
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0].0, "acme/opts");
-        assert_eq!(diagnostics[0].2, (1, 4, 1, 7));
+        assert_eq!(diagnostics[0].0, "conformance/no-forbidden-word");
+        assert_eq!(diagnostics[0].1, 2, "diagnostic should be a warning");
+        assert_eq!(diagnostics[0].2, (1, 5, 1, 9));
     }
 
     #[test]
@@ -3290,6 +3236,464 @@ mod tests {
         assert_eq!(status, ExitStatus::Findings);
         assert!(out.contains("second"), "stale plugin cache hit: {out}");
         assert!(!out.contains("first"), "{out}");
+    }
+
+    fn lsp_frames_for_source(
+        host: &MockHost,
+        config_path: &str,
+        uri: &str,
+        source: &str,
+    ) -> Vec<serde_json::Value> {
+        let mut lsp_cli = cli(Command::Lsp);
+        lsp_cli.config = Some(PathBuf::from(config_path));
+        let mut input = Vec::new();
+        for message in [
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {
+                        "textDocument": {
+                            "codeAction": {
+                                "codeActionLiteralSupport": {
+                                    "codeActionKind": {"valueSet": ["quickfix", "source.fixAll"]}
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": source}}
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 999, "character": 0}
+                    }
+                }
+            }),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+        ] {
+            input.extend_from_slice(&tzlint_lsp::encode_frame(&message.to_string()));
+        }
+        let (status, out, err) = run_capture_stdin(&lsp_cli, host, &input);
+        assert_eq!(status, ExitStatus::Clean, "err={err}");
+        lsp_frames(out.as_bytes())
+    }
+
+    fn lsp_published_diagnostics(frames: &[serde_json::Value]) -> Vec<ParityDiagnostic> {
+        let published = frames
+            .iter()
+            .find(|frame| frame["method"] == "textDocument/publishDiagnostics")
+            .expect("publishDiagnostics");
+        lsp_diagnostics_for_parity(published)
+    }
+
+    #[test]
+    fn conformance_pack_default_run_only_fires_default_enabled_rules() {
+        let host = MockHost::new();
+        let source = "# Heading\n\nFIXME and !!!\n";
+        host.put("a.md", source);
+        let config = format!(
+            r#"{{"plugins":["rule.wasm"],"rules":{{{}}}}}"#,
+            all_builtins_off_rules()
+        );
+        host.put("c.json", &config);
+        host.put_bytes("/work/rule.wasm", CONFORMANCE_WASM);
+
+        let mut lint = lint_cli("a.md", OutputFormat::Json);
+        lint.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&lint, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let cli_diags = cli_diagnostics_for_parity(&out);
+        assert_eq!(cli_diags.len(), 1, "{cli_diags:?}");
+        assert_eq!(cli_diags[0].0, "conformance/no-forbidden-word");
+        assert_eq!(cli_diags[0].1, 2, "default severity is warning");
+        assert_eq!(cli_diags[0].2, (2, 0, 2, 5));
+        assert_eq!(cli_diags[0].3, "forbidden word `FIXME`; use `FIXED`");
+        assert!(
+            !cli_diags
+                .iter()
+                .any(|diagnostic| diagnostic.0 == "conformance/no-triple-bang"),
+            "opt-in rule must stay off by default: {cli_diags:?}"
+        );
+
+        let frames = lsp_frames_for_source(&host, "c.json", "file:///tmp/a.md", source);
+        assert_eq!(
+            lsp_published_diagnostics(&frames),
+            cli_diags,
+            "CLI/LSP default multi-rule pack diagnostics diverged"
+        );
+    }
+
+    #[test]
+    fn conformance_pack_multi_rule_options_severity_fix_and_lsp_parity() {
+        let host = MockHost::new();
+        let source = "# Heading\n\nTODO FIXME !!!\n";
+        host.put("a.md", source);
+        let config = format!(
+            r#"{{
+                "plugins": ["rule.wasm"],
+                "rules": {{
+                    {},
+                    "conformance/no-forbidden-word": {{ "severity": "error", "options": {{ "word": "TODO" }} }},
+                    "conformance/no-triple-bang": true
+                }}
+            }}"#,
+            all_builtins_off_rules()
+        );
+        host.put("c.json", &config);
+        host.put_bytes("/work/rule.wasm", CONFORMANCE_WASM);
+
+        let mut lint = lint_cli("a.md", OutputFormat::Json);
+        lint.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&lint, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let cli_diags = cli_diagnostics_for_parity(&out);
+        let expected = vec![
+            (
+                "conformance/no-forbidden-word".to_string(),
+                1,
+                (2, 0, 2, 4),
+                "forbidden word `TODO`; use `FIXED`".to_string(),
+            ),
+            (
+                "conformance/no-triple-bang".to_string(),
+                2,
+                (2, 11, 2, 14),
+                "triple exclamation mark `!!!`; use `!`".to_string(),
+            ),
+        ];
+        assert_eq!(cli_diags, expected);
+
+        let expected_fixed = "# Heading\n\nFIXED FIXME !\n";
+        let mut fix_cli = cli(Command::Fix {
+            paths: vec![PathBuf::from("a.md")],
+            dry_run: false,
+        });
+        fix_cli.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&fix_cli, &host);
+        assert_eq!(status, ExitStatus::Clean, "err={err}");
+        assert_eq!(host.read("a.md").as_deref(), Some(expected_fixed));
+
+        let frames = lsp_frames_for_source(&host, "c.json", "file:///tmp/a.md", source);
+        assert_eq!(
+            lsp_published_diagnostics(&frames),
+            cli_diags,
+            "CLI/LSP multi-rule pack diagnostics diverged"
+        );
+        let action_response = frames
+            .iter()
+            .find(|frame| frame["id"] == serde_json::json!(42))
+            .expect("codeAction response");
+        let actions = action_response["result"]
+            .as_array()
+            .expect("codeAction result array");
+        let quickfix_titles: Vec<&str> = actions
+            .iter()
+            .filter(|action| action["kind"] == "quickfix")
+            .filter_map(|action| action["title"].as_str())
+            .collect();
+        assert_eq!(
+            quickfix_titles,
+            vec![
+                "Fix conformance/no-forbidden-word",
+                "Fix conformance/no-triple-bang"
+            ]
+        );
+        let mut combined_quickfix_edits = Vec::new();
+        for action in actions.iter().filter(|action| action["kind"] == "quickfix") {
+            combined_quickfix_edits.extend(
+                action["edit"]["changes"]["file:///tmp/a.md"]
+                    .as_array()
+                    .expect("quickfix edits")
+                    .iter()
+                    .cloned(),
+            );
+        }
+        assert_eq!(
+            apply_code_action_edits(source, &combined_quickfix_edits),
+            expected_fixed,
+            "LSP quickfixes must match CLI fix"
+        );
+        let fix_all = actions
+            .iter()
+            .find(|action| action["kind"] == "source.fixAll.tzlint")
+            .expect("source.fixAll.tzlint action");
+        let fix_all_edits = fix_all["edit"]["changes"]["file:///tmp/a.md"]
+            .as_array()
+            .expect("fixAll edits");
+        assert_eq!(
+            apply_code_action_edits(source, fix_all_edits),
+            expected_fixed
+        );
+    }
+
+    #[test]
+    fn conformance_pack_csv_column_overlays_match_cli_and_lsp() {
+        let host = MockHost::new();
+        let source = "title,body\n!!!,TODO FIXME\n";
+        host.put("data.csv", source);
+        let config = format!(
+            r#"{{
+                "plugins": ["rule.wasm"],
+                "rules": {{
+                    {},
+                    "conformance/no-forbidden-word": false,
+                    "conformance/no-triple-bang": false
+                }},
+                "formats": {{
+                    "csv": {{
+                        "header": true,
+                        "columns": {{
+                            "title": {{
+                                "parse-mode": "plain",
+                                "rules": {{ "conformance/no-triple-bang": true }}
+                            }},
+                            "body": {{
+                                "parse-mode": "plain",
+                                "rules": {{
+                                    "conformance/no-forbidden-word": {{
+                                        "severity": "error",
+                                        "options": {{ "word": "TODO" }}
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
+            }}"#,
+            all_builtins_off_rules()
+        );
+        host.put("c.json", &config);
+        host.put_bytes("/work/rule.wasm", CONFORMANCE_WASM);
+
+        let mut lint = lint_cli("data.csv", OutputFormat::Json);
+        lint.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&lint, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let cli_diags = cli_diagnostics_for_parity(&out);
+        let expected = vec![
+            (
+                "conformance/no-triple-bang".to_string(),
+                2,
+                (1, 0, 1, 3),
+                "triple exclamation mark `!!!`; use `!`".to_string(),
+            ),
+            (
+                "conformance/no-forbidden-word".to_string(),
+                1,
+                (1, 4, 1, 8),
+                "forbidden word `TODO`; use `FIXED`".to_string(),
+            ),
+        ];
+        assert_eq!(cli_diags, expected);
+
+        let expected_fixed = "title,body\n!,FIXED FIXME\n";
+        let mut fix_cli = cli(Command::Fix {
+            paths: vec![PathBuf::from("data.csv")],
+            dry_run: false,
+        });
+        fix_cli.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&fix_cli, &host);
+        assert_eq!(status, ExitStatus::Clean, "err={err}");
+        assert_eq!(host.read("data.csv").as_deref(), Some(expected_fixed));
+
+        let frames = lsp_frames_for_source(&host, "c.json", "file:///tmp/data.csv", source);
+        assert_eq!(
+            lsp_published_diagnostics(&frames),
+            cli_diags,
+            "CLI/LSP CSV column plugin diagnostics diverged"
+        );
+        let action_response = frames
+            .iter()
+            .find(|frame| frame["id"] == serde_json::json!(42))
+            .expect("codeAction response");
+        let actions = action_response["result"]
+            .as_array()
+            .expect("codeAction result array");
+        let fix_all = actions
+            .iter()
+            .find(|action| action["kind"] == "source.fixAll.tzlint")
+            .expect("source.fixAll.tzlint action");
+        let edits = fix_all["edit"]["changes"]["file:///tmp/data.csv"]
+            .as_array()
+            .expect("fixAll edits");
+        assert_eq!(apply_code_action_edits(source, edits), expected_fixed);
+    }
+
+    #[test]
+    fn rules_list_includes_configured_plugin_rules_text_and_json() {
+        let host = MockHost::new();
+        let base_off = all_builtins_off_rules();
+        host.put(
+            "c.json",
+            &format!(
+                r#"{{
+                    "plugins": ["rule.wasm"],
+                    "rules": {{
+                        {base_off},
+                        "conformance/no-forbidden-word": {{ "severity": "error", "options": {{ "word": "TODO" }} }},
+                        "conformance/no-triple-bang": false
+                    }}
+                }}"#
+            ),
+        );
+        host.put_bytes("/work/rule.wasm", CONFORMANCE_WASM);
+
+        let mut text_cli = rules_list_cli(RuleListFormat::Text);
+        text_cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&text_cli, &host);
+        assert_eq!(status, ExitStatus::Clean, "{err}");
+        assert!(
+            out.lines().any(|line| {
+                line.contains("conformance/no-forbidden-word")
+                    && line.contains("on")
+                    && line.contains("error")
+            }),
+            "{out}"
+        );
+        assert!(
+            out.lines().any(|line| {
+                line.contains("conformance/no-triple-bang")
+                    && line.contains("off")
+                    && line.contains("warning")
+            }),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "{} built-in rule(s), 2 plugin rule(s), 1 enabled",
+                tzlint_rules::RULE_IDS.len()
+            )),
+            "{out}"
+        );
+
+        let mut json_cli = rules_list_cli(RuleListFormat::Json);
+        json_cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&json_cli, &host);
+        assert_eq!(status, ExitStatus::Clean, "{err}");
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let rules = value.as_array().unwrap();
+        assert_eq!(rules.len(), tzlint_rules::RULE_IDS.len() + 2);
+        let forbidden = rules
+            .iter()
+            .find(|rule| rule["id"] == "conformance/no-forbidden-word")
+            .expect("plugin rule in JSON list");
+        assert_eq!(forbidden["enabled"], true);
+        assert_eq!(forbidden["severity"], "error");
+        let triple = rules
+            .iter()
+            .find(|rule| rule["id"] == "conformance/no-triple-bang")
+            .expect("opt-in plugin rule in JSON list");
+        assert_eq!(triple["enabled"], false);
+        assert_eq!(triple["severity"], "warning");
+    }
+
+    #[test]
+    fn rules_explain_shows_plugin_metadata_status_severity_and_options() {
+        let host = MockHost::new();
+        let base_off = all_builtins_off_rules();
+        host.put(
+            "c.json",
+            &format!(
+                r#"{{
+                    "plugins": ["rule.wasm"],
+                    "rules": {{
+                        {base_off},
+                        "conformance/no-forbidden-word": {{ "severity": "error", "options": {{ "word": "TODO" }} }}
+                    }}
+                }}"#
+            ),
+        );
+        host.put_bytes("/work/rule.wasm", CONFORMANCE_WASM);
+
+        let mut explain_on = rules_explain_cli("conformance/no-forbidden-word");
+        explain_on.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&explain_on, &host);
+        assert_eq!(status, ExitStatus::Clean, "{err}");
+        assert!(
+            out.contains("rule:     conformance/no-forbidden-word"),
+            "{out}"
+        );
+        assert!(out.contains("source:   plugin (v0.1.0)"), "{out}");
+        assert!(
+            out.contains("summary:  Reports `FIXME` occurrences with a `FIXED` replacement."),
+            "{out}"
+        );
+        assert!(out.contains("status:   enabled"), "{out}");
+        assert!(
+            out.contains("severity: error (overridden by config)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("options:  {\"word\":\"TODO\"} (from config)"),
+            "{out}"
+        );
+
+        let mut explain_default_off = rules_explain_cli("conformance/no-triple-bang");
+        explain_default_off.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&explain_default_off, &host);
+        assert_eq!(status, ExitStatus::Clean, "{err}");
+        assert!(
+            out.contains("rule:     conformance/no-triple-bang"),
+            "{out}"
+        );
+        assert!(out.contains("source:   plugin (v0.1.0)"), "{out}");
+        assert!(
+            out.contains("summary:  Reports `!!!` occurrences with a `!` replacement."),
+            "{out}"
+        );
+        assert!(out.contains("status:   disabled (default off)"), "{out}");
+        assert!(out.contains("severity: warning (default)"), "{out}");
+        assert!(out.contains("options:  (defaults)"), "{out}");
+
+        host.put(
+            "c.json",
+            &format!(
+                r#"{{
+                    "plugins": ["rule.wasm"],
+                    "rules": {{ {base_off}, "conformance/no-triple-bang": false }}
+                }}"#
+            ),
+        );
+        let (status, out, err) = run_capture(&explain_default_off, &host);
+        assert_eq!(status, ExitStatus::Clean, "{err}");
+        assert!(out.contains("status:   disabled (by config)"), "{out}");
+    }
+
+    #[test]
+    fn plugin_load_rejects_builtin_collision_and_duplicate_rule_ids() {
+        let host = MockHost::new();
+        host.put("a.md", "foo\n");
+        let collision = make_plugin_wasm("max-ten", "no foo", "bar");
+        host.put("c.json", &plugin_config(None, ""));
+        host.put_bytes("/work/rule.wasm", &collision);
+        let mut lint = lint_cli("a.md", OutputFormat::Text);
+        lint.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&lint, &host);
+        assert_eq!(status, ExitStatus::Error);
+        assert!(err.contains("collides with a built-in rule"), "{err}");
+
+        let plugin = make_plugin_wasm("acme/test", "no foo", "bar");
+        host.put(
+            "c.json",
+            r#"{"plugins":["rule.wasm","rule.wasm"],"rules":{}}"#,
+        );
+        host.put_bytes("/work/rule.wasm", &plugin);
+        let (status, _out, err) = run_capture(&lint, &host);
+        assert_eq!(status, ExitStatus::Error);
+        assert!(err.contains("duplicate plugin rule id"), "{err}");
     }
 
     fn assert_markdown_lsp_matches_cli() {

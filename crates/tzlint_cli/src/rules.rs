@@ -14,6 +14,7 @@
 //! facade, re-exported here: the CLI-specific layering (language scoping, column overlays) is
 //! built on top of it in this module, and library/wasm embedders share the same resolution.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde_json::Value;
@@ -22,6 +23,8 @@ use tzlint_core::processor::{ColumnTarget, DelimitedConfig};
 use tzlint_core::{Config, ProcessorConfig, RegionRules, RuleSetting};
 use tzlint_pdk::{Rule, RuleId, Severity};
 use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
+
+use crate::plugins::PluginRuleEntrySource;
 
 pub use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map};
 
@@ -174,15 +177,15 @@ pub fn region_rules_for_with_plugins(
     Ok(rr)
 }
 
-/// The effective state of one built-in rule under a resolved [`Config`] — what the `rules`
-/// subcommand reports. `severity` is the override when the config sets one (with
+/// The effective state of one rule (built-in or configured plugin) under a resolved [`Config`] —
+/// what the `rules` subcommand reports. `severity` is the override when the config sets one (with
 /// `severity_overridden` true), else the rule's default. `options` holds the config-supplied
 /// options only when non-null.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleInfo {
-    /// The rule id (a built-in, from [`RULE_IDS`]).
-    pub id: &'static str,
-    /// Whether the rule runs (false only when `config.rules` turns it off).
+    /// The rule id (built-in or plugin).
+    pub id: Cow<'static, str>,
+    /// Whether the rule runs under the current config.
     pub enabled: bool,
     /// The effective severity: the config override if set, otherwise the rule's default.
     pub severity: Severity,
@@ -190,6 +193,16 @@ pub struct RuleInfo {
     pub severity_overridden: bool,
     /// The config-supplied options for this rule, if it set any (non-null).
     pub options: Option<Value>,
+    /// Whether this rule comes from a configured WebAssembly plugin.
+    pub is_plugin: bool,
+    /// The plugin rule description, when `is_plugin`.
+    pub description: Option<String>,
+    /// The plugin version string, when `is_plugin`.
+    pub plugin_version: Option<String>,
+    /// Whether the rule runs when configuration does not explicitly mention it.
+    pub default_enabled: bool,
+    /// Whether the rule is disabled by an explicit `rules.<id>: false` entry.
+    pub disabled_by_config: bool,
 }
 
 /// The effective [`RuleInfo`] for every built-in rule, in [`RULE_IDS`] order.
@@ -209,6 +222,59 @@ pub fn rule_info(config: &Config, id: &str) -> Option<RuleInfo> {
         .iter()
         .find(|known| **known == canonical)
         .map(|known| rule_info_for(config, known))
+}
+
+/// The effective [`RuleInfo`] for every rule declared by the configured plugin packs, including
+/// disabled / opt-in defaults. Order follows config plugin declaration then pack metadata order.
+#[must_use]
+pub fn plugin_rule_infos(
+    config: &Config,
+    plugins: &crate::plugins::LoadedPlugins,
+) -> Vec<RuleInfo> {
+    plugins
+        .rule_entries()
+        .map(|entry| plugin_rule_info_for(config, entry))
+        .collect()
+}
+
+/// The [`RuleInfo`] for one configured plugin rule id, or `None` if no loaded plugin declares it.
+#[must_use]
+pub fn plugin_rule_info(
+    config: &Config,
+    id: &str,
+    plugins: &crate::plugins::LoadedPlugins,
+) -> Option<RuleInfo> {
+    plugins
+        .rule_entries()
+        .find(|entry| entry.rule_meta.id.as_str() == id)
+        .map(|entry| plugin_rule_info_for(config, entry))
+}
+
+/// Compute the effective state of one configured plugin rule under `config`.
+fn plugin_rule_info_for(config: &Config, entry: &PluginRuleEntrySource) -> RuleInfo {
+    let setting = config.rules.get(&entry.rule_meta.id);
+    let (enabled, disabled_by_config, override_severity, options) = match setting {
+        Some(RuleSetting::Off) => (false, true, None, None),
+        Some(RuleSetting::On { severity, options }) => (
+            true,
+            false,
+            *severity,
+            (!options.is_null()).then(|| options.clone()),
+        ),
+        None => (entry.default_enabled, false, None, None),
+    };
+    RuleInfo {
+        id: Cow::Owned(entry.rule_meta.id.as_str().to_string()),
+        enabled,
+        severity: override_severity.unwrap_or(entry.rule_meta.default_severity),
+        severity_overridden: override_severity.is_some(),
+        options,
+        is_plugin: true,
+        description: Some(entry.description.clone()),
+        plugin_version: Some(entry.plugin_version.clone()),
+        default_enabled: entry.default_enabled,
+        disabled_by_config,
+    }
 }
 
 /// Compute the effective state of `id` under `config`. `id` must be a built-in rule id (a
@@ -243,11 +309,16 @@ fn rule_info_for(config: &Config, id: &'static str) -> RuleInfo {
     let default_severity = build_rule(id, &Value::Null, None)
         .map_or(Severity::Warning, |rule| rule.meta().default_severity);
     RuleInfo {
-        id,
+        id: Cow::Borrowed(id),
         enabled,
         severity: override_severity.unwrap_or(default_severity),
         severity_overridden: override_severity.is_some(),
         options,
+        is_plugin: false,
+        description: None,
+        plugin_version: None,
+        default_enabled: !is_default_off(id),
+        disabled_by_config: matches!(setting, Some(RuleSetting::Off)),
     }
 }
 
@@ -375,9 +446,12 @@ mod tests {
     fn rule_infos_lists_all_in_order_enabled_by_default() {
         let infos = rule_infos(&Config::default());
         assert_eq!(infos.len(), RULE_IDS.len());
-        assert_eq!(infos.iter().map(|i| i.id).collect::<Vec<_>>(), RULE_IDS);
+        assert_eq!(
+            infos.iter().map(|i| i.id.as_ref()).collect::<Vec<_>>(),
+            RULE_IDS
+        );
         for info in &infos {
-            assert_eq!(info.enabled, !is_default_off(info.id));
+            assert_eq!(info.enabled, !is_default_off(info.id.as_ref()));
             assert!(!info.severity_overridden);
             assert!(info.options.is_none());
         }
@@ -387,7 +461,7 @@ mod tests {
     fn rule_infos_marks_a_disabled_rule() {
         let target = RULE_IDS[0];
         let infos = rule_infos(&config_with(&[(target, RuleSetting::Off)]));
-        let info = infos.iter().find(|i| i.id == target).unwrap();
+        let info = infos.iter().find(|i| i.id.as_ref() == target).unwrap();
         assert!(!info.enabled);
         let expected_enabled = RULE_IDS.len() - tzlint_rules::DEFAULT_OFF_RULE_IDS.len() - 1;
         assert_eq!(infos.iter().filter(|i| i.enabled).count(), expected_enabled);
@@ -403,7 +477,7 @@ mod tests {
                 options: Value::Null,
             },
         )]));
-        let info = infos.iter().find(|i| i.id == target).unwrap();
+        let info = infos.iter().find(|i| i.id.as_ref() == target).unwrap();
         assert!(info.enabled);
         assert_eq!(info.severity, Severity::Error);
         assert!(info.severity_overridden);
@@ -448,7 +522,7 @@ mod tests {
     fn rule_info_accepts_md_alias() {
         let info = rule_info(&Config::default(), "MD001");
         assert!(info.is_some());
-        assert_eq!(info.unwrap().id, "heading-increment");
+        assert_eq!(info.unwrap().id.as_ref(), "heading-increment");
     }
 
     #[test]

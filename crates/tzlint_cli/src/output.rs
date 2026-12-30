@@ -256,22 +256,34 @@ use crate::rules::RuleInfo;
 
 /// Render the rule list as aligned `id  on|off  severity` columns, then a summary line.
 pub fn render_rule_list_text(writer: &mut dyn Write, infos: &[RuleInfo]) -> io::Result<()> {
-    let id_width = infos.iter().map(|info| info.id.len()).max().unwrap_or(0);
+    let rendered_ids: Vec<Cow<'_, str>> = infos
+        .iter()
+        .map(|info| sanitize_terminal_text(info.id.as_ref()))
+        .collect();
+    let id_width = rendered_ids.iter().map(|id| id.len()).max().unwrap_or(0);
     let enabled = infos.iter().filter(|info| info.enabled).count();
-    for info in infos {
+    let plugin_count = infos.iter().filter(|info| info.is_plugin).count();
+    let builtin_count = infos.len().saturating_sub(plugin_count);
+    for (info, id) in infos.iter().zip(&rendered_ids) {
         writeln!(
             writer,
             "{:<id_width$}  {:<3}  {}",
-            info.id,
+            id,
             if info.enabled { "on" } else { "off" },
             severity_str(info.severity),
         )?;
     }
-    writeln!(
-        writer,
-        "{} built-in rule(s), {enabled} enabled",
-        infos.len(),
-    )
+    if plugin_count == 0 {
+        writeln!(
+            writer,
+            "{builtin_count} built-in rule(s), {enabled} enabled"
+        )
+    } else {
+        writeln!(
+            writer,
+            "{builtin_count} built-in rule(s), {plugin_count} plugin rule(s), {enabled} enabled"
+        )
+    }
 }
 
 /// Render the rule list as a JSON array of `{ id, enabled, severity }` objects.
@@ -280,7 +292,7 @@ pub fn render_rule_list_json(writer: &mut dyn Write, infos: &[RuleInfo]) -> io::
         .iter()
         .map(|info| {
             json!({
-                "id": info.id,
+                "id": info.id.as_ref(),
                 "enabled": info.enabled,
                 "severity": severity_str(info.severity),
             })
@@ -293,16 +305,32 @@ pub fn render_rule_list_json(writer: &mut dyn Write, infos: &[RuleInfo]) -> io::
 /// Render one rule's effective state (`rules explain`): status, severity (noting whether it is a
 /// config override or the default), and config-supplied options if any.
 pub fn render_rule_explain(writer: &mut dyn Write, info: &RuleInfo) -> io::Result<()> {
-    writeln!(writer, "rule:     {}", info.id)?;
     writeln!(
         writer,
-        "status:   {}",
-        if info.enabled {
-            "enabled"
-        } else {
-            "disabled (by config)"
-        },
+        "rule:     {}",
+        sanitize_terminal_text(info.id.as_ref())
     )?;
+    if info.is_plugin {
+        match &info.plugin_version {
+            Some(version) => writeln!(
+                writer,
+                "source:   plugin (v{})",
+                sanitize_terminal_text(version)
+            )?,
+            None => writeln!(writer, "source:   plugin")?,
+        }
+        if let Some(description) = &info.description {
+            writeln!(writer, "summary:  {}", sanitize_terminal_text(description))?;
+        }
+    }
+    let status = if info.enabled {
+        "enabled"
+    } else if info.disabled_by_config || info.default_enabled {
+        "disabled (by config)"
+    } else {
+        "disabled (default off)"
+    };
+    writeln!(writer, "status:   {status}")?;
     let severity_note = if info.severity_overridden {
         "overridden by config"
     } else {
@@ -318,7 +346,11 @@ pub fn render_rule_explain(writer: &mut dyn Write, info: &RuleInfo) -> io::Resul
         // value never has; surface it as an io error rather than unwrapping regardless.
         Some(options) => {
             let rendered = serde_json::to_string(options).map_err(io::Error::other)?;
-            writeln!(writer, "options:  {rendered} (from config)")
+            writeln!(
+                writer,
+                "options:  {} (from config)",
+                sanitize_terminal_text(&rendered)
+            )
         }
         None => writeln!(writer, "options:  (defaults)"),
     }
@@ -587,11 +619,16 @@ mod tests {
 
     fn ri(id: &'static str, enabled: bool, severity: Severity) -> RuleInfo {
         RuleInfo {
-            id,
+            id: Cow::Borrowed(id),
             enabled,
             severity,
             severity_overridden: false,
             options: None,
+            is_plugin: false,
+            description: None,
+            plugin_version: None,
+            default_enabled: true,
+            disabled_by_config: false,
         }
     }
 
@@ -673,11 +710,16 @@ mod tests {
     #[test]
     fn rule_explain_shows_override_disabled_and_options() {
         let info = RuleInfo {
-            id: "max-ten",
+            id: Cow::Borrowed("max-ten"),
             enabled: false,
             severity: Severity::Error,
             severity_overridden: true,
             options: Some(json!({ "max": 0 })),
+            is_plugin: false,
+            description: None,
+            plugin_version: None,
+            default_enabled: true,
+            disabled_by_config: true,
         };
         let out = render_to_string(|w| render_rule_explain(w, &info));
         assert!(out.contains("status:   disabled (by config)"), "{out}");
@@ -686,6 +728,104 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("options:  {\"max\":0} (from config)"), "{out}");
+    }
+
+    fn plugin_ri(id: &'static str, enabled: bool, severity: Severity) -> RuleInfo {
+        RuleInfo {
+            id: Cow::Borrowed(id),
+            enabled,
+            severity,
+            severity_overridden: false,
+            options: None,
+            is_plugin: true,
+            description: Some(String::from("Plugin rule description")),
+            plugin_version: Some(String::from("1.2.3")),
+            default_enabled: true,
+            disabled_by_config: false,
+        }
+    }
+
+    #[test]
+    fn rule_list_text_sanitizes_plugin_ids_and_counts_plugins() {
+        let mut plugin = plugin_ri("acme/\u{1b}[31mspoof\r\n", false, Severity::Error);
+        plugin.default_enabled = false;
+        let infos = vec![ri("max-ten", true, Severity::Warning), plugin];
+        let out = render_to_string(|w| render_rule_list_text(w, &infos));
+        assert_eq!(
+            out.lines()
+                .filter(|line| line.contains("acme/") && line.contains("\\u{1b}"))
+                .count(),
+            1,
+            "{out:?}"
+        );
+        assert!(!out.contains('\u{1b}') && !out.contains('\r'), "{out:?}");
+        assert!(out.contains("acme/\\u{1b}[31mspoof\\u{d}\\u{a}"), "{out}");
+        assert!(
+            out.contains("1 built-in rule(s), 1 plugin rule(s), 1 enabled"),
+            "{out}"
+        );
+
+        // JSON keeps the raw plugin id losslessly.
+        let mut buf = Vec::new();
+        render_rule_list_json(&mut buf, &infos).unwrap();
+        let value: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(value[1]["id"], "acme/\u{1b}[31mspoof\r\n");
+    }
+
+    #[test]
+    fn rule_explain_sanitizes_plugin_metadata_and_notes_default_off() {
+        let info = RuleInfo {
+            id: Cow::Borrowed("acme/\u{1b}[31mrule"),
+            enabled: false,
+            severity: Severity::Warning,
+            severity_overridden: false,
+            options: None,
+            is_plugin: true,
+            description: Some(String::from("desc \u{1b}[31mred\r\n")),
+            plugin_version: Some(String::from("1.0.0\u{9b}2J")),
+            default_enabled: false,
+            disabled_by_config: false,
+        };
+        let out = render_to_string(|w| render_rule_explain(w, &info));
+        assert!(
+            !out.contains('\u{1b}') && !out.contains('\u{9b}') && !out.contains('\r'),
+            "{out:?}"
+        );
+        assert!(out.contains("rule:     acme/\\u{1b}[31mrule"), "{out}");
+        assert!(out.contains("source:   plugin (v1.0.0\\u{9b}2J)"), "{out}");
+        assert!(
+            out.contains("summary:  desc \\u{1b}[31mred\\u{d}\\u{a}"),
+            "{out}"
+        );
+        assert!(out.contains("status:   disabled (default off)"), "{out}");
+    }
+
+    #[test]
+    fn rule_explain_shows_enabled_plugin_with_overrides() {
+        let info = RuleInfo {
+            id: Cow::Borrowed("acme/opt"),
+            enabled: true,
+            severity: Severity::Error,
+            severity_overridden: true,
+            options: Some(json!({ "word": "TODO" })),
+            is_plugin: true,
+            description: Some(String::from("Checks TODO")),
+            plugin_version: Some(String::from("0.1.0")),
+            default_enabled: false,
+            disabled_by_config: false,
+        };
+        let out = render_to_string(|w| render_rule_explain(w, &info));
+        assert!(out.contains("source:   plugin (v0.1.0)"), "{out}");
+        assert!(out.contains("summary:  Checks TODO"), "{out}");
+        assert!(out.contains("status:   enabled"), "{out}");
+        assert!(
+            out.contains("severity: error (overridden by config)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("options:  {\"word\":\"TODO\"} (from config)"),
+            "{out}"
+        );
     }
 
     #[test]
