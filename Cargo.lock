@@ -1874,6 +1874,7 @@ dependencies = [
  "tzlint",
  "tzlint_ast",
  "tzlint_core",
+ "tzlint_lsp",
  "tzlint_morphology_native",
  "tzlint_pdk",
  "tzlint_rules",
@@ -1901,7 +1902,12 @@ dependencies = [
 name = "tzlint_lsp"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+ "tzlint",
+ "tzlint_ast",
  "tzlint_core",
+ "tzlint_pdk",
+ "tzlint_rules",
 ]
 
 [[package]]
