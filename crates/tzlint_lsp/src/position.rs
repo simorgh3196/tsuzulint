@@ -2,8 +2,9 @@
 //!
 //! Diagnostics carry absolute byte spans into the document. LSP addresses text as 0-based
 //! `(line, character)` pairs, where `character` is either a UTF-16 code-unit offset (the
-//! default) or a UTF-8 byte offset when the client negotiates `"utf-8"`. [`LineIndex`] from
-//! `tzlint_core` provides the shared line/UTF-16 column mapping.
+//! default) or a UTF-8 byte offset when the client negotiates `"utf-8"`. Per LSP 3.17,
+//! `\r\n`, `\n`, and standalone `\r` are all line terminators; [`LspLineIndex`] handles all
+//! three consistently for both encodings.
 
 use tzlint_core::LineIndex;
 use tzlint_pdk::Severity;
@@ -38,53 +39,114 @@ pub struct Position {
     pub character: u32,
 }
 
+/// Line index that treats `\n`, `\r\n`, and standalone `\r` as line terminators per LSP 3.17.
+#[derive(Debug, Clone)]
+pub struct LspLineIndex {
+    /// Byte offset where each line starts (always starts with `0`).
+    line_starts: Vec<usize>,
+    /// Content end offset (excluding line terminator) for each line.
+    line_ends: Vec<usize>,
+}
+
+impl LspLineIndex {
+    /// Build a line index over `text`.
+    #[must_use]
+    pub fn new(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut line_starts = vec![0usize];
+        let mut line_ends = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes.get(i).copied() {
+                Some(b'\r') => {
+                    line_ends.push(i);
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    line_starts.push(i);
+                }
+                Some(b'\n') => {
+                    line_ends.push(i);
+                    i += 1;
+                    line_starts.push(i);
+                }
+                _ => i += 1,
+            }
+        }
+        line_ends.push(bytes.len());
+        LspLineIndex {
+            line_starts,
+            line_ends,
+        }
+    }
+
+    /// Map an absolute byte `offset` into `text` to a 0-based LSP [`Position`].
+    #[must_use]
+    pub fn position(&self, text: &str, offset: u32, encoding: PositionEncoding) -> Position {
+        let mut end = (offset as usize).min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let line = self
+            .line_starts
+            .partition_point(|&start| start <= end)
+            .saturating_sub(1);
+        let line_start = self.line_starts.get(line).copied().unwrap_or(0);
+        let line_end = self.line_ends.get(line).copied().unwrap_or(text.len());
+        let clamped_end = end.min(line_end);
+        let slice = text.get(line_start..clamped_end).unwrap_or("");
+        let character = match encoding {
+            PositionEncoding::Utf16 => slice.encode_utf16().count() as u32,
+            PositionEncoding::Utf8 => slice.len() as u32,
+        };
+        Position {
+            line: line as u32,
+            character,
+        }
+    }
+
+    /// Map an absolute byte range `[start, end)` to an LSP `(start, end)` position pair.
+    #[must_use]
+    pub fn range(
+        &self,
+        text: &str,
+        start: u32,
+        end: u32,
+        encoding: PositionEncoding,
+    ) -> (Position, Position) {
+        (
+            self.position(text, start, encoding),
+            self.position(text, end, encoding),
+        )
+    }
+}
+
 /// Map an absolute byte `offset` into `text` to a 0-based LSP [`Position`].
 ///
-/// `index` must have been built from the same `text`. Out-of-range or non-char-boundary
-/// offsets are clamped by [`LineIndex`], never panicking. Lines are always 0-based in LSP
-/// (whereas [`LineIndex::position`] reports 1-based lines).
+/// `_index` is accepted for API compatibility with [`LineIndex`]; line breaks follow LSP 3.17
+/// (`\r\n`, `\n`, and standalone `\r`).
 #[must_use]
 pub fn lsp_position(
     text: &str,
-    index: &LineIndex,
+    _index: &LineIndex,
     offset: u32,
     encoding: PositionEncoding,
 ) -> Position {
-    let (line1, _) = index.position(text, offset);
-    let line = line1.saturating_sub(1);
-    let character = match encoding {
-        PositionEncoding::Utf16 => index.utf16_column(text, offset).saturating_sub(1),
-        PositionEncoding::Utf8 => utf8_column(text, offset),
-    };
-    Position { line, character }
-}
-
-/// Count UTF-8 bytes from the start of `offset`'s line, clamping to a char boundary.
-fn utf8_column(text: &str, offset: u32) -> u32 {
-    let mut end = (offset as usize).min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let line_start = text
-        .get(..end)
-        .and_then(|prefix| prefix.rfind('\n'))
-        .map_or(0, |newline| newline + 1);
-    end.saturating_sub(line_start) as u32
+    LspLineIndex::new(text).position(text, offset, encoding)
 }
 
 /// Map an absolute byte range `[start, end)` to an LSP `(start, end)` position pair.
 #[must_use]
 pub fn lsp_range(
     text: &str,
-    index: &LineIndex,
+    _index: &LineIndex,
     start: u32,
     end: u32,
     encoding: PositionEncoding,
 ) -> (Position, Position) {
-    (
-        lsp_position(text, index, start, encoding),
-        lsp_position(text, index, end, encoding),
-    )
+    LspLineIndex::new(text).range(text, start, end, encoding)
 }
 
 /// Map a [`Severity`] to the LSP `DiagnosticSeverity` numeric code:
@@ -104,8 +166,8 @@ mod tests {
     use super::*;
 
     fn pos(text: &str, offset: u32, encoding: PositionEncoding) -> (u32, u32) {
-        let index = LineIndex::new(text);
-        let p = lsp_position(text, &index, offset, encoding);
+        let index = LspLineIndex::new(text);
+        let p = index.position(text, offset, encoding);
         (p.line, p.character)
     }
 
@@ -117,6 +179,30 @@ mod tests {
         assert_eq!(pos(text, 6, PositionEncoding::Utf16), (1, 0));
         assert_eq!(pos(text, 6, PositionEncoding::Utf8), (1, 0));
         assert_eq!(pos(text, 8, PositionEncoding::Utf8), (1, 2));
+    }
+
+    #[test]
+    fn standalone_cr_crlf_and_lf_are_all_line_breaks() {
+        for (text, b_offset) in [("a\nb", 2), ("a\rb", 2), ("a\r\nb", 3)] {
+            assert_eq!(
+                pos(text, b_offset, PositionEncoding::Utf16),
+                (1, 0),
+                "utf16 text={text:?}"
+            );
+            assert_eq!(
+                pos(text, b_offset, PositionEncoding::Utf8),
+                (1, 0),
+                "utf8 text={text:?}"
+            );
+        }
+        // Mixed terminators.
+        let mixed = "a\rb\r\nc\nd";
+        assert_eq!(pos(mixed, 2, PositionEncoding::Utf16), (1, 0));
+        assert_eq!(pos(mixed, 5, PositionEncoding::Utf16), (2, 0));
+        assert_eq!(pos(mixed, 7, PositionEncoding::Utf16), (3, 0));
+        assert_eq!(pos(mixed, 2, PositionEncoding::Utf8), (1, 0));
+        assert_eq!(pos(mixed, 5, PositionEncoding::Utf8), (2, 0));
+        assert_eq!(pos(mixed, 7, PositionEncoding::Utf8), (3, 0));
     }
 
     #[test]

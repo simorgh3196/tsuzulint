@@ -2440,6 +2440,27 @@ mod tests {
 
         let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
         let mut server = tzlint_lsp::LspServer::new(config.clone(), None);
+        lsp_message(
+            &mut server,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {
+                        "textDocument": {
+                            "codeAction": {
+                                "codeActionLiteralSupport": {
+                                    "codeActionKind": {
+                                        "valueSet": ["quickfix", "source.fixAll"]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
         let published = lsp_open_and_publish(&mut server, "file:///tmp/a.md", text);
         let lsp_diags = lsp_diagnostics_for_parity(&published);
         assert_eq!(lsp_diags, cli_diags, "CLI/LSP diagnostics diverged");
@@ -2476,6 +2497,27 @@ mod tests {
 
         let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
         let mut server = tzlint_lsp::LspServer::new(config.clone(), None);
+        lsp_message(
+            &mut server,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {
+                        "textDocument": {
+                            "codeAction": {
+                                "codeActionLiteralSupport": {
+                                    "codeActionKind": {
+                                        "valueSet": ["quickfix", "source.fixAll"]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
         let published = lsp_open_and_publish(&mut server, "file:///tmp/data.csv", text);
         let lsp_diags = lsp_diagnostics_for_parity(&published);
         assert_eq!(lsp_diags, cli_diags, "CLI/LSP CSV diagnostics diverged");

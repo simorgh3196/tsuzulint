@@ -14,13 +14,13 @@ use serde_json::{Value, json};
 use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map};
 use tzlint_ast::Span;
 use tzlint_core::{
-    ColumnSelector, Config, LineIndex, MorphologyRegistry, ProcessorConfig, RegionRules, Registry,
+    ColumnSelector, Config, MorphologyRegistry, ProcessorConfig, RegionRules, Registry,
     lint_document,
 };
 use tzlint_pdk::{Diagnostic, Rule, Severity};
 
 use crate::framing::{encode_frame, parse_next_frame};
-use crate::position::{Position, PositionEncoding, lsp_range, severity_to_lsp};
+use crate::position::{LspLineIndex, Position, PositionEncoding, severity_to_lsp};
 
 /// A per-format lint plan: the processor config and resolved rule sets, built once at server
 /// construction from the shared `tzlint` rule resolver.
@@ -178,7 +178,9 @@ pub struct LspServer {
     docs: BTreeMap<String, String>,
     diags: BTreeMap<String, Vec<Diagnostic>>,
     encoding: PositionEncoding,
+    initialize_received: bool,
     initialized: bool,
+    code_action_literal_support: bool,
     shutdown_requested: bool,
     exit_requested: bool,
 }
@@ -201,7 +203,9 @@ impl LspServer {
             docs: BTreeMap::new(),
             diags: BTreeMap::new(),
             encoding: PositionEncoding::default(),
+            initialize_received: false,
             initialized: false,
+            code_action_literal_support: false,
             shutdown_requested: false,
             exit_requested: false,
         }
@@ -258,13 +262,12 @@ impl LspServer {
 
     /// Encode a `textDocument/publishDiagnostics` notification body.
     fn publish_diagnostics_json(&self, uri: &str, text: &str, diags: &[Diagnostic]) -> String {
-        let index = LineIndex::new(text);
+        let index = LspLineIndex::new(text);
         let items: Vec<Value> = diags
             .iter()
             .map(|diagnostic| {
-                let (start, end) = lsp_range(
+                let (start, end) = index.range(
                     text,
-                    &index,
                     diagnostic.span.start,
                     diagnostic.span.end,
                     self.encoding,
@@ -312,19 +315,21 @@ impl LspServer {
 
     /// Build the code actions for `request`.
     fn code_actions(&self, request: &CodeActionRequest) -> Vec<Value> {
+        if !self.code_action_literal_support {
+            return Vec::new();
+        }
         let Some(text) = self.docs.get(&request.uri) else {
             return Vec::new();
         };
-        let index = LineIndex::new(text);
+        let index = LspLineIndex::new(text);
         let mut actions = Vec::new();
         if let Some(diagnostics) = self.diags.get(&request.uri) {
             for diagnostic in diagnostics {
                 if diagnostic.fixes.is_empty() {
                     continue;
                 }
-                let (start, end) = lsp_range(
+                let (start, end) = index.range(
                     text,
-                    &index,
                     diagnostic.span.start,
                     diagnostic.span.end,
                     self.encoding,
@@ -334,16 +339,17 @@ impl LspServer {
                         .fixes
                         .iter()
                         .map(|fix| {
-                            let (fix_start, fix_end) = lsp_range(
+                            let (raw_start, raw_end, replacement) = expand_crlf_boundary(
                                 text,
-                                &index,
-                                fix.span.start,
-                                fix.span.end,
-                                self.encoding,
+                                fix.span.start as usize,
+                                fix.span.end as usize,
+                                &fix.replacement,
                             );
+                            let (fix_start, fix_end) =
+                                index.range(text, raw_start, raw_end, self.encoding);
                             json!({
                                 "range": range_json(fix_start, fix_end),
-                                "newText": fix.replacement,
+                                "newText": replacement,
                             })
                         })
                         .collect();
@@ -375,11 +381,11 @@ impl LspServer {
         &self,
         uri: &str,
         text: &str,
-        index: &LineIndex,
+        index: &LspLineIndex,
     ) -> Option<(Position, Position, String)> {
         let fixed = self.fix_all_text(uri, text)?;
         let (start, end, new_text) = minimal_single_edit(text, &fixed)?;
-        let (lsp_start, lsp_end) = lsp_range(text, index, start, end, self.encoding);
+        let (lsp_start, lsp_end) = index.range(text, start, end, self.encoding);
         Some((lsp_start, lsp_end, new_text))
     }
 
@@ -407,8 +413,35 @@ impl LspServer {
         };
         let params = object.get("params").cloned().unwrap_or(Value::Null);
 
+        // LSP 3.17 lifecycle guards:
+        // - Before `initialize`, reject requests with -32002 and drop non-`exit` notifications.
+        // - After `shutdown`, reject requests with -32600 and drop non-`exit` notifications.
+        if method == "exit" {
+            self.exit_requested = true;
+            return out;
+        }
+        if !self.initialize_received && method != "initialize" {
+            if let Some(id) = id {
+                out.push(error_response(id, -32002, "Server not initialized"));
+            }
+            return out;
+        }
+        if self.shutdown_requested {
+            if let Some(id) = id {
+                out.push(error_response(id, -32600, "Invalid Request"));
+            }
+            return out;
+        }
+
         match method {
             "initialize" => {
+                if self.initialize_received {
+                    if let Some(id) = id {
+                        out.push(error_response(id, -32600, "Invalid Request"));
+                    }
+                    return out;
+                }
+                self.initialize_received = true;
                 let prefers_utf8 = params
                     .pointer("/capabilities/general/positionEncodings")
                     .and_then(Value::as_array)
@@ -423,15 +456,26 @@ impl LspServer {
                 } else {
                     PositionEncoding::Utf16
                 };
+                self.code_action_literal_support = params
+                    .pointer("/capabilities/textDocument/codeAction/codeActionLiteralSupport")
+                    .is_some_and(Value::is_object);
                 if let Some(id) = id {
-                    let result = json!({
-                        "capabilities": {
-                            "positionEncoding": self.encoding.as_lsp_str(),
-                            "textDocumentSync": 1,
-                            "codeActionProvider": {
+                    let mut capabilities = serde_json::Map::new();
+                    capabilities.insert(
+                        "positionEncoding".to_string(),
+                        Value::String(self.encoding.as_lsp_str().to_string()),
+                    );
+                    capabilities.insert("textDocumentSync".to_string(), json!(1));
+                    if self.code_action_literal_support {
+                        capabilities.insert(
+                            "codeActionProvider".to_string(),
+                            json!({
                                 "codeActionKinds": ["quickfix", "source.fixAll.tzlint"]
-                            }
-                        },
+                            }),
+                        );
+                    }
+                    let result = json!({
+                        "capabilities": Value::Object(capabilities),
                         "serverInfo": {
                             "name": "tzlint",
                             "version": env!("CARGO_PKG_VERSION")
@@ -570,6 +614,33 @@ fn parse_code_action_params(params: &Value) -> Option<CodeActionRequest> {
     Some(CodeActionRequest { uri, start, end })
 }
 
+/// Expand `[start, end)` and `replacement` so neither boundary splits a `\r\n` (CRLF) pair,
+/// which cannot be represented as an LSP line/character position.
+fn expand_crlf_boundary(
+    text: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
+) -> (u32, u32, String) {
+    let bytes = text.as_bytes();
+    let mut s = start.min(bytes.len());
+    let mut e = end.max(s).min(bytes.len());
+    let prepend_cr = s > 0 && bytes.get(s - 1) == Some(&b'\r') && bytes.get(s) == Some(&b'\n');
+    let append_lf = e > 0 && bytes.get(e - 1) == Some(&b'\r') && bytes.get(e) == Some(&b'\n');
+    let mut out =
+        String::with_capacity(replacement.len() + usize::from(prepend_cr) + usize::from(append_lf));
+    if prepend_cr {
+        s -= 1;
+        out.push('\r');
+    }
+    out.push_str(replacement);
+    if append_lf {
+        e += 1;
+        out.push('\n');
+    }
+    (s as u32, e as u32, out)
+}
+
 /// Compute a minimal single replacement transforming `old` into `new`:
 /// returns `(old_start, old_end, new_text)` in byte offsets into `old`.
 fn minimal_single_edit(old: &str, new: &str) -> Option<(u32, u32, String)> {
@@ -601,8 +672,8 @@ fn minimal_single_edit(old: &str, new: &str) -> Option<(u32, u32, String)> {
     }
     let old_end = old.len() - suffix;
     let new_end = new.len() - suffix;
-    let replacement = new.get(prefix..new_end)?.to_string();
-    Some((prefix as u32, old_end as u32, replacement))
+    let replacement = new.get(prefix..new_end)?;
+    Some(expand_crlf_boundary(old, prefix, old_end, replacement))
 }
 
 /// Run the LSP server loop over arbitrary reader/writer streams (used by [`run_stdio`] and
@@ -711,8 +782,44 @@ mod tests {
             .find(|diagnostic| diagnostic.get("code").and_then(Value::as_str) == Some(code))
     }
 
+    fn init_server(server: &mut LspServer, capabilities: Value) {
+        call(
+            server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": { "capabilities": capabilities }
+            }),
+        );
+        call(
+            server,
+            json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+        );
+    }
+
+    fn code_action_caps() -> Value {
+        json!({
+            "textDocument": {
+                "codeAction": {
+                    "codeActionLiteralSupport": {
+                        "codeActionKind": {
+                            "valueSet": ["quickfix", "source.fixAll"]
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn initialized_server(config_json: &str) -> LspServer {
+        let mut server = server_from_json(config_json);
+        init_server(&mut server, code_action_caps());
+        server
+    }
+
     #[test]
-    fn initialize_defaults_to_utf16_and_advertises_capabilities() {
+    fn initialize_defaults_to_utf16_and_omits_code_action_without_literal_support() {
         let mut server = server_from_json("{}");
         let out = call(
             &mut server,
@@ -725,11 +832,11 @@ mod tests {
             "utf-16"
         );
         assert_eq!(out[0]["result"]["capabilities"]["textDocumentSync"], 1);
-        let kinds = out[0]["result"]["capabilities"]["codeActionProvider"]["codeActionKinds"]
-            .as_array()
-            .unwrap();
-        assert!(kinds.iter().any(|k| k == "quickfix"));
-        assert!(kinds.iter().any(|k| k == "source.fixAll.tzlint"));
+        assert!(
+            out[0]["result"]["capabilities"]
+                .get("codeActionProvider")
+                .is_none()
+        );
         assert_eq!(out[0]["result"]["serverInfo"]["name"], "tzlint");
         assert!(
             !out[0]["result"]["serverInfo"]["version"]
@@ -738,6 +845,99 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(server.position_encoding(), PositionEncoding::Utf16);
+    }
+
+    #[test]
+    fn initialize_advertises_code_action_when_literal_support_is_declared() {
+        let mut server = server_from_json("{}");
+        let out = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "capabilities": code_action_caps() }
+            }),
+        );
+        let kinds = out[0]["result"]["capabilities"]["codeActionProvider"]["codeActionKinds"]
+            .as_array()
+            .unwrap();
+        assert!(kinds.iter().any(|k| k == "quickfix"));
+        assert!(kinds.iter().any(|k| k == "source.fixAll.tzlint"));
+    }
+
+    #[test]
+    fn rejects_requests_and_drops_notifications_before_initialize_and_after_shutdown() {
+        let mut server = server_from_json("{}");
+        let before_req = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/a.md"},
+                    "range": {"start":{"line":0,"character":0},"end":{"line":0,"character":0}}
+                }
+            }),
+        );
+        assert_eq!(before_req[0]["error"]["code"], -32002);
+        let before_notif = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": "file:///tmp/a.md", "text": "x"}}
+            }),
+        );
+        assert!(before_notif.is_empty());
+
+        init_server(&mut server, json!({}));
+        let dup_init = call(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}),
+        );
+        assert_eq!(dup_init[0]["error"]["code"], -32600);
+
+        let shut = call(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        );
+        assert_eq!(shut[0]["result"], Value::Null);
+        let after_req = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/a.md"},
+                    "range": {"start":{"line":0,"character":0},"end":{"line":0,"character":0}}
+                }
+            }),
+        );
+        assert_eq!(after_req[0]["error"]["code"], -32600);
+        let after_notif = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": "file:///tmp/a.md", "text": "x"}}
+            }),
+        );
+        assert!(after_notif.is_empty());
+    }
+
+    #[test]
+    fn minimal_single_edit_never_splits_crlf() {
+        assert_eq!(
+            minimal_single_edit("a\r\nb", "a\nb"),
+            Some((1, 3, "\n".to_string()))
+        );
+        assert_eq!(
+            expand_crlf_boundary("a\r\nb", 2, 2, "X"),
+            (1, 3, "\rX\n".to_string())
+        );
     }
 
     #[test]
@@ -766,6 +966,10 @@ mod tests {
     #[test]
     fn initialized_notification_is_silent() {
         let mut server = server_from_json("{}");
+        call(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        );
         let out = call(
             &mut server,
             json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
@@ -776,7 +980,7 @@ mod tests {
 
     #[test]
     fn did_open_change_save_close_lifecycle_publishes_diagnostics() {
-        let mut server = server_from_json(r#"{ "language": "ja" }"#);
+        let mut server = initialized_server(r#"{ "language": "ja" }"#);
         let uri = "file:///tmp/a.md";
 
         let opened = call(
@@ -862,7 +1066,7 @@ mod tests {
 
     #[test]
     fn parse_error_is_reported_as_diagnostic_at_zero() {
-        let mut server = server_from_json("{}");
+        let mut server = initialized_server("{}");
         let deep = format!("{}x\n", "> ".repeat(1001));
         let out = call(
             &mut server,
@@ -887,7 +1091,7 @@ mod tests {
 
     #[test]
     fn code_action_emits_quickfix_and_fix_all() {
-        let mut server = server_from_json(
+        let mut server = initialized_server(
             r#"{ "language": "ja", "rules": { "ja-no-space-between-full-width": true } }"#,
         );
         let uri = "file:///tmp/a.md";
@@ -1024,7 +1228,7 @@ mod tests {
 
     #[test]
     fn error_responses_have_the_right_codes() {
-        let mut server = server_from_json("{}");
+        let mut server = initialized_server("{}");
 
         let malformed = server
             .handle_message("{ not valid json")

@@ -136,6 +136,13 @@ pub fn parse_next_frame(buf: &[u8], pos: usize) -> Result<Option<(String, usize)
         return Ok(None);
     }
     let Some(header_end) = find_header_end(buf, pos) else {
+        let pending = buf.len() - pos;
+        if pending > MAX_FRAME_SIZE {
+            return Err(FrameError::TooLarge {
+                length: pending as u64,
+                max: MAX_FRAME_SIZE,
+            });
+        }
         return Ok(None);
     };
     let mut content_length: Option<u64> = None;
@@ -298,6 +305,18 @@ mod tests {
         let (body, next) = parse_next_frame(raw, 0).unwrap().unwrap();
         assert_eq!(body, "");
         assert_eq!(next, raw.len());
+    }
+
+    #[test]
+    fn rejects_oversized_unterminated_header() {
+        let raw = vec![b'X'; MAX_FRAME_SIZE + 1];
+        assert_eq!(
+            parse_next_frame(&raw, 0),
+            Err(FrameError::TooLarge {
+                length: (MAX_FRAME_SIZE + 1) as u64,
+                max: MAX_FRAME_SIZE,
+            })
+        );
     }
 
     #[test]
