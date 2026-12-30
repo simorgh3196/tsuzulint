@@ -69,6 +69,41 @@ pub fn is_fullwidth_alpha(c: char) -> bool {
     matches!(c as u32, 0xFF21..=0xFF3A | 0xFF41..=0xFF5A)
 }
 
+/// Whether `c` is a full-width Japanese character: Hiragana, Katakana, Han/Kanji (including
+/// Extension A/B+ and compatibility ideographs) or the iteration marks `々`/`〇`/`〻`.
+pub fn is_japanese_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0x20000..=0x2FA1F // CJK Extension B+ / Compatibility Ideographs Supplement
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0x3005 // 々
+            | 0x3007 // 〇
+            | 0x303B // 〻
+    )
+}
+
+/// Whether `c` is one of the Japanese sentence punctuation marks `、` or `。`.
+pub fn is_japanese_punctuation(c: char) -> bool {
+    matches!(c, '、' | '。')
+}
+
+/// The character immediately before byte index `idx`, together with its byte offset.
+pub fn prev_char(text: &str, idx: usize) -> Option<(usize, char)> {
+    let before = text.get(..idx)?;
+    let c = before.chars().next_back()?;
+    Some((idx.checked_sub(c.len_utf8())?, c))
+}
+
+/// The character starting at byte index `idx`.
+pub fn next_char(text: &str, idx: usize) -> Option<(usize, char)> {
+    let c = text.get(idx..)?.chars().next()?;
+    Some((idx, c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +146,25 @@ mod tests {
         assert!(is_fullwidth_alpha('Ａ'));
         assert!(is_fullwidth_alpha('ｚ'));
         assert!(!is_fullwidth_alpha('A'));
+    }
+
+    #[test]
+    fn japanese_char_classes_and_neighbors() {
+        assert!(is_japanese_char('あ'));
+        assert!(is_japanese_char('ア'));
+        assert!(is_japanese_char('漢'));
+        assert!(is_japanese_char('々'));
+        assert!(!is_japanese_char('。'));
+        assert!(!is_japanese_char('A'));
+        assert!(is_japanese_punctuation('、'));
+        assert!(is_japanese_punctuation('。'));
+        assert!(!is_japanese_punctuation('!'));
+
+        let text = "あA";
+        assert_eq!(prev_char(text, 3), Some((0, 'あ')));
+        assert_eq!(prev_char(text, 0), None);
+        assert_eq!(next_char(text, 3), Some((3, 'A')));
+        assert_eq!(next_char(text, 4), None);
+        assert_eq!(prev_char(text, 2), None); // not a char boundary
     }
 }

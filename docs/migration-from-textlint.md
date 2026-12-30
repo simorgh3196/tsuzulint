@@ -17,7 +17,7 @@ migration is a config translation rather than a rewrite. The linting still runs 
 | Config file | `.textlintrc.{json,yml,…}` | `.tzlintrc.{jsonc,json,yaml,yml}` |
 | Preset | `preset-ja-technical-writing` | `extends: "ja-technical-writing"` |
 | Terminology | `textlint-rule-prh` (`.prh.yml`) | `ja-prh` rule (imports the same `.prh.yml`) |
-| Rule activation | opt-in (rules listed are on) | **opt-out** (every built-in rule is on; set `false` to disable) |
+| Rule activation | opt-in (rules listed are on) | **opt-out** (default-enabled built-in rules are on; set `false` to disable) |
 
 ## 1. Install and initialize
 
@@ -64,9 +64,10 @@ Key differences to keep in mind:
 - **Markdown is built in** — there is no `plugins` key; TsuzuLint parses Markdown natively.
 - **Per-rule options move under `options`** — textlint's `"rule": { "max": 100 }` becomes
   `"rule": { "options": { "max": 100 } }`. Severity is a sibling key (`{ "severity": "error" }`).
-- **Activation is opt-out** — listing a rule is not what turns it on (every built-in rule is on by
-  default). Disable a rule with `false`, exactly as textlint does. To run a *narrow* set, disable
-  the rest explicitly.
+- **Activation is opt-out** — listing a rule is not what turns it on (default-enabled built-in
+  rules are on by default; the deprecated markdownlint rules and the opt-in Japanese spacing rules
+  are off until enabled). Disable a rule with `false`, exactly as textlint does. To run a *narrow*
+  set, disable the rest explicitly.
 - **`language: ja`** — set it (or extend a `ja-*` preset, which implies it) so the Japanese rules
   run; with `language` unset only the language-neutral rules fire. See the
   [config reference](config-reference.md).
@@ -110,6 +111,12 @@ configured** (the engine skips them otherwise), so the preset never silently req
 TsuzuLint also ships two rules with no upstream-preset counterpart: `no-mixed-zenkaku-hankaku-alphabet`
 (bundled in `ja-technical-writing`) and `no-todo`.
 
+The off-preset spacing rules from `textlint-rule-preset-ja-spacing` are available as **opt-in**
+built-in rules (disabled by default, and not bundled into the `ja-*` presets):
+`ja-space-between-half-and-full-width`, `ja-space-around-code`, `ja-space-around-link`,
+`ja-space-after-exclamation`, `ja-space-after-question`, `ja-no-space-between-full-width`, and
+`ja-no-space-around-parentheses`. Enable them explicitly in `rules`.
+
 ## 4. `prh` terminology dictionaries
 
 Existing `prh` `.prh.yml` dictionaries (as used by `textlint-rule-prh`) load directly into the
@@ -131,8 +138,8 @@ for the rule-by-rule parity design.
 
 ## What's not covered yet
 
-- **Off-preset prose rules** outside `textlint-rule-preset-ja-technical-writing` — e.g. pangu-style
-  spacing (`ja-space-between-half-and-full-width` and friends) — are not implemented yet.
+- **Other off-preset prose rules** outside `textlint-rule-preset-ja-technical-writing` (beyond
+  the opt-in spacing rules listed above) are not implemented yet.
 - **Custom textlint rules / plugins** authored in JavaScript do not run; TsuzuLint rules are
   authored against the Rust PDK (no binary rule-API compatibility). A WebAssembly plugin ABI is on
   the roadmap (M3).
