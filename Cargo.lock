@@ -1848,6 +1848,7 @@ dependencies = [
 name = "tzlint_abi"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "rkyv",
  "tzlint_ast",
 ]

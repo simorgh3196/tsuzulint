@@ -7,6 +7,8 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use rkyv::util::AlignedVec;
+
 use crate::ABI_VERSION;
 
 /// The directory magic (`"TZLD"`).
@@ -33,6 +35,7 @@ const _: () = {
     assert!(DIR_ENTRY_SIZE == 32);
     assert!(DIR_NAME_LEN == 16);
     assert!(DIR_PAYLOAD_ALIGN == 16);
+    assert!(AlignedVec::<16>::ALIGNMENT >= DIR_PAYLOAD_ALIGN);
 };
 
 /// The parsed directory header.
@@ -288,6 +291,18 @@ impl InterfaceDirBuilder {
         }
 
         Ok(out)
+    }
+
+    /// Finish the directory into a 16-byte-aligned buffer, ready for host-side use.
+    ///
+    /// The bytes are identical to [`finish`](Self::finish), but the allocation is aligned
+    /// to at least [`DIR_PAYLOAD_ALIGN`] so the buffer's base address satisfies the
+    /// aligned-archive guarantees expected by the host boundary.
+    pub fn finish_aligned(&self) -> Result<AlignedVec, DirError> {
+        let bytes = self.finish()?;
+        let mut aligned = AlignedVec::with_capacity(bytes.len());
+        aligned.extend_from_slice(&bytes);
+        Ok(aligned)
     }
 }
 
