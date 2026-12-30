@@ -23,7 +23,7 @@ impl UlStartLeft {
     /// Construct the rule.
     pub fn new() -> Self {
         UlStartLeft {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).default_off(),
         }
     }
 }

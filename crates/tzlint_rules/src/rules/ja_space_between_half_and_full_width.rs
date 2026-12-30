@@ -38,7 +38,9 @@ impl JaSpaceBetweenHalfAndFullWidth {
     /// Construct with the defaults: `space: "never"`, `exceptPunctuation: true`.
     pub fn new() -> Self {
         Self {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT])
+                .for_language(Lang::JA)
+                .default_off(),
             mode: SpaceMode::Never,
             except_punctuation: true,
         }

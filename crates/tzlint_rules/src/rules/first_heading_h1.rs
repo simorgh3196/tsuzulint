@@ -17,7 +17,7 @@ impl FirstHeadingH1 {
     /// Construct the rule.
     pub fn new() -> Self {
         FirstHeadingH1 {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]).default_off(),
         }
     }
 }

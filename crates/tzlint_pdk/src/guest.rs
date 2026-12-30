@@ -187,19 +187,24 @@ pub type PackRuleFactory = Box<dyn Fn(Option<&str>) -> Result<Box<dyn Rule>, Str
 /// demand from optional options JSON via a [`PackRuleFactory`]. Supplying an optional
 /// static `id` via [`with_id`](Self::with_id) lets the guest skip constructing inactive
 /// rules altogether when `run-config` is present.
+///
+/// The `default_enabled` field is `Option<bool>`: `None` inherits
+/// [`RuleMeta::is_default_enabled`](crate::RuleMeta::is_default_enabled), while `Some(true)`
+/// or `Some(false)` overrides it (and `Some(false)` skips constructing lazy/factory rules
+/// when no `run-config` is supplied).
 pub enum RuleDescriptor<'a> {
     /// A borrowed static rule.
-    Borrowed(&'a dyn Rule, bool),
+    Borrowed(&'a dyn Rule, Option<bool>),
     /// An owned static rule.
-    Owned(Box<dyn Rule>, bool),
+    Owned(Box<dyn Rule>, Option<bool>),
     /// A lazily constructed static rule.
     Lazy {
         /// Optional static rule id for zero-construction skipping when inactive.
         id: Option<&'a str>,
         /// Constructor invoked only when this rule must be inspected or executed.
         constructor: PackRuleConstructor,
-        /// Whether this rule is enabled by default when no run config is present.
-        default_enabled: bool,
+        /// Explicit `default_enabled` override, or `None` to inherit `rule.meta().is_default_enabled()`.
+        default_enabled: Option<bool>,
     },
     /// A factory invoked with the per-rule options JSON.
     Factory {
@@ -207,43 +212,43 @@ pub enum RuleDescriptor<'a> {
         id: Option<&'a str>,
         /// Factory that builds the rule for one lint pass.
         factory: PackRuleFactory,
-        /// Whether this rule is enabled by default when no run config is present.
-        default_enabled: bool,
+        /// Explicit `default_enabled` override, or `None` to inherit `rule.meta().is_default_enabled()`.
+        default_enabled: Option<bool>,
     },
 }
 
 impl<'a> RuleDescriptor<'a> {
     /// Wrap an owned static rule evaluated into the descriptor.
-    pub fn from_rule<R: Rule + 'static>(rule: R, default_enabled: bool) -> Self {
-        Self::Owned(Box::new(rule), default_enabled)
+    pub fn from_rule<R: Rule + 'static>(rule: R, default_enabled: impl Into<Option<bool>>) -> Self {
+        Self::Owned(Box::new(rule), default_enabled.into())
     }
 
     /// Wrap a borrowed static rule.
-    pub fn from_ref(rule: &'a dyn Rule, default_enabled: bool) -> Self {
-        Self::Borrowed(rule, default_enabled)
+    pub fn from_ref(rule: &'a dyn Rule, default_enabled: impl Into<Option<bool>>) -> Self {
+        Self::Borrowed(rule, default_enabled.into())
     }
 
     /// Wrap a lazily constructed static rule.
-    pub fn from_lazy<F>(constructor: F, default_enabled: bool) -> Self
+    pub fn from_lazy<F>(constructor: F, default_enabled: impl Into<Option<bool>>) -> Self
     where
         F: Fn() -> Box<dyn Rule> + 'static,
     {
         Self::Lazy {
             id: None,
             constructor: Box::new(constructor),
-            default_enabled,
+            default_enabled: default_enabled.into(),
         }
     }
 
     /// Wrap an options-aware factory.
-    pub fn from_factory<F>(factory: F, default_enabled: bool) -> Self
+    pub fn from_factory<F>(factory: F, default_enabled: impl Into<Option<bool>>) -> Self
     where
         F: Fn(Option<&str>) -> Result<Box<dyn Rule>, String> + 'static,
     {
         Self::Factory {
             id: None,
             factory: Box::new(factory),
-            default_enabled,
+            default_enabled: default_enabled.into(),
         }
     }
 
@@ -260,7 +265,7 @@ impl<'a> RuleDescriptor<'a> {
         self
     }
 
-    fn default_enabled(&self) -> bool {
+    fn default_enabled_override(&self) -> Option<bool> {
         match self {
             Self::Borrowed(_, default_enabled)
             | Self::Owned(_, default_enabled)
@@ -546,17 +551,27 @@ unsafe fn lint_pack(
         }
         None => {
             for descriptor in descriptors {
-                if !descriptor.default_enabled() {
+                let enabled_override = descriptor.default_enabled_override();
+                if enabled_override == Some(false) {
                     continue;
                 }
-                let (slot, severity) = match descriptor {
+                let (slot, severity, meta_default_enabled) = match descriptor {
                     RuleDescriptor::Borrowed(rule, _) => {
-                        (RuleSlot::Static(*rule), rule.meta().default_severity)
+                        let meta = rule.meta();
+                        (
+                            RuleSlot::Static(*rule),
+                            meta.default_severity,
+                            meta.is_default_enabled(),
+                        )
                     }
-                    RuleDescriptor::Owned(rule, _) => (
-                        RuleSlot::Static(rule.as_ref()),
-                        rule.meta().default_severity,
-                    ),
+                    RuleDescriptor::Owned(rule, _) => {
+                        let meta = rule.meta();
+                        (
+                            RuleSlot::Static(rule.as_ref()),
+                            meta.default_severity,
+                            meta.is_default_enabled(),
+                        )
+                    }
                     RuleDescriptor::Lazy {
                         id, constructor, ..
                     } => {
@@ -570,7 +585,8 @@ unsafe fn lint_pack(
                             ));
                         }
                         let severity = rule.meta().default_severity;
-                        (RuleSlot::Owned(rule), severity)
+                        let meta_enabled = rule.meta().is_default_enabled();
+                        (RuleSlot::Owned(rule), severity, meta_enabled)
                     }
                     RuleDescriptor::Factory { id, factory, .. } => {
                         let rule = factory(None)
@@ -584,9 +600,13 @@ unsafe fn lint_pack(
                             ));
                         }
                         let severity = rule.meta().default_severity;
-                        (RuleSlot::Owned(rule), severity)
+                        let meta_enabled = rule.meta().is_default_enabled();
+                        (RuleSlot::Owned(rule), severity, meta_enabled)
                     }
                 };
+                if !enabled_override.unwrap_or(meta_default_enabled) {
+                    continue;
+                }
                 selected.push((slot, severity, None));
             }
         }
@@ -655,15 +675,16 @@ pub unsafe fn handle_lint_dir_pack(
 
 /// Lint a file with a single static rule.
 ///
-/// Single-rule wrapper around [`handle_lint_dir_pack`]; the rule is treated as
-/// `default_enabled` and still honors an explicit `run-config` when present.
+/// Single-rule wrapper around [`handle_lint_dir_pack`]; inherits
+/// [`RuleMeta::is_default_enabled`](crate::RuleMeta::is_default_enabled) when no `run-config`
+/// is present and honors an explicit `run-config` when present.
 ///
 /// # Safety
 ///
 /// Same contract as [`handle_lint_dir_pack`].
 #[allow(unsafe_code)]
 pub unsafe fn handle_lint_dir(rule: &dyn Rule, dir_bytes: &[u8]) -> AlignedVec {
-    let descriptor = RuleDescriptor::from_ref(rule, true);
+    let descriptor = RuleDescriptor::from_ref(rule, None);
     unsafe { handle_lint_dir_pack(&[descriptor], dir_bytes) }
 }
 
@@ -735,15 +756,16 @@ pub fn copy_to_guest_packed(bytes: &[u8]) -> u64 {
     tzlint_abi::pack_ptr_len(ptr_u32, len)
 }
 
-/// Internal helper macro returning `true` when no explicit `default_enabled` is given.
+/// Internal helper macro returning `None` (inherit `RuleMeta::is_default_enabled()`) when no
+/// explicit `default_enabled` override is given, or `Some($enabled)` when specified.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __tzlint_default_enabled {
     () => {
-        true
+        None
     };
     ($enabled:expr) => {
-        $enabled
+        Some($enabled)
     };
 }
 
@@ -761,9 +783,11 @@ macro_rules! __tzlint_meta_one {
                 return 0;
             }
         )?
+        let default_enabled = $crate::__tzlint_default_enabled!($($enabled)?)
+            .unwrap_or_else(|| rule.meta().is_default_enabled());
         $probe.push(rule);
         $descriptions.push($description);
-        $enableds.push($crate::__tzlint_default_enabled!($($enabled)?));
+        $enableds.push(default_enabled);
     };
     (
         $probe:ident, $descriptions:ident, $enableds:ident,
@@ -778,9 +802,11 @@ macro_rules! __tzlint_meta_one {
                 return 0;
             }
         )?
+        let default_enabled = $crate::__tzlint_default_enabled!($($enabled)?)
+            .unwrap_or_else(|| rule.meta().is_default_enabled());
         $probe.push(rule);
         $descriptions.push($description);
-        $enableds.push($crate::__tzlint_default_enabled!($($enabled)?));
+        $enableds.push(default_enabled);
     };
 }
 
@@ -975,8 +1001,8 @@ macro_rules! export_plugin {
                 {
                     $(id = $id,)?
                     rule = $rule,
-                    description = $description,
-                    default_enabled = $crate::__tzlint_default_enabled!($($enabled)?),
+                    description = $description
+                    $(, default_enabled = $enabled)?
                 },
             ],
         );
@@ -994,8 +1020,8 @@ macro_rules! export_plugin {
                 {
                     $(id = $id,)?
                     rule_with_options = $factory,
-                    description = $description,
-                    default_enabled = $crate::__tzlint_default_enabled!($($enabled)?),
+                    description = $description
+                    $(, default_enabled = $enabled)?
                 },
             ],
         );
@@ -2036,5 +2062,108 @@ mod tests {
         assert_eq!(probe_inactive.load(Ordering::Relaxed), 2);
         assert_eq!(probe_active_a.load(Ordering::Relaxed), 2);
         assert_eq!(probe_active_b.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn handle_lint_dir_and_macros_inherit_rule_meta_default_off() {
+        struct DefaultOffRule {
+            meta: RuleMeta,
+        }
+
+        impl DefaultOffRule {
+            fn new(id: &str) -> Self {
+                Self {
+                    meta: RuleMeta::new(id, Severity::Warning, vec![NodeKind::TEXT]).default_off(),
+                }
+            }
+        }
+
+        impl Rule for DefaultOffRule {
+            fn meta(&self) -> &RuleMeta {
+                &self.meta
+            }
+
+            fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
+                cx.report(node.span(), "default-off fired");
+            }
+        }
+
+        let ast_bytes = to_archive(&sample_ast()).unwrap();
+        let mut builder = InterfaceDirectoryBuilder::new();
+        builder
+            .add(IFACE_AST_CORE, AST_CORE_MAJOR, 0, ast_bytes.as_slice())
+            .unwrap();
+        let dir_no_config = builder.finish_aligned().unwrap();
+
+        // 1. `handle_lint_dir` inherits `RuleMeta::default_off()` when no `run-config` is given.
+        let rule = DefaultOffRule::new("test/default-off");
+        let encoded = unsafe { handle_lint_dir(&rule, dir_no_config.as_slice()) };
+        let decoded = decode_diagnostics(encoded.as_slice());
+        assert_eq!(decoded.error, None);
+        assert!(decoded.diagnostics.is_empty());
+
+        // 2. `export_plugin!` without `default_enabled = ...` preserves `default_off()` in both
+        //    `tzlint_meta()` and `tzlint_lint` (via `__tzlint_meta_one!` / `__tzlint_descriptor_one!`).
+        let mut probe_rules = Vec::new();
+        let mut descriptions = Vec::new();
+        let mut default_enableds = Vec::new();
+        crate::__tzlint_meta_one!(
+            probe_rules,
+            descriptions,
+            default_enableds,
+            { rule = DefaultOffRule::new("macro/inherited-off"), description = "Inherited off" }
+        );
+        crate::__tzlint_meta_one!(
+            probe_rules,
+            descriptions,
+            default_enableds,
+            {
+                rule = DefaultOffRule::new("macro/overridden-on"),
+                description = "Overridden on",
+                default_enabled = true
+            }
+        );
+        assert_eq!(default_enableds, vec![false, true]);
+
+        let entries: Vec<_> = probe_rules
+            .iter()
+            .zip(descriptions.iter())
+            .zip(default_enableds.iter())
+            .map(|((r, d), e)| PluginRuleEntry {
+                rule: r.as_ref(),
+                description: d,
+                default_enabled: *e,
+            })
+            .collect();
+        let meta_dir = handle_meta(entries.as_slice(), "0.1.0").unwrap();
+        let view = InterfaceDirView::parse(meta_dir.as_slice()).unwrap();
+        let archived_meta = view.plugin_meta_checked().unwrap();
+        assert!(!archived_meta.rules[0].default_enabled);
+        assert!(archived_meta.rules[1].default_enabled);
+
+        let mut descriptors = Vec::new();
+        crate::__tzlint_descriptor_one!(
+            descriptors,
+            { rule = DefaultOffRule::new("macro/inherited-off"), description = "Inherited off" }
+        );
+        crate::__tzlint_descriptor_one!(
+            descriptors,
+            {
+                rule = DefaultOffRule::new("macro/overridden-on"),
+                description = "Overridden on",
+                default_enabled = true
+            }
+        );
+        let encoded_pack =
+            unsafe { handle_lint_dir_pack(descriptors.as_slice(), dir_no_config.as_slice()) };
+        let decoded_pack = decode_diagnostics(encoded_pack.as_slice());
+        assert_eq!(decoded_pack.error, None);
+        assert_eq!(decoded_pack.diagnostics.len(), 2);
+        assert!(
+            decoded_pack
+                .diagnostics
+                .iter()
+                .all(|d| d.rule_id.as_str() == "macro/overridden-on")
+        );
     }
 }
