@@ -23,7 +23,8 @@ pub mod container;
 use std::io::Read;
 use std::path::Path;
 
-use ruzstd::decoding::StreamingDecoder;
+use ruzstd::decoding::errors::FrameDecoderError;
+use ruzstd::decoding::{DEFAULT_MAX_WINDOW_SIZE, StreamingDecoder};
 
 use crate::io::{Host, IoError, MAX_DICT};
 use crate::net::{UrlPolicyError, validate_dictionary_url};
@@ -243,66 +244,140 @@ pub fn decompress_dictionary(
 }
 
 /// Maximum expected output-to-compressed ratio used when sizing the output pre-allocation from
-/// the compressed blob length. A legitimate frame may expand more than this; the `Vec` then grows
-/// normally. The bound stops a tiny blob with a forged content-size header from forcing a huge
-/// upfront allocation.
+/// an explicit declared content size. A legitimate frame may expand more than this; the `Vec`
+/// then grows normally. The bound stops a tiny blob with a forged content-size header from forcing
+/// a huge upfront allocation.
 const PREALLOC_AMPLIFICATION: usize = 16;
 
-/// Minimum pre-allocation floor used by the forged-header bound, so small compressed inputs get
-/// a useful initial capacity without scaling with an untrusted declared size.
+/// Minimum pre-allocation floor applied when clamping an explicit declared content size, so small
+/// compressed inputs with a declared size get a useful initial capacity without trusting a forged
+/// header's full claim.
 const MIN_PREALLOC: usize = 64 * 1024;
+
+/// Multiplier used to size the initial capacity when a frame omits its content size, keeping small
+/// unknown-size frames from reserving a fixed 64 KiB floor.
+const UNKNOWN_SIZE_PREALLOC_FACTOR: usize = 4;
+
+/// The inclusive magic-number range for zstd skippable frames (RFC 8878 §3.1.2).
+const SKIPPABLE_MAGIC_START: u32 = 0x184D_2A50;
+const SKIPPABLE_MAGIC_END: u32 = 0x184D_2A5F;
 
 /// Compute a safe initial capacity for the decompressed output buffer.
 ///
 /// `declared_size` is the frame header's optional content size (absent when the frame does not
-/// carry one). The initial reservation is capped both by `limit` and by a conservative multiple
-/// of the compressed input length, so a forged header claiming a huge content size cannot make
-/// the decompressor allocate that much memory from a small blob.
+/// carry one). For an explicit declared size, the initial reservation is capped both by `limit`
+/// and by a conservative multiple of the compressed input length (with a `MIN_PREALLOC` floor on
+/// the cap), so a forged header claiming a huge content size cannot make the decompressor allocate
+/// that much memory from a small blob. When the content size is absent, capacity scales from the
+/// compressed length only, avoiding a 64 KiB over-allocation for small unknown-size frames.
 fn initial_output_capacity(
     compressed_len: usize,
     declared_size: Option<u64>,
     limit: usize,
 ) -> usize {
-    let conservative = compressed_len
-        .saturating_mul(PREALLOC_AMPLIFICATION)
-        .max(MIN_PREALLOC)
-        .min(limit);
     match declared_size {
-        Some(declared) => usize::try_from(declared)
-            .unwrap_or(usize::MAX)
-            .min(conservative),
-        None => conservative,
+        Some(declared) => {
+            let conservative = compressed_len
+                .saturating_mul(PREALLOC_AMPLIFICATION)
+                .max(MIN_PREALLOC);
+            usize::try_from(declared)
+                .unwrap_or(usize::MAX)
+                .min(limit)
+                .min(conservative)
+        }
+        None => compressed_len
+            .saturating_mul(UNKNOWN_SIZE_PREALLOC_FACTOR)
+            .min(limit),
     }
 }
 
-/// Decompress the zstd `compressed` blob, rejecting output larger than `limit` bytes.
+/// Read a little-endian `u32` from exactly four bytes, or `None` if the slice is shorter.
+fn little_endian_u32(bytes: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = bytes.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Decompress a zstd stream (one or more RFC 8878 frames, including skippable frames),
+/// rejecting cumulative output larger than `limit` bytes.
 fn zstd_decompress(compressed: &[u8], limit: usize) -> Result<Vec<u8>, DictError> {
-    let decoder =
-        StreamingDecoder::new(compressed).map_err(|e| DictError::Decompress(e.to_string()))?;
-    // `content_size()` is 0 when the frame omits the optional Frame_Content_Size field; treat
-    // that as unknown rather than a zero-byte payload so we do not mis-size the pre-allocation.
-    let declared_size = match decoder.decoder.content_size() {
-        0 => None,
-        size => Some(size),
-    };
-    // A declared size over the limit is rejected before allocating the output or decoding any
-    // block (a security win: a huge forged header never even reaches the block decoder).
-    if let Some(declared) = declared_size
-        && declared > limit as u64
-    {
-        return Err(DictError::TooLarge { limit });
+    if compressed.is_empty() {
+        return Err(DictError::Decompress("empty zstd input".to_string()));
     }
-    let capacity = initial_output_capacity(compressed.len(), declared_size, limit);
-    let mut out = Vec::with_capacity(capacity);
-    // Cap one past the limit so "exactly at the limit" is distinguishable from "over it"
-    // (mirrors `Host::read_bytes`); `saturating_add` keeps `usize::MAX` from overflowing.
-    decoder
-        .take((limit as u64).saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|e| DictError::Decompress(e.to_string()))?;
-    if out.len() > limit {
-        return Err(DictError::TooLarge { limit });
+
+    // `StreamingDecoder::new` enforces ruzstd's 100 MiB default window cap inside the constructor,
+    // which rejects legitimate dictionaries up to `MAX_DICT` (512 MiB). Raise the cap to `limit`
+    // while keeping the default floor for small limits so ordinary frames whose window exceeds a
+    // tiny output limit still decode and enforce the limit on actual output.
+    let max_window_size = (limit as u64).max(DEFAULT_MAX_WINDOW_SIZE);
+    let mut remaining = compressed;
+    let mut out = Vec::new();
+
+    while !remaining.is_empty() {
+        // Handle skippable frames directly so the cursor advances past them and a truncated
+        // skippable frame is rejected instead of silently ignored.
+        if let Some(magic) = remaining.get(..4).and_then(little_endian_u32)
+            && (SKIPPABLE_MAGIC_START..=SKIPPABLE_MAGIC_END).contains(&magic)
+        {
+            let length_bytes = remaining.get(4..8).ok_or_else(|| {
+                DictError::Decompress("truncated skippable frame header".to_string())
+            })?;
+            let length = little_endian_u32(length_bytes).ok_or_else(|| {
+                DictError::Decompress("truncated skippable frame header".to_string())
+            })?;
+            let length = usize::try_from(length).map_err(|_| {
+                DictError::Decompress("skippable frame length overflow".to_string())
+            })?;
+            let frame_len = 8usize.checked_add(length).ok_or_else(|| {
+                DictError::Decompress("skippable frame length overflow".to_string())
+            })?;
+            remaining = remaining
+                .get(frame_len..)
+                .ok_or_else(|| DictError::Decompress("truncated skippable frame".to_string()))?;
+            continue;
+        }
+
+        let decoder = StreamingDecoder::new_with_max_window_size(remaining, max_window_size)
+            .map_err(|error| match error {
+                FrameDecoderError::WindowSizeTooBig { requested, .. }
+                    if requested > limit as u64 =>
+                {
+                    DictError::TooLarge { limit }
+                }
+                other => DictError::Decompress(other.to_string()),
+            })?;
+        // `content_size()` is 0 when the frame omits the optional Frame_Content_Size field; treat
+        // that as unknown rather than a zero-byte payload so we do not mis-size the pre-allocation.
+        let declared_size = match decoder.decoder.content_size() {
+            0 => None,
+            size => Some(size),
+        };
+        let remaining_budget = limit.saturating_sub(out.len());
+        // A declared size over the remaining budget is rejected before allocating for or decoding
+        // this frame (a security win: a huge forged header never reaches the block decoder).
+        if let Some(declared) = declared_size
+            && declared > remaining_budget as u64
+        {
+            return Err(DictError::TooLarge { limit });
+        }
+        let extra_capacity =
+            initial_output_capacity(remaining.len(), declared_size, remaining_budget);
+        out.try_reserve_exact(extra_capacity)
+            .map_err(|error| DictError::Decompress(error.to_string()))?;
+
+        // Cap this frame's reads one past the remaining budget so "exactly at the limit" is
+        // distinguishable from "over it"; `saturating_add` keeps `usize::MAX` from overflowing.
+        let frame_cap = (remaining_budget as u64).saturating_add(1);
+        let mut reader = decoder.take(frame_cap);
+        reader
+            .read_to_end(&mut out)
+            .map_err(|error| DictError::Decompress(error.to_string()))?;
+        let decoder = reader.into_inner();
+        remaining = decoder.into_inner();
+        if out.len() > limit {
+            return Err(DictError::TooLarge { limit });
+        }
     }
+
     Ok(out)
 }
 
@@ -591,6 +666,94 @@ mod tests {
             zstd_decompress(MULTI_BLOCK_FIXTURE, exact - 1).unwrap_err(),
             DictError::TooLarge { limit } if limit == exact - 1
         ));
+    }
+
+    #[test]
+    fn zstd_decompress_rejects_single_segment_content_size_over_max_dict_as_too_large() {
+        // Single-segment frame declaring 600_000_000 bytes (> MAX_DICT = 512 MiB). The decoder's
+        // window size equals that declared content size, so it trips ruzstd's window check before
+        // any block decode. That must surface as TooLarge(MAX_DICT), never Decompress.
+        const OVERSIZE_SINGLE_SEGMENT_HEADER: &[u8] =
+            &[0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0x00, 0x46, 0xc3, 0x23];
+        let err = zstd_decompress(OVERSIZE_SINGLE_SEGMENT_HEADER, MAX_DICT).unwrap_err();
+        assert!(
+            matches!(err, DictError::TooLarge { limit } if limit == MAX_DICT),
+            "expected TooLarge(MAX_DICT), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn zstd_decompress_decodes_concatenated_frames_and_enforces_cumulative_limit() {
+        // RFC 8878 permits concatenated frames; both payloads must appear, never just Frame 1.
+        let mut concatenated = Vec::new();
+        concatenated.extend_from_slice(FIXTURE);
+        concatenated.extend_from_slice(OTHER_FIXTURE);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(PAYLOAD.as_bytes());
+        expected.extend_from_slice(OTHER_PAYLOAD.as_bytes());
+
+        assert_eq!(
+            zstd_decompress(&concatenated, MAX_DICT).unwrap(),
+            expected,
+            "multi-frame stream must decode every frame, not truncate after the first"
+        );
+        // Exactly at the cumulative limit is accepted ...
+        assert_eq!(
+            zstd_decompress(&concatenated, expected.len()).unwrap(),
+            expected
+        );
+        // ... and one byte under is rejected as TooLarge across the cumulative output.
+        let tight = expected.len() - 1;
+        let err = zstd_decompress(&concatenated, tight).unwrap_err();
+        assert!(
+            matches!(err, DictError::TooLarge { limit } if limit == tight),
+            "expected TooLarge({tight}), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn zstd_decompress_skips_skippable_frames_and_rejects_truncated_ones() {
+        // Skippable frame: magic 0x184D2A50 (little-endian), payload length 4, 4 payload bytes.
+        const SKIPPABLE_FRAME: &[u8] = &[
+            0x50, 0x2a, 0x4d, 0x18, 0x04, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef,
+        ];
+        let mut stream = Vec::new();
+        stream.extend_from_slice(SKIPPABLE_FRAME);
+        stream.extend_from_slice(FIXTURE);
+        assert_eq!(
+            zstd_decompress(&stream, MAX_DICT).unwrap(),
+            PAYLOAD.as_bytes()
+        );
+
+        // Skippable frame declaring 8 payload bytes but carrying only 1 is truncated.
+        const TRUNCATED_SKIPPABLE: &[u8] = &[0x50, 0x2a, 0x4d, 0x18, 0x08, 0x00, 0x00, 0x00, 0xaa];
+        let err = zstd_decompress(TRUNCATED_SKIPPABLE, MAX_DICT).unwrap_err();
+        assert!(matches!(err, DictError::Decompress(_)));
+
+        // Empty input remains a Decompress error, matching the previous decoder's behavior.
+        let err = zstd_decompress(&[], MAX_DICT).unwrap_err();
+        assert!(matches!(err, DictError::Decompress(_)));
+    }
+
+    #[test]
+    fn zstd_decompress_rejects_trailing_garbage_after_a_valid_frame() {
+        let mut blob = FIXTURE.to_vec();
+        blob.extend_from_slice(b"trailing garbage");
+        let err = zstd_decompress(&blob, MAX_DICT).unwrap_err();
+        assert!(
+            matches!(err, DictError::Decompress(_)),
+            "trailing garbage must not be silently truncated, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn zstd_decompress_does_not_overallocate_small_unknown_size_frames() {
+        // Unknown-size frames scale from the compressed length (x4), not a fixed 64 KiB floor.
+        let capacity = initial_output_capacity(82, None, MAX_DICT);
+        assert!(capacity <= 512, "got {capacity}");
+        assert_eq!(capacity, 328);
+        // Still bounded by the remaining output limit.
+        assert_eq!(initial_output_capacity(82, None, 100), 100);
     }
 
     #[test]
