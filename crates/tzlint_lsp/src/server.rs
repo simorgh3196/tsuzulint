@@ -1,0 +1,1118 @@
+//! The synchronous JSON-RPC 2.0 / LSP server state machine and stdio transport.
+//!
+//! The design mirrors a zero-runtime LSP server: [`LspServer::handle_message`] is a pure,
+//! deterministic dispatcher over the document buffers and cached diagnostics, returning the
+//! encoded JSON-RPC response/notification bodies (without framing). The stdio loop only adds
+//! `Content-Length` framing via [`crate::framing`]. Every lint runs through
+//! [`tzlint_core::lint_document`] — the same single dispatch entry as the CLI — and autofix
+//! uses [`tzlint_core::fix`], giving CLI/LSP parity by construction.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+
+use serde_json::{Value, json};
+use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map};
+use tzlint_ast::Span;
+use tzlint_core::{
+    ColumnSelector, Config, LineIndex, MorphologyRegistry, ProcessorConfig, RegionRules, Registry,
+    lint_document,
+};
+use tzlint_pdk::{Diagnostic, Rule, Severity};
+
+use crate::framing::{encode_frame, parse_next_frame};
+use crate::position::{Position, PositionEncoding, lsp_range, severity_to_lsp};
+
+/// A per-format lint plan: the processor config and resolved rule sets, built once at server
+/// construction from the shared `tzlint` rule resolver.
+struct FormatPlan {
+    processor_config: ProcessorConfig,
+    region_rules: RegionRules,
+}
+
+impl FormatPlan {
+    fn build(config: &Config, ext: Option<&str>) -> Self {
+        FormatPlan {
+            processor_config: processor_config_for(config, ext),
+            region_rules: region_rules_for(config, ext),
+        }
+    }
+}
+
+/// Drop rules that do not apply to the document language (mirrors the CLI resolver).
+fn scope_to_language(
+    rules: Vec<Box<dyn Rule>>,
+    lang: Option<tzlint_ast::morphology::Lang>,
+) -> Vec<Box<dyn Rule>> {
+    rules
+        .into_iter()
+        .filter(|rule| rule.meta().applies_to(lang))
+        .collect()
+}
+
+/// Build the [`ProcessorConfig`] for `ext` under `config` (mirrors the CLI resolver).
+fn processor_config_for(config: &Config, ext: Option<&str>) -> ProcessorConfig {
+    let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) else {
+        return ProcessorConfig::default();
+    };
+    ProcessorConfig {
+        delimited: Some(tzlint_core::DelimitedConfig {
+            delimiter: fmt.delimiter.map(|c| c as u8).unwrap_or(0),
+            has_header: fmt.has_header,
+            columns: fmt
+                .columns
+                .iter()
+                .map(|c| tzlint_core::ColumnTarget {
+                    selector: c.selector.clone(),
+                    parse_mode: c.parse_mode,
+                })
+                .collect(),
+        }),
+    }
+}
+
+/// Build the [`RegionRules`] for `ext` under `config` (mirrors the CLI resolver, including
+/// language scoping and per-column overlays).
+fn region_rules_for(config: &Config, ext: Option<&str>) -> RegionRules {
+    let lang = config.document_lang();
+    let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang));
+    if let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) {
+        for col in &fmt.columns {
+            let merged = merge_rule_settings(&config.rules, &col.rules);
+            let rules = scope_to_language(resolve_rules_from_map(&merged), lang);
+            match &col.selector {
+                ColumnSelector::Index(one_based) => {
+                    rr.push_column(one_based.checked_sub(1), None, rules);
+                }
+                ColumnSelector::Name(name) => {
+                    rr.push_column(None, Some(name.clone()), rules);
+                }
+            }
+        }
+    }
+    rr
+}
+
+/// Case-insensitive ASCII suffix test.
+fn ends_with_ascii_ci(bytes: &[u8], suffix: &[u8]) -> bool {
+    bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+/// Percent-decode a URI path lossily into bytes (invalid escapes are kept literally).
+fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Map a document URI to the processor extension (`csv`/`tsv`) or `None` for Markdown.
+///
+/// Matching is case-insensitive on the URI path (with query/fragment stripped and percent
+/// escapes decoded), so `file:///tmp/A.CSV` maps to `csv`.
+fn extension_for_uri(uri: &str) -> Option<&'static str> {
+    let raw_path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let path = percent_decode(raw_path);
+    if ends_with_ascii_ci(&path, b".csv") {
+        Some("csv")
+    } else if ends_with_ascii_ci(&path, b".tsv") {
+        Some("tsv")
+    } else {
+        None
+    }
+}
+
+/// Encode a JSON-RPC success response.
+fn result_response(id: Value, result: Value) -> String {
+    json!({"jsonrpc": "2.0", "result": result, "id": id}).to_string()
+}
+
+/// Encode a JSON-RPC error response.
+fn error_response(id: Value, code: i64, message: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "error": { "code": code, "message": message },
+        "id": id
+    })
+    .to_string()
+}
+
+/// Convert a 0-based [`Position`] to its LSP JSON object.
+fn position_json(position: Position) -> Value {
+    json!({"line": position.line, "character": position.character})
+}
+
+/// Convert an LSP range pair to its JSON object.
+fn range_json(start: Position, end: Position) -> Value {
+    json!({"start": position_json(start), "end": position_json(end)})
+}
+
+/// The server state.
+pub struct LspServer {
+    config: Config,
+    registry: Registry,
+    morphology: MorphologyRegistry,
+    md_plan: FormatPlan,
+    csv_plan: FormatPlan,
+    tsv_plan: FormatPlan,
+    docs: BTreeMap<String, String>,
+    diags: BTreeMap<String, Vec<Diagnostic>>,
+    encoding: PositionEncoding,
+    initialized: bool,
+    shutdown_requested: bool,
+    exit_requested: bool,
+}
+
+impl LspServer {
+    /// Construct the server with the resolved config and (optional) provisioned morphology
+    /// registry, pre-building the per-format lint plans.
+    #[must_use]
+    pub fn new(config: Config, morphology: Option<MorphologyRegistry>) -> Self {
+        let md_plan = FormatPlan::build(&config, None);
+        let csv_plan = FormatPlan::build(&config, Some("csv"));
+        let tsv_plan = FormatPlan::build(&config, Some("tsv"));
+        LspServer {
+            config,
+            registry: Registry::with_builtins(),
+            morphology: morphology.unwrap_or_default(),
+            md_plan,
+            csv_plan,
+            tsv_plan,
+            docs: BTreeMap::new(),
+            diags: BTreeMap::new(),
+            encoding: PositionEncoding::default(),
+            initialized: false,
+            shutdown_requested: false,
+            exit_requested: false,
+        }
+    }
+
+    /// Whether the server has been asked to exit via the `exit` notification.
+    #[must_use]
+    pub fn exit_requested(&self) -> bool {
+        self.exit_requested
+    }
+
+    /// The negotiated position encoding.
+    #[must_use]
+    pub fn position_encoding(&self) -> PositionEncoding {
+        self.encoding
+    }
+
+    /// The resolved config the server was built with.
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Resolve the document extension and matching format plan for `uri`.
+    fn plan_for_uri(&self, uri: &str) -> (Option<&'static str>, &FormatPlan) {
+        match extension_for_uri(uri) {
+            Some("csv") => (Some("csv"), &self.csv_plan),
+            Some("tsv") => (Some("tsv"), &self.tsv_plan),
+            _ => (None, &self.md_plan),
+        }
+    }
+
+    /// Lint one document through the shared `lint_document` dispatch, synthesizing a
+    /// `parse-error` diagnostic on parse failure.
+    fn lint_for_uri(&self, uri: &str, text: &str) -> Vec<Diagnostic> {
+        let (ext, plan) = self.plan_for_uri(uri);
+        match lint_document(
+            ext,
+            text,
+            &self.registry,
+            &plan.processor_config,
+            &plan.region_rules,
+            Some(&self.morphology),
+        ) {
+            Ok(diagnostics) => diagnostics,
+            Err(error) => vec![Diagnostic::new(
+                "parse-error",
+                Severity::Error,
+                Span::new(0, 0),
+                error.message,
+            )],
+        }
+    }
+
+    /// Encode a `textDocument/publishDiagnostics` notification body.
+    fn publish_diagnostics_json(&self, uri: &str, text: &str, diags: &[Diagnostic]) -> String {
+        let index = LineIndex::new(text);
+        let items: Vec<Value> = diags
+            .iter()
+            .map(|diagnostic| {
+                let (start, end) = lsp_range(
+                    text,
+                    &index,
+                    diagnostic.span.start,
+                    diagnostic.span.end,
+                    self.encoding,
+                );
+                json!({
+                    "range": range_json(start, end),
+                    "severity": severity_to_lsp(diagnostic.severity),
+                    "code": diagnostic.rule_id.as_str(),
+                    "source": "tzlint",
+                    "message": diagnostic.message,
+                })
+            })
+            .collect();
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "diagnostics": items}
+        })
+        .to_string()
+    }
+
+    /// Store the document text, lint it, cache and publish diagnostics.
+    fn update_document(&mut self, uri: String, text: String) -> String {
+        let diagnostics = self.lint_for_uri(&uri, &text);
+        let notification = self.publish_diagnostics_json(&uri, &text, &diagnostics);
+        self.docs.insert(uri.clone(), text);
+        self.diags.insert(uri, diagnostics);
+        notification
+    }
+
+    /// Compute the fixed-to-fixpoint text for the document, using the same plan and autofix
+    /// engine as the CLI.
+    fn fix_all_text(&self, uri: &str, text: &str) -> Option<String> {
+        let (ext, plan) = self.plan_for_uri(uri);
+        let fixed = tzlint_core::fix(
+            ext,
+            text,
+            &self.registry,
+            &plan.processor_config,
+            &plan.region_rules,
+            Some(&self.morphology),
+        );
+        (fixed != text).then_some(fixed)
+    }
+
+    /// Build the code actions for `request`.
+    fn code_actions(&self, request: &CodeActionRequest) -> Vec<Value> {
+        let Some(text) = self.docs.get(&request.uri) else {
+            return Vec::new();
+        };
+        let index = LineIndex::new(text);
+        let mut actions = Vec::new();
+        if let Some(diagnostics) = self.diags.get(&request.uri) {
+            for diagnostic in diagnostics {
+                if diagnostic.fixes.is_empty() {
+                    continue;
+                }
+                let (start, end) = lsp_range(
+                    text,
+                    &index,
+                    diagnostic.span.start,
+                    diagnostic.span.end,
+                    self.encoding,
+                );
+                if start <= request.end && request.start <= end {
+                    let edits: Vec<Value> = diagnostic
+                        .fixes
+                        .iter()
+                        .map(|fix| {
+                            let (fix_start, fix_end) = lsp_range(
+                                text,
+                                &index,
+                                fix.span.start,
+                                fix.span.end,
+                                self.encoding,
+                            );
+                            json!({
+                                "range": range_json(fix_start, fix_end),
+                                "newText": fix.replacement,
+                            })
+                        })
+                        .collect();
+                    actions.push(json!({
+                        "title": format!("Fix {}", diagnostic.rule_id),
+                        "kind": "quickfix",
+                        "edit": {"changes": { request.uri.clone(): edits }},
+                    }));
+                }
+            }
+        }
+        if let Some((start, end, new_text)) = self.fix_all_edit(&request.uri, text, &index) {
+            let edit = json!({
+                "range": range_json(start, end),
+                "newText": new_text,
+            });
+            actions.push(json!({
+                "title": "Fix all auto-fixable issues",
+                "kind": "source.fixAll.tzlint",
+                "edit": {"changes": { request.uri.clone(): [edit] }},
+            }));
+        }
+        actions
+    }
+
+    /// Compute a single deterministic, non-overlapping edit transforming `text` to the
+    /// fix-to-fixpoint output from `tzlint_core::fix`, trimming unchanged prefix/suffix.
+    fn fix_all_edit(
+        &self,
+        uri: &str,
+        text: &str,
+        index: &LineIndex,
+    ) -> Option<(Position, Position, String)> {
+        let fixed = self.fix_all_text(uri, text)?;
+        let (start, end, new_text) = minimal_single_edit(text, &fixed)?;
+        let (lsp_start, lsp_end) = lsp_range(text, index, start, end, self.encoding);
+        Some((lsp_start, lsp_end, new_text))
+    }
+
+    /// Parse and dispatch one unframed JSON-RPC message, returning response/notification bodies.
+    ///
+    /// This pure dispatcher is directly unit-testable without any stdio pipes.
+    pub fn handle_message(&mut self, payload: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let message: Value = match serde_json::from_str(payload) {
+            Ok(value) => value,
+            Err(_) => {
+                out.push(error_response(Value::Null, -32700, "Parse error"));
+                return out;
+            }
+        };
+        let Some(object) = message.as_object() else {
+            out.push(error_response(Value::Null, -32600, "Invalid Request"));
+            return out;
+        };
+        let id = object.get("id").cloned();
+        let Some(method) = object.get("method").and_then(Value::as_str) else {
+            let response_id = id.unwrap_or(Value::Null);
+            out.push(error_response(response_id, -32600, "Invalid Request"));
+            return out;
+        };
+        let params = object.get("params").cloned().unwrap_or(Value::Null);
+
+        match method {
+            "initialize" => {
+                let prefers_utf8 = params
+                    .pointer("/capabilities/general/positionEncodings")
+                    .and_then(Value::as_array)
+                    .is_some_and(|encodings| {
+                        encodings
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|encoding| encoding.eq_ignore_ascii_case("utf-8"))
+                    });
+                self.encoding = if prefers_utf8 {
+                    PositionEncoding::Utf8
+                } else {
+                    PositionEncoding::Utf16
+                };
+                if let Some(id) = id {
+                    let result = json!({
+                        "capabilities": {
+                            "positionEncoding": self.encoding.as_lsp_str(),
+                            "textDocumentSync": 1,
+                            "codeActionProvider": {
+                                "codeActionKinds": ["quickfix", "source.fixAll.tzlint"]
+                            }
+                        },
+                        "serverInfo": {
+                            "name": "tzlint",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    });
+                    out.push(result_response(id, result));
+                }
+            }
+            "initialized" => {
+                self.initialized = true;
+            }
+            "textDocument/didOpen" => match parse_open_params(&params) {
+                Some((uri, text)) => {
+                    out.push(self.update_document(uri, text));
+                }
+                None => push_invalid_params(&mut out, id),
+            },
+            "textDocument/didChange" => match parse_change_params(&params) {
+                Some((uri, text)) => {
+                    out.push(self.update_document(uri, text));
+                }
+                None => push_invalid_params(&mut out, id),
+            },
+            "textDocument/didSave" => match parse_save_params(&params) {
+                Some((uri, maybe_text)) => {
+                    if let Some(text) = maybe_text {
+                        self.docs.insert(uri.clone(), text);
+                    }
+                    if let Some(text) = self.docs.get(&uri).cloned() {
+                        out.push(self.update_document(uri, text));
+                    }
+                }
+                None => push_invalid_params(&mut out, id),
+            },
+            "textDocument/didClose" => match parse_document_uri(&params) {
+                Some(uri) => {
+                    self.docs.remove(&uri);
+                    self.diags.remove(&uri);
+                    let empty: Vec<Diagnostic> = Vec::new();
+                    out.push(self.publish_diagnostics_json(&uri, "", &empty));
+                }
+                None => push_invalid_params(&mut out, id),
+            },
+            "textDocument/codeAction" => match parse_code_action_params(&params) {
+                Some(request) => {
+                    if let Some(id) = id {
+                        let actions = self.code_actions(&request);
+                        out.push(result_response(id, Value::Array(actions)));
+                    }
+                }
+                None => push_invalid_params(&mut out, id),
+            },
+            "shutdown" => {
+                self.shutdown_requested = true;
+                if let Some(id) = id {
+                    out.push(result_response(id, Value::Null));
+                }
+            }
+            "exit" => {
+                self.exit_requested = true;
+            }
+            _ => {
+                if let Some(id) = id {
+                    out.push(error_response(id, -32601, "Method not found"));
+                }
+                // Unknown notifications are ignored silently.
+            }
+        }
+        out
+    }
+}
+
+/// Emit `-32602 Invalid params` only for requests (notifications get no response).
+fn push_invalid_params(out: &mut Vec<String>, id: Option<Value>) {
+    if let Some(id) = id {
+        out.push(error_response(id, -32602, "Invalid params"));
+    }
+}
+
+/// A parsed `textDocument/codeAction` request.
+struct CodeActionRequest {
+    uri: String,
+    start: Position,
+    end: Position,
+}
+
+fn parse_document_uri(params: &Value) -> Option<String> {
+    params
+        .get("textDocument")?
+        .get("uri")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn parse_open_params(params: &Value) -> Option<(String, String)> {
+    let document = params.get("textDocument")?;
+    let uri = document.get("uri")?.as_str()?.to_string();
+    let text = document.get("text")?.as_str()?.to_string();
+    Some((uri, text))
+}
+
+fn parse_change_params(params: &Value) -> Option<(String, String)> {
+    let uri = parse_document_uri(params)?;
+    let changes = params.get("contentChanges")?.as_array()?;
+    let text = changes
+        .iter()
+        .rev()
+        .find_map(|change| change.get("text").and_then(Value::as_str))?
+        .to_string();
+    Some((uri, text))
+}
+
+fn parse_save_params(params: &Value) -> Option<(String, Option<String>)> {
+    let uri = parse_document_uri(params)?;
+    let text = params
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some((uri, text))
+}
+
+fn parse_position(value: &Value) -> Option<Position> {
+    let line = value.get("line")?.as_u64()?;
+    let character = value.get("character")?.as_u64()?;
+    Some(Position {
+        line: u32::try_from(line).ok()?,
+        character: u32::try_from(character).ok()?,
+    })
+}
+
+fn parse_code_action_params(params: &Value) -> Option<CodeActionRequest> {
+    let uri = parse_document_uri(params)?;
+    let range = params.get("range")?;
+    let start = parse_position(range.get("start")?)?;
+    let end = parse_position(range.get("end")?)?;
+    Some(CodeActionRequest { uri, start, end })
+}
+
+/// Compute a minimal single replacement transforming `old` into `new`:
+/// returns `(old_start, old_end, new_text)` in byte offsets into `old`.
+fn minimal_single_edit(old: &str, new: &str) -> Option<(u32, u32, String)> {
+    if old == new {
+        return None;
+    }
+    let mut prefix = 0usize;
+    for (a, b) in old.chars().zip(new.chars()) {
+        if a == b {
+            prefix += a.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let old_rest = old.get(prefix..)?;
+    let new_rest = new.get(prefix..)?;
+    let mut suffix = 0usize;
+    let old_rev: Vec<char> = old_rest.chars().collect();
+    let new_rev: Vec<char> = new_rest.chars().collect();
+    let max_suffix_chars = old_rev.len().min(new_rev.len());
+    for index in 0..max_suffix_chars {
+        let a = old_rev.get(old_rev.len() - 1 - index)?;
+        let b = new_rev.get(new_rev.len() - 1 - index)?;
+        if a == b {
+            suffix += a.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    let replacement = new.get(prefix..new_end)?.to_string();
+    Some((prefix as u32, old_end as u32, replacement))
+}
+
+/// Run the LSP server loop over arbitrary reader/writer streams (used by [`run_stdio`] and
+/// in-process tests).
+///
+/// Returns `0` iff the `shutdown` request was received, otherwise `1`. A framing error emits a
+/// single JSON-RPC `-32700` parse-error frame and ends the loop cleanly.
+pub fn run_streams(mut server: LspServer, reader: &mut dyn Read, writer: &mut dyn Write) -> u8 {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    let mut chunk = [0u8; 8192];
+    'outer: loop {
+        if server.exit_requested {
+            break;
+        }
+        loop {
+            match parse_next_frame(&buffer, pos) {
+                Ok(Some((body, next))) => {
+                    pos = next;
+                    let responses = server.handle_message(&body);
+                    for response in responses {
+                        let frame = encode_frame(&response);
+                        if writer.write_all(&frame).is_err() {
+                            return exit_code(&server);
+                        }
+                    }
+                    if writer.flush().is_err() {
+                        return exit_code(&server);
+                    }
+                    if server.exit_requested {
+                        break 'outer;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    let body = error_response(Value::Null, -32700, "Parse error");
+                    let _ = writer.write_all(&encode_frame(&body));
+                    let _ = writer.flush();
+                    return exit_code(&server);
+                }
+            }
+        }
+        // Compact consumed bytes before reading more input.
+        if pos >= buffer.len() {
+            buffer.clear();
+            pos = 0;
+        } else if pos > 0 {
+            buffer.drain(..pos);
+            pos = 0;
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    exit_code(&server)
+}
+
+fn exit_code(server: &LspServer) -> u8 {
+    if server.shutdown_requested { 0 } else { 1 }
+}
+
+/// Run the LSP server over the process's buffered stdin/stdout.
+#[must_use]
+pub fn run_stdio(server: LspServer) -> u8 {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    run_streams(server, &mut reader, &mut writer)
+}
+
+/// Expose the extension mapping for tests and callers that need to inspect a URI.
+#[must_use]
+pub fn document_extension_for_uri(uri: &str) -> Option<&'static str> {
+    extension_for_uri(uri)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    use tzlint_core::ConfigFormat;
+
+    fn server_from_json(config_json: &str) -> LspServer {
+        let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
+        LspServer::new(config, None)
+    }
+
+    fn call(server: &mut LspServer, message: Value) -> Vec<Value> {
+        server
+            .handle_message(&message.to_string())
+            .into_iter()
+            .map(|body| serde_json::from_str(&body).unwrap())
+            .collect()
+    }
+
+    fn diagnostic_item_with_code<'a>(published: &'a Value, code: &str) -> Option<&'a Value> {
+        published
+            .pointer("/params/diagnostics")?
+            .as_array()?
+            .iter()
+            .find(|diagnostic| diagnostic.get("code").and_then(Value::as_str) == Some(code))
+    }
+
+    #[test]
+    fn initialize_defaults_to_utf16_and_advertises_capabilities() {
+        let mut server = server_from_json("{}");
+        let out = call(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["id"], 1);
+        assert_eq!(
+            out[0]["result"]["capabilities"]["positionEncoding"],
+            "utf-16"
+        );
+        assert_eq!(out[0]["result"]["capabilities"]["textDocumentSync"], 1);
+        let kinds = out[0]["result"]["capabilities"]["codeActionProvider"]["codeActionKinds"]
+            .as_array()
+            .unwrap();
+        assert!(kinds.iter().any(|k| k == "quickfix"));
+        assert!(kinds.iter().any(|k| k == "source.fixAll.tzlint"));
+        assert_eq!(out[0]["result"]["serverInfo"]["name"], "tzlint");
+        assert!(
+            !out[0]["result"]["serverInfo"]["version"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(server.position_encoding(), PositionEncoding::Utf16);
+    }
+
+    #[test]
+    fn initialize_negotiates_utf8_when_client_prefers_it() {
+        let mut server = server_from_json("{}");
+        let out = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {
+                        "general": { "positionEncodings": ["utf-8", "utf-16"] }
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            out[0]["result"]["capabilities"]["positionEncoding"],
+            "utf-8"
+        );
+        assert_eq!(server.position_encoding(), PositionEncoding::Utf8);
+    }
+
+    #[test]
+    fn initialized_notification_is_silent() {
+        let mut server = server_from_json("{}");
+        let out = call(
+            &mut server,
+            json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+        );
+        assert!(out.is_empty());
+        assert!(server.initialized);
+    }
+
+    #[test]
+    fn did_open_change_save_close_lifecycle_publishes_diagnostics() {
+        let mut server = server_from_json(r#"{ "language": "ja" }"#);
+        let uri = "file:///tmp/a.md";
+
+        let opened = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "markdown",
+                        "version": 1,
+                        "text": "# 見出し\n\nﾊﾛｰ\n"
+                    }
+                }
+            }),
+        );
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0]["method"], "textDocument/publishDiagnostics");
+        assert_eq!(opened[0]["params"]["uri"], uri);
+        assert!(
+            diagnostic_item_with_code(&opened[0], "no-hankaku-kana").is_some(),
+            "{opened:?}"
+        );
+
+        // Full sync change to clean text clears the diagnostics.
+        let changed = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [
+                        {"text": "# 見出し\n\nold ignored\n"},
+                        {"text": "# 見出し\n\n本文。\n"}
+                    ]
+                }
+            }),
+        );
+        assert_eq!(changed[0]["params"]["diagnostics"], json!([]));
+
+        // Save with new text updates the buffer and re-lints.
+        let saved = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "text": "# 見出し\n\nﾊﾛｰ\n"
+                }
+            }),
+        );
+        assert!(
+            diagnostic_item_with_code(&saved[0], "no-hankaku-kana").is_some(),
+            "{saved:?}"
+        );
+
+        // Save without text re-lints the stored buffer.
+        let saved_again = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+        );
+        assert!(diagnostic_item_with_code(&saved_again[0], "no-hankaku-kana").is_some());
+
+        let closed = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": {"textDocument": {"uri": uri}}
+            }),
+        );
+        assert_eq!(closed[0]["params"]["diagnostics"], json!([]));
+        assert!(!server.docs.contains_key(uri));
+        assert!(!server.diags.contains_key(uri));
+    }
+
+    #[test]
+    fn parse_error_is_reported_as_diagnostic_at_zero() {
+        let mut server = server_from_json("{}");
+        let deep = format!("{}x\n", "> ".repeat(1001));
+        let out = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/deep.md", "text": deep}
+                }
+            }),
+        );
+        let diagnostics = out[0]["params"]["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic["code"], "parse-error");
+        assert_eq!(diagnostic["severity"], 1);
+        assert_eq!(
+            diagnostic["range"],
+            json!({"start":{"line":0,"character":0},"end":{"line":0,"character":0}})
+        );
+    }
+
+    #[test]
+    fn code_action_emits_quickfix_and_fix_all() {
+        let mut server = server_from_json(
+            r#"{ "language": "ja", "rules": { "ja-no-space-between-full-width": true } }"#,
+        );
+        let uri = "file:///tmp/a.md";
+        let text = "# 見出し\n\nこれは ダメです。\n";
+        let opened = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+        );
+        assert!(
+            diagnostic_item_with_code(&opened[0], "ja-no-space-between-full-width").is_some(),
+            "{opened:?}"
+        );
+
+        let actions = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 2, "character": 0},
+                        "end": {"line": 2, "character": 20}
+                    },
+                    "context": {"diagnostics": []}
+                }
+            }),
+        );
+        assert_eq!(actions[0]["id"], 9);
+        let list = actions[0]["result"].as_array().unwrap();
+        assert_eq!(list.len(), 2, "{list:?}");
+        let quickfix = list
+            .iter()
+            .find(|a| a["kind"] == "quickfix")
+            .expect("quickfix action");
+        assert_eq!(quickfix["title"], "Fix ja-no-space-between-full-width");
+        let quickfix_edits = quickfix["edit"]["changes"][uri].as_array().unwrap();
+        assert_eq!(quickfix_edits[0]["newText"], "");
+        assert_eq!(
+            quickfix_edits[0]["range"],
+            json!({"start":{"line":2,"character":3},"end":{"line":2,"character":4}})
+        );
+
+        let fix_all = list
+            .iter()
+            .find(|a| a["kind"] == "source.fixAll.tzlint")
+            .expect("fix all action");
+        let fix_all_edits = fix_all["edit"]["changes"][uri].as_array().unwrap();
+        assert_eq!(fix_all_edits.len(), 1);
+        // Applying the edit yields the fixed document.
+        let edit_range = &fix_all_edits[0]["range"];
+        assert_eq!(edit_range["start"]["line"], 2);
+        assert_eq!(edit_range["start"]["character"], 3);
+        assert_eq!(fix_all_edits[0]["newText"], "");
+
+        // A range far away from the diagnostic omits the quickfix but keeps source.fixAll.
+        let far = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 1}
+                    }
+                }
+            }),
+        );
+        let far_list = far[0]["result"].as_array().unwrap();
+        assert!(!far_list.iter().any(|a| a["kind"] == "quickfix"));
+        assert!(far_list.iter().any(|a| a["kind"] == "source.fixAll.tzlint"));
+    }
+
+    #[test]
+    fn positions_respect_negotiated_encoding() {
+        let text = "# 見出し\n\n😀 ﾊﾛｰ\n";
+        let uri = "file:///tmp/emoji.md";
+
+        for (encoding, expected_character) in [("utf-16", 3u64), ("utf-8", 5u64)] {
+            let mut server = server_from_json(r#"{ "language": "ja" }"#);
+            call(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "capabilities": {
+                            "general": {"positionEncodings": [encoding]}
+                        }
+                    }
+                }),
+            );
+            let out = call(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": uri, "text": text}}
+                }),
+            );
+            let diagnostic = diagnostic_item_with_code(&out[0], "no-hankaku-kana").unwrap();
+            assert_eq!(
+                diagnostic["range"]["start"],
+                json!({"line": 2, "character": expected_character}),
+                "encoding {encoding}: {diagnostic}"
+            );
+        }
+    }
+
+    #[test]
+    fn uri_extension_mapping_handles_case_queries_and_percent_escaping() {
+        assert_eq!(document_extension_for_uri("file:///tmp/a.md"), None);
+        assert_eq!(document_extension_for_uri("file:///tmp/a.CSV"), Some("csv"));
+        assert_eq!(document_extension_for_uri("file:///tmp/a.TsV"), Some("tsv"));
+        assert_eq!(
+            document_extension_for_uri("file:///tmp/a.csv?version=1"),
+            Some("csv")
+        );
+        assert_eq!(
+            document_extension_for_uri("file:///tmp/a%2Ecsv"),
+            Some("csv")
+        );
+        assert_eq!(document_extension_for_uri("untitled:Untitled-1"), None);
+    }
+
+    #[test]
+    fn error_responses_have_the_right_codes() {
+        let mut server = server_from_json("{}");
+
+        let malformed = server
+            .handle_message("{ not valid json")
+            .into_iter()
+            .map(|body| serde_json::from_str::<Value>(&body).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(malformed[0]["error"]["code"], -32700);
+        assert_eq!(malformed[0]["id"], Value::Null);
+
+        let invalid_params = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "textDocument/codeAction",
+                "params": {"textDocument": {}}
+            }),
+        );
+        assert_eq!(invalid_params[0]["error"]["code"], -32602);
+        assert_eq!(invalid_params[0]["id"], 7);
+
+        let unknown_request = call(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":"abc","method":"workspace/nope","params":{}}),
+        );
+        assert_eq!(unknown_request[0]["error"]["code"], -32601);
+        assert_eq!(unknown_request[0]["id"], "abc");
+
+        let unknown_notification = call(
+            &mut server,
+            json!({"jsonrpc":"2.0","method":"workspace/nope","params":{}}),
+        );
+        assert!(unknown_notification.is_empty());
+    }
+
+    #[test]
+    fn shutdown_and_exit_yield_exit_code_zero() {
+        let mut input = Vec::new();
+        input.extend_from_slice(&encode_frame(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string(),
+        ));
+        input.extend_from_slice(&encode_frame(
+            &json!({"jsonrpc":"2.0","id":2,"method":"shutdown"}).to_string(),
+        ));
+        input.extend_from_slice(&encode_frame(
+            &json!({"jsonrpc":"2.0","method":"exit"}).to_string(),
+        ));
+        let mut reader = Cursor::new(input);
+        let mut output = Vec::new();
+        let code = run_streams(server_from_json("{}"), &mut reader, &mut output);
+        assert_eq!(code, 0);
+        // Both requests produced framed responses.
+        let mut pos = 0usize;
+        let mut frames = 0usize;
+        while let Some((body, next)) = parse_next_frame(&output, pos).unwrap() {
+            pos = next;
+            let value: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value["jsonrpc"], "2.0");
+            frames += 1;
+        }
+        assert_eq!(frames, 2);
+    }
+
+    #[test]
+    fn exit_without_shutdown_and_eof_yield_exit_code_one() {
+        let mut input = Vec::new();
+        input.extend_from_slice(&encode_frame(
+            &json!({"jsonrpc":"2.0","method":"exit"}).to_string(),
+        ));
+        let mut reader = Cursor::new(input);
+        let mut output = Vec::new();
+        let code = run_streams(server_from_json("{}"), &mut reader, &mut output);
+        assert_eq!(code, 1);
+
+        let mut empty = Cursor::new(Vec::new());
+        let mut output = Vec::new();
+        let code = run_streams(server_from_json("{}"), &mut empty, &mut output);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn framing_error_emits_parse_error_and_returns_nonzero() {
+        let mut reader = Cursor::new(b"not-a-header\r\n\r\n".to_vec());
+        let mut output = Vec::new();
+        let code = run_streams(server_from_json("{}"), &mut reader, &mut output);
+        assert_eq!(code, 1);
+        let (body, _) = parse_next_frame(&output, 0).unwrap().unwrap();
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["error"]["code"], -32700);
+    }
+}
