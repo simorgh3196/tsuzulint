@@ -5,6 +5,7 @@ use tzlint_ast::{ArchivedAst, NodeId};
 use tzlint_pdk::{Context, Diagnostic, DocIndex, NodeRef, Rule};
 
 const KIND_COUNT: usize = tzlint_ast::NodeKind::COUNT as usize;
+const _: () = assert!(KIND_COUNT <= u64::BITS as usize);
 
 /// Reusable scratch buffers for repeated [`EnginePlan::lint_into`] calls (for example, once per
 /// CSV cell). The buffers are `'static` (`NodeId`/`bool`), so they can be cleared and reused

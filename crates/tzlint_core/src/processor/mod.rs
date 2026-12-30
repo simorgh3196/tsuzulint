@@ -293,6 +293,11 @@ pub fn lint_document(
     rules: &RegionRules,
     morphology: Option<&crate::MorphologyRegistry>,
 ) -> Result<Vec<Diagnostic>, ParseError> {
+    if u32::try_from(source.len()).is_err() {
+        return Err(ParseError {
+            message: format!("source exceeds maximum lintable size of {} bytes", u32::MAX),
+        });
+    }
     let processor = registry.for_ext(ext);
     let parsed = processor.parse(source, processor_cfg)?;
     let mut diagnostics = Vec::new();
