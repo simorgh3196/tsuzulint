@@ -34,6 +34,8 @@ use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::collect_non_code_text_runs;
+
 /// The rule id.
 pub const ID: &str = "no-unmatched-pair";
 
@@ -188,43 +190,11 @@ impl Rule for NoUnmatchedPair {
     }
 
     fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let ast = cx.ast();
         // Collect non-code TEXT runs in document order across the block's subtree. Pairs may open
         // in one inline node and close in another (e.g. 「**重要**」), so the matcher runs seamlessly
         // over the concatenated runs while recording each char's absolute source offset.
         let mut runs: Vec<(u32, &'ast str)> = Vec::new();
-        let mut visited = vec![false; ast.len()];
-        if let Some(slot) = visited.get_mut(node.id().0 as usize) {
-            *slot = true;
-        }
-        let mut stack = vec![node];
-        while let Some(cur) = stack.pop() {
-            match cur.kind() {
-                NodeKind::TEXT => {
-                    runs.push((cur.span().start, cur.text()));
-                    continue;
-                }
-                NodeKind::CODE
-                | NodeKind::INLINE_CODE
-                | NodeKind::HTML
-                | NodeKind::MATH
-                | NodeKind::INLINE_MATH => continue,
-                _ => {}
-            }
-            let start = stack.len();
-            for child in cur.children() {
-                let idx = child.id().0 as usize;
-                if let Some(slot) = visited.get_mut(idx)
-                    && !*slot
-                {
-                    *slot = true;
-                    stack.push(child);
-                }
-            }
-            if let Some(tail) = stack.get_mut(start..) {
-                tail.reverse();
-            }
-        }
+        collect_non_code_text_runs(node, &mut runs);
 
         // Per-pair-type context: `(PAIRS index, byte offset of the opener)`. At most one entry per
         // type, mirroring upstream's `isInContext` / `enterContext` / `leaveContext`.

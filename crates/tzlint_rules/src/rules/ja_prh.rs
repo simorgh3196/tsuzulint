@@ -20,6 +20,7 @@
 //! a pattern that cannot compile or exceeds the backtrack limit is skipped cleanly. It is a
 //! surface rule (no morphology) and JA-scoped (R5).
 
+use aho_corasick::AhoCorasick;
 use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_ast::morphology::Lang;
@@ -79,6 +80,17 @@ struct Term {
     autofix: bool,
 }
 
+/// One literal pattern in the flattened pattern list searched by the Aho-Corasick automaton.
+struct LiteralEntry {
+    /// The disallowed spelling, matched verbatim and case-sensitively.
+    pattern: String,
+    /// Index into [`JaPrh::terms`] of the term that owns this pattern (for `expected`/fix).
+    term_index: usize,
+}
+
+/// Maximum pattern count served by the stack-allocated per-pattern cursor array in `scan_literals`.
+const LITERAL_STACK_CAP: usize = 64;
+
 /// A regex pattern in `options.terms` that neither engine can compile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatternCompileIssue {
@@ -105,6 +117,10 @@ pub struct SpecFailure {
 pub struct JaPrh {
     meta: RuleMeta,
     terms: Vec<Term>,
+    /// Non-empty, non-degenerate literal patterns across all terms, in term/pattern order.
+    literals: Vec<LiteralEntry>,
+    /// One automaton over every literal pattern, compiled once at construction.
+    literal_ac: Option<AhoCorasick>,
 }
 
 impl JaPrh {
@@ -113,6 +129,8 @@ impl JaPrh {
         JaPrh {
             meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT]).for_language(Lang::JA),
             terms: Vec::new(),
+            literals: Vec::new(),
+            literal_ac: None,
         }
     }
 
@@ -186,18 +204,108 @@ impl JaPrh {
                 autofix,
             });
         }
+        // Flatten every usable literal pattern into one multi-pattern automaton so each node is
+        // scanned in a single pass regardless of how many terms are configured.
+        let mut entries: Vec<LiteralEntry> = Vec::new();
+        for (term_index, term) in rule.terms.iter().enumerate() {
+            for pattern in &term.literals {
+                // A pattern equal to the expected form would loop; skip the degenerate equal case
+                // and let the "already expected" filter handle patterns contained in it.
+                if pattern.is_empty() || *pattern == term.expected {
+                    continue;
+                }
+                entries.push(LiteralEntry {
+                    pattern: pattern.clone(),
+                    term_index,
+                });
+            }
+        }
+        if !entries.is_empty() {
+            rule.literal_ac = AhoCorasick::new(entries.iter().map(|e| e.pattern.as_str())).ok();
+        }
+        rule.literals = entries;
         rule
+    }
+
+    /// Walk every literal match across all terms in one pass (Aho-Corasick, or a per-pattern
+    /// fallback), invoking `on_match(term, start, end, pattern, replacement)` for the matches that
+    /// survive the term's `allow`, `wordBoundary`, and idempotence filters.
+    fn scan_literals(
+        &self,
+        text: &str,
+        mut on_match: impl FnMut(&Term, usize, usize, &str, String),
+    ) {
+        if let Some(ac) = self.literal_ac.as_ref() {
+            let mut stack_last_end = [0usize; LITERAL_STACK_CAP];
+            let use_stack = self.literals.len() <= LITERAL_STACK_CAP;
+            let mut heap_last_end: Vec<usize> = if use_stack {
+                Vec::new()
+            } else {
+                vec![0usize; self.literals.len()]
+            };
+
+            for found in ac.find_overlapping_iter(text) {
+                let pattern_id = found.pattern().as_usize();
+                let Some(slot) = (if use_stack {
+                    stack_last_end.get_mut(pattern_id)
+                } else {
+                    heap_last_end.get_mut(pattern_id)
+                }) else {
+                    continue;
+                };
+                if found.start() < *slot {
+                    continue;
+                }
+                *slot = found.end();
+
+                let Some(entry) = self.literals.get(pattern_id) else {
+                    continue;
+                };
+                let Some(term) = self.terms.get(entry.term_index) else {
+                    continue;
+                };
+                let pattern = entry.pattern.as_str();
+                let off = found.start();
+                let end = found.end();
+                if !literal_match_allowed(term, text, pattern, off, end) {
+                    continue;
+                }
+                on_match(term, off, end, pattern, term.expected.clone());
+            }
+        } else if !self.literals.is_empty() {
+            // Total fallback if automaton construction ever failed on an extreme dictionary.
+            for entry in &self.literals {
+                let Some(term) = self.terms.get(entry.term_index) else {
+                    continue;
+                };
+                let pattern = entry.pattern.as_str();
+                let mut from = 0usize;
+                while let Some(rel) = text.get(from..).and_then(|rest| rest.find(pattern)) {
+                    let off = from + rel;
+                    from = off + pattern.len();
+                    if !literal_match_allowed(term, text, pattern, off, from) {
+                        continue;
+                    }
+                    on_match(term, off, from, pattern, term.expected.clone());
+                }
+            }
+        }
     }
 
     /// Run the configured terms over a plain text string and apply all non-overlapping autofix
     /// replacements once. Used by [`verify_term_specs`] (and testable directly).
     fn apply_text(&self, text: &str) -> String {
         let mut fixes: Vec<(usize, usize, String)> = Vec::new();
+        self.scan_literals(text, |term, start, end, _matched, replacement| {
+            if term.autofix {
+                fixes.push((start, end, replacement));
+            }
+        });
         for term in &self.terms {
             if !term.autofix {
                 continue;
             }
-            scan_term_matches(term, text, |start, end, _matched, replacement| {
+            scan_term_regexes(term, text, |start, end, _matched, replacement| {
                 fixes.push((start, end, replacement));
             });
         }
@@ -220,8 +328,24 @@ impl Rule for JaPrh {
         let base = node.span().start;
         let text = node.text();
 
+        self.scan_literals(text, |term, start, end, matched, replacement| {
+            let span = tzlint_ast::Span::new(
+                base.saturating_add(start as u32),
+                base.saturating_add(end as u32),
+            );
+            let msg = term
+                .message
+                .clone()
+                .unwrap_or_else(|| message(matched, &replacement));
+            if term.autofix {
+                cx.report_with_fixes(span, msg, [Fix::replace(span, replacement)]);
+            } else {
+                cx.report(span, msg);
+            }
+        });
+
         for term in &self.terms {
-            scan_term_matches(term, text, |start, end, matched, replacement| {
+            scan_term_regexes(term, text, |start, end, matched, replacement| {
                 let span = tzlint_ast::Span::new(
                     base.saturating_add(start as u32),
                     base.saturating_add(end as u32),
@@ -240,45 +364,14 @@ impl Rule for JaPrh {
     }
 }
 
-/// Walk every match of `term` in `text`, invoking `on_match(start, end, matched, replacement)`
+/// Walk every regex match of `term` in `text`, invoking `on_match(start, end, matched, replacement)`
 /// for the matches that survive the term's `allow`, `wordBoundary`, `regexpMustEmpty`, and
 /// idempotence filters.
-fn scan_term_matches(
+fn scan_term_regexes(
     term: &Term,
     text: &str,
     mut on_match: impl FnMut(usize, usize, &str, String),
 ) {
-    // Literal patterns: a verbatim, case-sensitive substring scan.
-    for pattern in &term.literals {
-        // A pattern equal to the expected form would loop; skip the degenerate equal case and let
-        // the "already expected" check below handle the rest.
-        if pattern.is_empty() || *pattern == term.expected {
-            continue;
-        }
-        let mut from = 0usize;
-        while let Some(rel) = text
-            .get(from..)
-            .and_then(|rest| rest.find(pattern.as_str()))
-        {
-            let off = from + rel;
-            let end = off + pattern.len();
-            from = end;
-            if is_within_allow(text, off, end, &term.allow) {
-                continue;
-            }
-            if term.word_boundary && violates_word_boundary(text, off, end) {
-                continue;
-            }
-            // Skip a match that already lies inside an occurrence of the expected spelling
-            // (whether as prefix, suffix, or interior substring) — fixing it would
-            // re-introduce the very pattern and break idempotence.
-            if is_already_expected(term, text, pattern, off) {
-                continue;
-            }
-            on_match(off, end, pattern.as_str(), term.expected.clone());
-        }
-    }
-
     // Regex patterns: each match's replacement is the `expected` template with its `$N`
     // capture references expanded. A zero-width match, or one whose replacement already equals
     // the matched text, is left alone (idempotent). A `fancy-regex` match that trips the
@@ -328,6 +421,17 @@ fn scan_term_matches(
             }
         }
     }
+}
+
+/// Whether a literal match passes the term's `allow`, `wordBoundary`, and idempotence filters.
+fn literal_match_allowed(term: &Term, text: &str, pattern: &str, off: usize, end: usize) -> bool {
+    if is_within_allow(text, off, end, &term.allow) {
+        return false;
+    }
+    if term.word_boundary && violates_word_boundary(text, off, end) {
+        return false;
+    }
+    !is_already_expected(term, text, pattern, off)
 }
 
 /// Whether `off`'s literal match inside `text` lies within an existing occurrence of the term's
@@ -1236,5 +1340,53 @@ mod tests {
             expand("$99999999999999999999999999"),
             "$99999999999999999999999999"
         );
+    }
+
+    #[test]
+    fn many_literal_terms_overlapping_patterns_and_idempotency() {
+        // 100+ terms: one per synthetic code token plus extra overlapping patterns and
+        // prefix/suffix/interior containment cases.
+        let mut terms: Vec<Value> = (0..120)
+            .map(|i| {
+                json!({
+                    "expected": format!("expected{i:03}"),
+                    "patterns": [format!("term{i:03}")],
+                })
+            })
+            .collect();
+        terms.push(json!({ "expected": "サーバー", "patterns": ["サーバ"] }));
+        terms.push(json!({ "expected": "Webサーバー", "patterns": ["Webサーバ"] }));
+        terms.push(json!({ "expected": "same", "patterns": ["same"] }));
+        terms.push(json!({ "expected": "XJavaScript", "patterns": ["JavaScript"] }));
+        let rule = rule_with(Value::Array(terms));
+
+        let mut src = String::new();
+        for i in 0..120 {
+            src.push_str(&format!("term{i:03} "));
+        }
+        src.push_str("サーバー Webサーバー XJavaScript same\n");
+        let diags = diagnose(&rule, &src);
+        assert_eq!(diags.len(), 120, "{diags:?}");
+        for (i, d) in diags.iter().enumerate() {
+            assert_eq!(d.fixes.len(), 1, "{d:?}");
+            assert_eq!(d.fixes[0].replacement, format!("expected{i:03}"));
+            let matched = src.get(d.span.start as usize..d.span.end as usize);
+            let expected_match = format!("term{i:03}");
+            assert_eq!(matched, Some(expected_match.as_str()));
+        }
+
+        let overlap = diagnose(&rule, "Webサーバが速い。\n");
+        assert_eq!(overlap.len(), 2, "{overlap:?}");
+        let replacements: Vec<&str> = overlap
+            .iter()
+            .filter_map(|d| d.fixes.first().map(|f| f.replacement.as_str()))
+            .collect();
+        assert!(replacements.contains(&"サーバー"), "{replacements:?}");
+        assert!(replacements.contains(&"Webサーバー"), "{replacements:?}");
+
+        assert!(diagnose(&rule, "WebサーバーとサーバーとXJavaScriptとsame\n").is_empty());
+
+        let repeated = diagnose(&rule, "term000 term000 term001\n");
+        assert_eq!(repeated.len(), 3, "{repeated:?}");
     }
 }

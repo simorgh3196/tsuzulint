@@ -56,3 +56,5 @@ serde_json = { workspace = true }
 # YAML output for `tzlint prh migrate` and extended-dictionary format detection. Config-only,
 # pure Rust, matching the config loader's YAML parser.
 yaml_serde = { workspace = true }
+# The synchronous LSP server for `tzlint lsp` (stdio JSON-RPC, shared `lint_document` dispatch).
+tzlint_lsp = { path = "../tzlint_lsp", version = "0.1.0" }

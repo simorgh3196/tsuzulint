@@ -8,10 +8,23 @@ authors.workspace = true
 repository.workspace = true
 # Not published to crates.io: ships with the editor tooling, not as a library; the `tzlint` facade is the Rust embedding surface.
 publish = false
-description = "TsuzuLint LSP server (scaffold only in v1; full build is a later milestone)."
+description = "Synchronous JSON-RPC Language Server Protocol server for TsuzuLint."
 
 [lints]
 workspace = true
 
 [dependencies]
+# The single lint dispatch (`lint_document`), config model, rule plans, position mapper, and
+# autofix engine. The LSP server uses the exact same dispatch as the CLI.
 tzlint_core = { path = "../tzlint_core", version = "0.1.0" }
+# The diagnostic model (`Diagnostic`, `Severity`, `Fix`) and `Rule` trait.
+tzlint_pdk = { path = "../tzlint_pdk", version = "0.1.0" }
+# The AST `Span` type used when synthesizing diagnostics (e.g. a `parse-error` at 0:0-0:0).
+tzlint_ast = { path = "../tzlint_ast", version = "0.1.0" }
+# The built-in rule id set and default-off rules used by the shared resolver path.
+tzlint_rules = { path = "../tzlint_rules", version = "0.1.0" }
+# The shared rule resolver (`resolve_rules`/`resolve_rules_from_map`/`merge_rule_settings`),
+# so the LSP server builds identical per-format rule plans to the CLI.
+tzlint = { path = "../tzlint", version = "0.1.0" }
+# JSON-RPC 2.0 message parsing/encoding.
+serde_json = { workspace = true }

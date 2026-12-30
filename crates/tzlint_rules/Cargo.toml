@@ -29,6 +29,10 @@ serde_json = { workspace = true }
 # backreferences. See the workspace dependency note for the rationale.
 regex = { workspace = true }
 fancy-regex = { workspace = true }
+# Multi-pattern literal matcher for the surface rules' fixed dictionaries (`ja-no-abusage`,
+# `ja-no-weak-phrase`, and `ja-prh`'s literal patterns). Pure Rust, no_std/allocation-only
+# capable, so the rule crate stays wasm32-wasm clean.
+aho-corasick = { workspace = true }
 
 [dev-dependencies]
 # Test-only: the parser + engine, used to run a rule end-to-end over markdown (see

@@ -21,6 +21,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod coords;
 pub mod dict;
 pub mod engine;
 pub mod fix;
@@ -40,11 +41,12 @@ pub use config::{
     CONFIG_SCHEMA, ColumnConfig, Config, ConfigError, ConfigFormat, DictSource, DiscoveredConfig,
     FormatConfig, MorphologyConfig, Preset, RuleSetting, ShadowedCandidate, discover, resolve,
 };
+pub use coords::{FileOffset, LocalSpan};
 pub use dict::container::{ContainerError, DictContainer, Member};
 pub use dict::{
     DictError, decompress_dictionary, provision_dictionary, provision_dictionary_from_url,
 };
-pub use engine::Engine;
+pub use engine::{Engine, EnginePlan, EngineScratch};
 pub use fix::{FixPass, MAX_FIX_PASSES, apply_fixes, fix, try_fix};
 pub use io::{DirEntry, EntryKind, Host, IoError};
 pub use morphology::{DictId, MorphologyRegistry};

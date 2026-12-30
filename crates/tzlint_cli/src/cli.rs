@@ -1,13 +1,13 @@
 //! Command-line argument definitions (clap derive).
 //!
 //! The surface mirrors the established `tzlint` UX: a few global options (`--config`,
-//! `--verbose`, `--no-cache`) and the `lint` / `fix` / `init` / `rules` / `prh` subcommands.
-//! `lint` and `fix` take files, directories (recursed for Markdown), or glob patterns, and `-` for
-//! stdin (see the per-argument help); `lint` renders text, JSON, or SARIF. `rules list` / `rules
-//! explain` report the built-in rule set under the resolved config. `prh migrate` converts a
-//! legacy `.prh.yml` dictionary into the extended terminology format, and `prh verify` checks
-//! regex compilation and `specs` cases. Plugin and LSP subcommands are intentionally out of scope
-//! here and arrive with later milestones.
+//! `--verbose`, `--no-cache`) and the `lint` / `fix` / `init` / `rules` / `prh` / `lsp`
+//! subcommands. `lint` and `fix` take files, directories (recursed for Markdown), or glob patterns,
+//! and `-` for stdin (see the per-argument help); `lint` renders text, JSON, or SARIF. `rules list`
+//! / `rules explain` report the built-in rule set under the resolved config; `prh migrate` converts
+//! a legacy `.prh.yml` dictionary into the extended terminology format and `prh verify` checks
+//! regex compilation and `specs` cases; `lsp` runs the Language Server Protocol server over stdio.
+//! Plugin subcommands are intentionally out of scope here and arrive with later milestones.
 
 use std::path::PathBuf;
 
@@ -93,6 +93,9 @@ pub enum Command {
         #[command(subcommand)]
         command: PrhCommand,
     },
+
+    /// Run the Language Server Protocol server over stdio.
+    Lsp,
 }
 
 /// The `prh` subcommands.

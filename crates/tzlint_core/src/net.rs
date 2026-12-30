@@ -191,9 +191,10 @@ fn extract_ipv4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
     None
 }
 
-/// Whether an IPv6 literal is in a range that must not be fetched. An IPv4-mapped address
-/// (`::ffff:a.b.c.d`) is re-checked through the IPv4 rules so a mapped private address cannot slip
-/// through as "just an IPv6 host".
+/// Whether an IPv6 literal is in a range that must not be fetched. An embedded IPv4 address in a
+/// transition form (`::ffff:a.b.c.d`, NAT64, 6to4, Teredo) is re-checked through the IPv4 rules,
+/// and the entire deprecated Teredo prefix `2001:0000::/32` is blocked regardless of the embedded
+/// server/client IPv4 values so a Teredo server-position address cannot bypass the checks.
 fn ipv6_is_blocked(addr: Ipv6Addr) -> bool {
     if extract_ipv4(addr).is_some_and(ipv4_is_blocked) {
         return true;
@@ -209,6 +210,7 @@ fn ipv6_is_blocked(addr: Ipv6Addr) -> bool {
         || (segments[0] == 0x2001 && segments[1] == 0x0db8) // 2001:db8::/32 (documentation)
         || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0) // 0100::/64 (discard-only)
         || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0) // 2001:2::/48 (benchmarking)
+        || (segments[0] == 0x2001 && segments[1] == 0x0000) // 2001:0000::/32 (Teredo, RFC 4380 — whole prefix)
 }
 
 #[cfg(test)]
@@ -346,6 +348,8 @@ mod tests {
             "[2002:0a00:0001::]",                        // 6to4 private (10.0.0.1)
             "[2001:0000:4136:e378:8000:63bf:3fff:fdd2]", // Teredo documentation (192.0.2.45)
             "[2001:0000:4136:e378:8000:63bf:80ff:fffe]", // Teredo loopback (127.0.0.1)
+            "[2001:0000:a9fe:a9fe:0000:0000:f7f7:f7f7]", // Teredo server-IPv4 metadata (169.254.169.254) + public client
+            "[2001:0000::1]",                            // arbitrary Teredo prefix address
             "[2001:db8::1]",                             // documentation
             "[0100::1]",                                 // discard-only
             "[2001:2::1]",                               // benchmarking
@@ -374,6 +378,26 @@ mod tests {
         assert!(!is_blocked_ip(IpAddr::V6(
             "2001:4860:4860::8888".parse().unwrap()
         )));
+    }
+
+    #[test]
+    fn rejects_whole_teredo_prefix_even_with_server_position_metadata() {
+        let url = "https://[2001:0000:a9fe:a9fe:0000:0000:f7f7:f7f7]/d.zst";
+        assert!(matches!(
+            validate_dictionary_url(url),
+            Err(UrlPolicyError::BlockedHost(_))
+        ));
+        for raw in [
+            "2001:0000:a9fe:a9fe:0000:0000:f7f7:f7f7",
+            "2001:0000:0000:0000:0000:0000:0000:0001",
+            "2001:0000:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            let ip: IpAddr = IpAddr::V6(raw.parse().unwrap());
+            assert!(
+                is_blocked_ip(ip),
+                "expected Teredo address {raw} to be blocked"
+            );
+        }
     }
 
     #[test]

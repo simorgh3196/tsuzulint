@@ -42,6 +42,10 @@ use crate::rules::{
 /// The path label used for diagnostics linted from standard input.
 const STDIN_LABEL: &str = "<stdin>";
 
+/// Version folded into cache keys for every built-in rule, so a release that changes built-in
+/// rule behavior invalidates persisted `.tzlintcache` entries.
+const BUILTIN_RULE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Precomputed per-extension lint plan (processor config, resolved rules, and the morphology
 /// cache fingerprint for those rules computed without provisioning a dictionary).
 struct Plan {
@@ -84,6 +88,18 @@ fn morphology_fingerprint_for(config: &Config, rules: &RegionRules) -> Vec<u8> {
     registry.fingerprint(rules)
 }
 
+/// Build the lint plan for one normalized extension (`None` = stdin/Markdown).
+fn plan_for(config: &Config, ext: Option<&str>) -> Plan {
+    let pcfg = processor_config_for(config, ext);
+    let rr = region_rules_for(config, ext);
+    let morphology_fingerprint = morphology_fingerprint_for(config, &rr);
+    Plan {
+        processor_config: pcfg,
+        region_rules: rr,
+        morphology_fingerprint,
+    }
+}
+
 /// Precompute one [`Plan`] per distinct normalized extension in the run (plus `None` for stdin).
 fn build_plans(config: &Config, inputs: &expand::Inputs) -> PlanMap {
     let mut plans = PlanMap::new();
@@ -98,17 +114,8 @@ fn build_plans(config: &Config, inputs: &expand::Inputs) -> PlanMap {
         if plans.contains_key(&ext) {
             continue;
         }
-        let pcfg = processor_config_for(config, ext.as_deref());
-        let rr = region_rules_for(config, ext.as_deref());
-        let morphology_fingerprint = morphology_fingerprint_for(config, &rr);
-        plans.insert(
-            ext,
-            Plan {
-                processor_config: pcfg,
-                region_rules: rr,
-                morphology_fingerprint,
-            },
-        );
+        let plan = plan_for(config, ext.as_deref());
+        plans.insert(ext, plan);
     }
     plans
 }
@@ -183,6 +190,7 @@ pub fn run(cli: &Cli, host: &dyn Host, cwd: &Path, streams: &mut Streams) -> Exi
         Command::Init { force } => init(host, cwd, *force, streams.stdout, streams.stderr),
         Command::Rules { command } => rules_cmd(cli, host, cwd, command, streams),
         Command::Prh { command } => prh_cmd(host, command, streams),
+        Command::Lsp => lsp(cli, host, cwd, streams),
     };
     match result {
         Ok(status) => status,
@@ -343,7 +351,7 @@ fn lint(
                 .region_rules
                 .rule_ids()
                 .into_iter()
-                .map(|id| (id, ""))
+                .map(|id| (id, BUILTIN_RULE_VERSION))
                 .collect();
             let key = cache_key_with_fingerprint(
                 &source,
@@ -934,6 +942,37 @@ fn prh_cmd(
             })
         }
     }
+}
+
+/// `lsp`: run the Language Server Protocol server over stdio, sharing config loading,
+/// `ja-prh` dictionary folding, and morphology provisioning with the lint/fix commands.
+fn lsp(
+    cli: &Cli,
+    host: &dyn Host,
+    cwd: &Path,
+    streams: &mut Streams,
+) -> Result<ExitStatus, String> {
+    let stdin: &mut dyn Read = &mut *streams.stdin;
+    let stdout: &mut dyn Write = &mut *streams.stdout;
+    let stderr: &mut dyn Write = &mut *streams.stderr;
+    let (mut config, base_dir) = load_config(cli, host, cwd, stderr)?;
+    prh_dict::apply_prh_dictionaries(&mut config, host, &base_dir, stderr);
+    note_if_no_rules(&config, stderr);
+    note_unknown_rules(&config, stderr);
+    // The server may receive Markdown, CSV, or TSV documents, so build a plan for each format
+    // and provision morphology if any of them needs a dictionary (same gate as lint/fix).
+    let mut plans = PlanMap::new();
+    plans.insert(None, plan_for(&config, None));
+    plans.insert(Some("csv".to_string()), plan_for(&config, Some("csv")));
+    plans.insert(Some("tsv".to_string()), plan_for(&config, Some("tsv")));
+    let morphology = build_morphology_registry(host, cwd, &config, &plans)?;
+    let server = tzlint_lsp::LspServer::new(config, morphology);
+    let code = tzlint_lsp::run_streams(server, stdin, stdout);
+    Ok(if code == 0 {
+        ExitStatus::Clean
+    } else {
+        ExitStatus::Findings
+    })
 }
 
 /// Resolve the configuration: read `--config` if given (format inferred from its name, JSONC
@@ -2210,8 +2249,11 @@ mod tests {
         let config = Config::parse(&config_json, ConfigFormat::Json).unwrap();
         let rr = crate::rules::region_rules_for(&config, Some("md"));
         let fp = config_fingerprint(&config).unwrap();
-        let rule_versions: Vec<(&str, &str)> =
-            rr.rule_ids().into_iter().map(|id| (id, "")).collect();
+        let rule_versions: Vec<(&str, &str)> = rr
+            .rule_ids()
+            .into_iter()
+            .map(|id| (id, BUILTIN_RULE_VERSION))
+            .collect();
         let mut reg = MorphologyRegistry::new();
         reg.insert(
             Box::new(WhitespaceProvider::new(Lang::JA)),
@@ -2227,6 +2269,16 @@ mod tests {
         c.config = Some(PathBuf::from("c.json"));
         let (status, _out, err) = run_capture(&c, &host);
         assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+    }
+
+    #[test]
+    fn cache_key_changes_when_builtin_rule_version_changes() {
+        assert!(!BUILTIN_RULE_VERSION.is_empty());
+        let config = Config::default();
+        let fp = config_fingerprint(&config).unwrap();
+        let a = cache_key_with_fingerprint("doc", "md", &fp, &[("r", "1.0.0")], &[]);
+        let b = cache_key_with_fingerprint("doc", "md", &fp, &[("r", "1.0.1")], &[]);
+        assert_ne!(a, b);
     }
 
     #[test]
@@ -2396,5 +2448,346 @@ mod tests {
         let (status, out, _err) = verify(vec![PathBuf::from("bad.yml")]);
         assert_eq!(status, ExitStatus::Findings, "{out}");
         assert!(out.contains("spec failed"), "{out}");
+    }
+
+    // --- CLI/LSP dispatch parity (M5i) ---
+
+    type ParityDiagnostic = (String, u8, (u32, u32, u32, u32), String);
+
+    fn lsp_message(
+        server: &mut tzlint_lsp::LspServer,
+        message: serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        server
+            .handle_message(&message.to_string())
+            .into_iter()
+            .map(|body| serde_json::from_str(&body).unwrap())
+            .collect()
+    }
+
+    fn severity_code_str(severity: &str) -> u8 {
+        match severity {
+            "error" => 1,
+            "warning" => 2,
+            "info" => 3,
+            "hint" => 4,
+            other => panic!("unexpected severity {other}"),
+        }
+    }
+
+    /// Normalize CLI `--format json` diagnostics to `(rule_id, severity, range, message)` using
+    /// the UTF-16 columns and converting the CLI's 1-based positions to 0-based LSP positions.
+    fn cli_diagnostics_for_parity(json_out: &str) -> Vec<ParityDiagnostic> {
+        let value: serde_json::Value = serde_json::from_str(json_out).unwrap();
+        value[0]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                let start = &d["position"]["start"];
+                let end = &d["position"]["end"];
+                let range = (
+                    (start["line"].as_u64().unwrap() - 1) as u32,
+                    (start["utf16Column"].as_u64().unwrap() - 1) as u32,
+                    (end["line"].as_u64().unwrap() - 1) as u32,
+                    (end["utf16Column"].as_u64().unwrap() - 1) as u32,
+                );
+                (
+                    d["rule_id"].as_str().unwrap().to_string(),
+                    severity_code_str(d["severity"].as_str().unwrap()),
+                    range,
+                    d["message"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn lsp_diagnostics_for_parity(published: &serde_json::Value) -> Vec<ParityDiagnostic> {
+        published["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                let start = &d["range"]["start"];
+                let end = &d["range"]["end"];
+                (
+                    d["code"].as_str().unwrap().to_string(),
+                    d["severity"].as_u64().unwrap() as u8,
+                    (
+                        start["line"].as_u64().unwrap() as u32,
+                        start["character"].as_u64().unwrap() as u32,
+                        end["line"].as_u64().unwrap() as u32,
+                        end["character"].as_u64().unwrap() as u32,
+                    ),
+                    d["message"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn lsp_open_and_publish(
+        server: &mut tzlint_lsp::LspServer,
+        uri: &str,
+        text: &str,
+    ) -> serde_json::Value {
+        let out = lsp_message(
+            server,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "text": text}}
+            }),
+        );
+        out.into_iter().next().unwrap()
+    }
+
+    /// Convert a 0-based UTF-16 LSP position in `text` to a byte offset (test helper).
+    fn utf16_position_to_byte(text: &str, line: u32, character: u32) -> usize {
+        let mut line_start = 0usize;
+        for _ in 0..line {
+            let rest = &text[line_start..];
+            let Some(newline) = rest.find('\n') else {
+                return text.len();
+            };
+            line_start += newline + 1;
+        }
+        let line_text = text[line_start..].split('\n').next().unwrap_or("");
+        let mut units = 0u32;
+        let mut offset = 0usize;
+        for ch in line_text.chars() {
+            if units >= character {
+                break;
+            }
+            units += ch.len_utf16() as u32;
+            offset += ch.len_utf8();
+        }
+        line_start + offset
+    }
+
+    /// Apply the edits of a single-URI code action to `text` (test helper; edits are sorted in
+    /// descending start order so multiple non-overlapping edits compose).
+    fn apply_code_action_edits(text: &str, edits: &[serde_json::Value]) -> String {
+        let mut spans: Vec<(usize, usize, String)> = edits
+            .iter()
+            .map(|edit| {
+                let start = &edit["range"]["start"];
+                let end = &edit["range"]["end"];
+                let start_byte = utf16_position_to_byte(
+                    text,
+                    start["line"].as_u64().unwrap() as u32,
+                    start["character"].as_u64().unwrap() as u32,
+                );
+                let end_byte = utf16_position_to_byte(
+                    text,
+                    end["line"].as_u64().unwrap() as u32,
+                    end["character"].as_u64().unwrap() as u32,
+                );
+                (
+                    start_byte,
+                    end_byte,
+                    edit["newText"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        spans.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut out = text.to_string();
+        for (start, end, new_text) in spans {
+            out.replace_range(start..end, &new_text);
+        }
+        out
+    }
+
+    fn fix_all_result(server: &mut tzlint_lsp::LspServer, uri: &str, text: &str) -> String {
+        let out = lsp_message(
+            server,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 999, "character": 0}
+                    }
+                }
+            }),
+        );
+        let actions = out[0]["result"].as_array().unwrap();
+        let fix_all = actions
+            .iter()
+            .find(|a| a["kind"] == "source.fixAll.tzlint")
+            .expect("source.fixAll.tzlint action");
+        let edits = fix_all["edit"]["changes"][uri].as_array().unwrap();
+        apply_code_action_edits(text, edits)
+    }
+
+    fn assert_markdown_lsp_matches_cli() {
+        let config_json =
+            r#"{ "language": "ja", "rules": { "ja-no-space-between-full-width": true } }"#;
+        let text = "# 見出し 😀\n\nこれは ダメです。ﾊﾛｰ\n";
+        let host = MockHost::new();
+        host.put("a.md", text);
+        host.put("c.json", config_json);
+        let mut cli = lint_cli("a.md", OutputFormat::Json);
+        cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&cli, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let cli_diags = cli_diagnostics_for_parity(&out);
+        assert!(
+            !cli_diags.is_empty(),
+            "fixture must produce diagnostics: {out}"
+        );
+
+        let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
+        let mut server = tzlint_lsp::LspServer::new(config.clone(), None);
+        lsp_message(
+            &mut server,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {
+                        "textDocument": {
+                            "codeAction": {
+                                "codeActionLiteralSupport": {
+                                    "codeActionKind": {
+                                        "valueSet": ["quickfix", "source.fixAll"]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        let published = lsp_open_and_publish(&mut server, "file:///tmp/a.md", text);
+        let lsp_diags = lsp_diagnostics_for_parity(&published);
+        assert_eq!(lsp_diags, cli_diags, "CLI/LSP diagnostics diverged");
+
+        // source.fixAll.tzlint must match tzlint_core::fix with the same plan.
+        let fixed_by_lsp = fix_all_result(&mut server, "file:///tmp/a.md", text);
+        let expected = tzlint_core::fix(
+            Some("md"),
+            text,
+            &Registry::with_builtins(),
+            &processor_config_for(&config, Some("md")),
+            &region_rules_for(&config, Some("md")),
+            None,
+        );
+        assert_eq!(fixed_by_lsp, expected);
+        assert_ne!(fixed_by_lsp, text, "fixture must be fixable");
+    }
+
+    fn assert_csv_lsp_matches_cli() {
+        let config_json = r#"{ "language": "ja", "rules": { "no-hankaku-kana": false, "first-line-h1": false, "single-trailing-newline": false }, "formats": { "csv": { "header": true, "columns": { "body": { "parse-mode": "plain", "rules": { "no-todo": true, "ja-no-space-between-full-width": true } } } } } }"#;
+        let text = "id,body\n1,TODO fix これは ダメ\n2,ok\n";
+        let host = MockHost::new();
+        host.put("data.csv", text);
+        host.put("c.json", config_json);
+        let mut cli = lint_cli("data.csv", OutputFormat::Json);
+        cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&cli, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let cli_diags = cli_diagnostics_for_parity(&out);
+        assert!(
+            !cli_diags.is_empty(),
+            "fixture must produce diagnostics: {out}"
+        );
+
+        let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
+        let mut server = tzlint_lsp::LspServer::new(config.clone(), None);
+        lsp_message(
+            &mut server,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {
+                        "textDocument": {
+                            "codeAction": {
+                                "codeActionLiteralSupport": {
+                                    "codeActionKind": {
+                                        "valueSet": ["quickfix", "source.fixAll"]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        let published = lsp_open_and_publish(&mut server, "file:///tmp/data.csv", text);
+        let lsp_diags = lsp_diagnostics_for_parity(&published);
+        assert_eq!(lsp_diags, cli_diags, "CLI/LSP CSV diagnostics diverged");
+
+        let fixed_by_lsp = fix_all_result(&mut server, "file:///tmp/data.csv", text);
+        let expected = tzlint_core::fix(
+            Some("csv"),
+            text,
+            &Registry::with_builtins(),
+            &processor_config_for(&config, Some("csv")),
+            &region_rules_for(&config, Some("csv")),
+            None,
+        );
+        assert_eq!(fixed_by_lsp, expected);
+    }
+
+    #[test]
+    fn lsp_matches_cli_diagnostics_and_fix_for_markdown_fixture() {
+        assert_markdown_lsp_matches_cli();
+    }
+
+    #[test]
+    fn lsp_matches_cli_diagnostics_and_fix_for_csv_fixture() {
+        assert_csv_lsp_matches_cli();
+    }
+
+    #[test]
+    fn lsp_command_runs_protocol_over_injected_streams() {
+        // Drives `tzlint lsp` through the injected stdio streams: config discovery applies
+        // (JA scoping makes `no-hankaku-kana` fire), the server emits a publishDiagnostics
+        // notification, and a clean shutdown/exit exits Clean (0).
+        let host = ja_host("a.md", "# 見出し\n\nﾊﾛｰ\n");
+        let mut input = Vec::new();
+        input.extend_from_slice(&tzlint_lsp::encode_frame(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {}
+            })
+            .to_string(),
+        ));
+        input.extend_from_slice(&tzlint_lsp::encode_frame(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": "file:///work/a.md",
+                        "text": "# 見出し\n\nﾊﾛｰ\n"
+                    }
+                }
+            })
+            .to_string(),
+        ));
+        input.extend_from_slice(&tzlint_lsp::encode_frame(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "shutdown"
+            })
+            .to_string(),
+        ));
+        input.extend_from_slice(&tzlint_lsp::encode_frame(
+            &serde_json::json!({"jsonrpc": "2.0", "method": "exit"}).to_string(),
+        ));
+        let (status, out, _err) = run_capture_stdin(&cli(Command::Lsp), &host, &input);
+        assert_eq!(status, ExitStatus::Clean);
+        assert!(out.contains("textDocument/publishDiagnostics"), "{out}");
+        assert!(out.contains("no-hankaku-kana"), "{out}");
     }
 }
