@@ -17,7 +17,7 @@ connection-cost matrix, character/unknown-word tables, and JSON metadata). linde
 filesystem loader wants a *directory* of those files; neither a directory nor a tar is something a
 wasm host can hand it.
 
-Crucially, lindera 3.0.7 also exposes an **in-memory** path: the `Dictionary` struct's fields are
+Crucially, lindera 7.4.2 also exposes an **in-memory** path: the `Dictionary` struct's fields are
 public and each component has a public `load(bytes)` constructor (this is exactly how lindera's own
 `embedded://` dictionaries are assembled from `include_bytes!` blobs). So no filesystem, no temp
 directory, and **no tar dependency** are required — only a way to carry the component byte arrays
@@ -26,16 +26,21 @@ inside the single provisioned blob and split them back apart in memory.
 ## The container
 
 `tzlint_core::dict::container` defines a tiny, positional, length-prefixed container that bundles the
-eight component byte arrays into one blob — the *content* of the decompressed `.dict.zst`:
+nine component byte arrays into one blob — the *content* of the decompressed `.dict.zst`:
 
 ```text
 offset  size  field
-0       8     magic = b"TZDICTC1"      (trailing digit = format version; a bump is a new magic)
-8       2     version: u16 = 1
-10      2     member_count: u16 = 8
-12      64    member table: 8 × { offset: u32, len: u32 }   (little-endian)
-76      …     payload: the 8 member byte ranges
+0       8     magic = b"TZDICTC2"      (trailing digit = format version; a bump is a new magic)
+8       2     version: u16 = 2
+10      2     member_count: u16 = 9
+12      72    member table: 9 × { offset: u32, len: u32 }   (little-endian)
+84      …     payload: the 9 member byte ranges
 ```
+
+The nine members are `metadata.json`, `dict.trie`, `dict.valsidx`, `dict.vals`, `dict.wordsidx`,
+`dict.words`, `matrix.mtx`, `char_def.bin`, and `unk.bin`. Version 2 tracks lindera 7's prefix
+dictionary format (crawdad `dict.trie` + `dict.valsidx` replacing daachorse `dict.da`); version 1
+`TZDICTC1` blobs are rejected and must be re-packed and re-pinned.
 
 Members are **positional** (index → role; see `Member`), so there are no embedded name strings to
 decode — one less untrusted-input surface. The module is deliberately **backend-agnostic**: it names
@@ -52,35 +57,43 @@ authenticates the compressed artifact and `provision_dictionary` caps the decomp
 ## The bridge
 
 `LinderaProvider::from_dictionary_bytes(&[u8])` (in the native-only `tzlint_morphology_native` crate)
-parses the container and assembles a lindera `Dictionary` from the eight members via the five public
-component loaders, mirroring lindera's embedded loader exactly (component order, `is_system = true`
-for a system dictionary). It then converges on the same `Segmenter`/`Tokenizer` tail as the
-directory and embedded constructors, so `analyze` is byte-for-byte identical no matter how the
-dictionary was obtained.
+parses the container and assembles a lindera `Dictionary` from the nine members via the five public
+component loaders, mirroring lindera's embedded loader exactly (component order, `Arc`-wrapped
+components; lindera 7's system prefix dictionary has no `is_system` flag). It validates the
+metadata format version, then converges on the same `Segmenter`/`Tokenizer` tail as the directory and
+embedded constructors, so `analyze` is byte-for-byte identical no matter how the dictionary was
+obtained.
 
-One loader needs guarding: `ConnectionCostMatrix::load` reads `i16`s with `byteorder::read_i16_into`,
-which **panics** on an odd-length matrix (and its old-format branch indexes by attacker-declared
-sizes). The bridge therefore validates the matrix member up front — it must be the even-length
-"new" format (leading `i16 == -1`) — and rejects anything else as a `MorphologyError::Backend`
-rather than risk an abort. All other loaders (daachorse `deserialize`, rkyv checked `from_bytes`,
-`serde_json`) already return `Result`, so every failure surfaces as `Backend`, never a panic.
+The bridge validates the connection-matrix member up front — it must be the even-length "new"
+transposed format (leading `i16 == -1`) with well-formed axes. Lindera 7's `ConnectionCostMatrix`
+loader is bounds-checked and no longer panics on odd lengths, but the strict container check still
+rejects non-canonical/malformed matrices as a `MorphologyError::Backend`. Every component loader
+returns `Result`, so all failures surface as `Backend`, never a panic.
 
 ### Packaging
 
 `extract_components` (behind the dev-only `package` feature) is the inverse: it splits a *loaded*
-`Dictionary` back into the eight component byte arrays — four verbatim, the two rkyv archives and the
-metadata re-serialized value-exact, and the connection matrix re-encoded into the new `matrix.mtx`
-format (the one component lindera keeps only as a parsed grid). The `pack_ipadic` example uses it to
-build a `.dict` container from lindera's embedded IPADIC; compress it (`zstd`) and hash it (`b3sum`)
-out of band to produce the distributable `.dict.zst` and its pin. The `embed-ipadic` round-trip test
-packs the embedded IPADIC, rehydrates a provider through the bridge, and asserts its token stream is
-**byte-identical** to the embedded reference — proving the round-trip (including the lossy matrix
-re-encode and the `is_system` bit) is value-exact.
+`Dictionary` into the nine component byte arrays. `dict.vals`/`dict.wordsidx`/`dict.words` and the
+raw `dict.trie`/`dict.valsidx` pass through verbatim; the two rkyv archives and the metadata are
+re-serialized value-exact; and the connection matrix — which lindera keeps only as a parsed grid — is
+re-encoded into the new `matrix.mtx` format. Lindera 7 does not expose raw getters for the
+`PrefixDictionary`'s private `dict.trie`/`dict.valsidx` fields, so `extract_components` takes those
+two blobs alongside the loaded dictionary. For the embedded IPADIC, `embedded_ipadic_prefix_blobs`
+resolves them through `TZLINT_IPADIC_RAW_DIR`, which our build script locates in `lindera-ipadic`'s
+exported build output (forced in build order via the `embed-ipadic` build-dependency).
 
-> **Build coupling.** `char_def.bin`/`unk.bin` are rkyv-0.8 archives and `dict.da` is a
-> daachorse-2.1.1 blob, both tied to the exact `lindera-dictionary` 3.0.7 build. A container is only
-> loadable by the same build; **re-pack and re-pin on any lindera bump.** The `embed-ipadic`
-> round-trip test rebuilds the container in-process, so it trips the moment the pin must move.
+The `pack_ipadic` example uses this to build a `.dict` container from lindera's embedded IPADIC;
+compress it (`zstd`) and hash it (`b3sum`) out of band to produce the distributable `.dict.zst` and
+its pin. The `embed-ipadic` round-trip test packs the embedded IPADIC, rehydrates a provider through
+the bridge, and asserts its token stream is **byte-identical** to the embedded reference — proving
+the round-trip (including the lossy matrix re-encode) is value-exact.
+
+> **Build coupling.** `char_def.bin`/`unk.bin` are rkyv-0.8 archives, `dict.trie` is a crawdad-0.4
+> blob, and `metadata.json` carries format version 3 — all tied to the exact `lindera-dictionary`
+> 7.4.2 build. The container itself also changed (`TZDICTC2`, version 2, nine members), so old
+> `TZDICTC1` containers are not loadable. **Re-pack and re-pin on any lindera bump** — including
+> `bench/.tzlintrc.json`'s `morphology.pin` via `bench/build-dict.sh`. The `embed-ipadic` round-trip
+> test rebuilds the container in-process, so it trips the moment the pin must move.
 
 ## CLI wiring
 
