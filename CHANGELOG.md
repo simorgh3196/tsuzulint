@@ -48,10 +48,14 @@ accumulate as the release is built.
   `JavaScript`, `サーバ` → `サーバー`), reported with an autofix. Idempotent (a match already
   in the expected form is left alone). Terms are supplied inline via `options.terms` and/or by
   importing external [`prh`](https://github.com/prh/prh) `.prh.yml` dictionaries named in
-  `options.dictionaries` (with `imports` followed). Patterns may be literal or regex
-  (`/source/flags`), and `expected` is a `$1`-style replacement template for a regex match; regex
-  matching uses a hybrid engine (`regex` for worst-case `O(m*n)` matching with full Unicode
-  support, falling back to backtrack-bounded `fancy-regex` for lookaround and backreferences).
+  `options.dictionaries` (with `imports` followed): full prh parity covers object-form imports
+  (`disableImports` / `ignoreRules`), shorthand and `expected`-only rules, `wordBoundary`,
+  `regexpMustEmpty`, `specs`, and `prh` messages. Extended YAML / JSONC terminology dictionaries
+  (`terms` with `allow`, `autofix`, `message`, `regexPatterns`, …) are also supported. Patterns
+  may be literal or regex (`/source/flags`), and `expected` is a `$1`-style replacement template
+  for a regex match; regex matching uses a hybrid engine (`regex` for worst-case `O(m*n)` matching
+  with full Unicode support, falling back to backtrack-bounded `fancy-regex` for lookaround and
+  backreferences), and an uncompilable pattern is warned on stderr instead of silently skipped.
 - **Surface parity rules (`textlint-rule-preset-ja-technical-writing`).** `max-comma`
   (limits ASCII commas per sentence, the sibling of `max-ten`), `no-invalid-control-character`
   (flags invalid C0 / DEL control characters), `no-unmatched-pair` (flags unmatched
@@ -77,11 +81,13 @@ accumulate as the release is built.
   thresholds copied verbatim (`max-comma` 3, `max-ten` 3, `max-kanji-continuous-len` 6,
   `sentence-length` 100). The preset also keeps the tsuzulint-original `no-mixed-zenkaku-hankaku-alphabet`,
   which has no upstream counterpart.
-- **Command-line interface (`tzlint`).** `lint`, `fix`, `init`, and `rules`
-  subcommands with `text`, `json`, and `sarif` output formats.
+- **Command-line interface (`tzlint`).** `lint`, `fix`, `init`, `rules`, and `prh` (`migrate`
+  and `verify`) subcommands with `text`, `json`, and `sarif` output formats.
 - **Distribution.** Prebuilt `tzlint` binaries per platform (Linux x64 / arm64, macOS
-  x64 / arm64, Windows x64) attached to each tagged GitHub Release with a `SHA256SUMS`
-  manifest, plus a thin [`tzlint` npm wrapper](https://github.com/simorgh3196/tsuzulint/tree/main/npm)
+  x64 / arm64, Windows x64) built with the optimized release profile (thin LTO, one codegen
+  unit, stripped symbols) attached to each tagged GitHub Release with a `SHA256SUMS`
+  manifest, plus a size-optimized `wasm-release` (`opt-level = "z"` + fat LTO + `wasm-opt -Oz`)
+  wasm artifact, and a thin [`tzlint` npm wrapper](https://github.com/simorgh3196/tsuzulint/tree/main/npm)
   that downloads and verifies the matching binary on install.
 - **Japanese morphology.** A language-neutral `MorphologyProvider` seam over the
   frozen `MorphologyV1` token table, a Japanese backend (native, feature-gated), and a

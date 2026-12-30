@@ -30,7 +30,7 @@ use tzlint_core::{
 use tzlint_morphology_native::LinderaProvider;
 use tzlint_pdk::{Diagnostic, WhitespaceProvider};
 
-use crate::cli::{Cli, Command, OutputFormat, RuleListFormat, RulesCommand};
+use crate::cli::{Cli, Command, OutputFormat, PrhCommand, RuleListFormat, RulesCommand};
 use crate::expand;
 use crate::output::{self, FileReport};
 use crate::prh_dict;
@@ -182,6 +182,7 @@ pub fn run(cli: &Cli, host: &dyn Host, cwd: &Path, streams: &mut Streams) -> Exi
         Command::Fix { paths, dry_run } => fix(cli, host, cwd, paths, *dry_run, streams),
         Command::Init { force } => init(host, cwd, *force, streams.stdout, streams.stderr),
         Command::Rules { command } => rules_cmd(cli, host, cwd, command, streams),
+        Command::Prh { command } => prh_cmd(host, command, streams),
     };
     match result {
         Ok(status) => status,
@@ -851,6 +852,87 @@ fn rules_cmd(
                 Ok(ExitStatus::Error)
             }
         },
+    }
+}
+
+/// `prh`: migrate a legacy prh dictionary to the extended terminology format, or verify
+/// dictionaries (regex compilation and `specs` cases).
+fn prh_cmd(
+    host: &dyn Host,
+    command: &PrhCommand,
+    streams: &mut Streams,
+) -> Result<ExitStatus, String> {
+    let stdout: &mut dyn Write = &mut *streams.stdout;
+    let stderr: &mut dyn Write = &mut *streams.stderr;
+    match command {
+        PrhCommand::Migrate {
+            input,
+            output,
+            json,
+            force,
+        } => {
+            let text = host
+                .read_to_string(input, MAX_CONFIG)
+                .map_err(|e| format!("{}: {e}", input.display()))?;
+            let migrated = prh_dict::migrate_prh_text(input, &text)?;
+            for warning in &migrated.warnings {
+                let _ = writeln!(stderr, "note: {warning}");
+            }
+            let as_json = *json
+                || output
+                    .as_ref()
+                    .and_then(|path| extension_of(path))
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonc")
+                    });
+            let serialized = prh_dict::serialize_term_dictionary(&migrated.dictionary, as_json)?;
+            match output {
+                Some(path) => {
+                    if host.exists(path) && !force {
+                        return Err(format!(
+                            "{} already exists (use --force to overwrite)",
+                            path.display()
+                        ));
+                    }
+                    host.write_atomic(path, serialized.as_bytes())
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    writeln!(
+                        stdout,
+                        "migrated {} term(s) to {}",
+                        migrated.dictionary.terms.len(),
+                        path.display()
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                None => {
+                    stdout
+                        .write_all(serialized.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(ExitStatus::Clean)
+        }
+        PrhCommand::Verify { paths } => {
+            let (messages, term_count, had_error) =
+                prh_dict::verify_dictionaries(paths, host, stderr);
+            for message in &messages {
+                let _ = writeln!(stdout, "{message}");
+            }
+            writeln!(
+                stdout,
+                "verified {} term(s): {} issue(s)",
+                term_count,
+                messages.len()
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(if had_error {
+                ExitStatus::Error
+            } else if messages.is_empty() {
+                ExitStatus::Clean
+            } else {
+                ExitStatus::Findings
+            })
+        }
     }
 }
 
@@ -2222,5 +2304,97 @@ mod tests {
         let (status, _out, err) = run_capture(&c, &host);
         assert_eq!(status, ExitStatus::Error);
         assert!(err.contains("morphology dictionary"), "{err}");
+    }
+
+    #[test]
+    fn prh_migrate_writes_yaml_to_stdout_and_json_to_a_file() {
+        let host = MockHost::with(
+            "web.prh.yml",
+            "version: 1\nrules:\n  - expected: JavaScript\n    pattern: Javascript\n",
+        );
+        let (status, out, err) = run_capture(
+            &cli(Command::Prh {
+                command: PrhCommand::Migrate {
+                    input: PathBuf::from("web.prh.yml"),
+                    output: None,
+                    json: false,
+                    force: false,
+                },
+            }),
+            &host,
+        );
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+        assert!(out.contains("expected: JavaScript"), "{out}");
+        assert!(err.is_empty(), "{err}");
+
+        let (status, _out, _err) = run_capture(
+            &cli(Command::Prh {
+                command: PrhCommand::Migrate {
+                    input: PathBuf::from("web.prh.yml"),
+                    output: Some(PathBuf::from("terms.jsonc")),
+                    json: false,
+                    force: false,
+                },
+            }),
+            &host,
+        );
+        assert_eq!(status, ExitStatus::Clean);
+        let written = host.read("terms.jsonc").expect("written");
+        let value: serde_json::Value = serde_json::from_str(&written).expect("valid json");
+        assert_eq!(value["terms"][0]["expected"], "JavaScript");
+    }
+
+    #[test]
+    fn prh_migrate_refuses_to_overwrite_without_force() {
+        let host = MockHost::with(
+            "web.prh.yml",
+            "rules:\n  - expected: JavaScript\n    pattern: Javascript\n",
+        );
+        host.put("out.yml", "existing\n");
+        let (status, _out, err) = run_capture(
+            &cli(Command::Prh {
+                command: PrhCommand::Migrate {
+                    input: PathBuf::from("web.prh.yml"),
+                    output: Some(PathBuf::from("out.yml")),
+                    json: false,
+                    force: false,
+                },
+            }),
+            &host,
+        );
+        assert_eq!(status, ExitStatus::Error);
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(host.read("out.yml").as_deref(), Some("existing\n"));
+    }
+
+    #[test]
+    fn prh_verify_distinguishes_clean_findings_and_missing_files() {
+        let host = MockHost::with(
+            "good.prh.yml",
+            "rules:\n  - expected: JavaScript\n    pattern: /(Javascript)/i\n    specs:\n      - from: javascript\n        to: JavaScript\n",
+        );
+        let verify = |paths: Vec<PathBuf>| {
+            run_capture(
+                &cli(Command::Prh {
+                    command: PrhCommand::Verify { paths },
+                }),
+                &host,
+            )
+        };
+        let (status, out, _err) = verify(vec![PathBuf::from("good.prh.yml")]);
+        assert_eq!(status, ExitStatus::Clean, "{out}");
+        assert!(out.contains("0 issue(s)"), "{out}");
+
+        let (status, _out, err) = verify(vec![PathBuf::from("missing.prh.yml")]);
+        assert_eq!(status, ExitStatus::Error);
+        assert!(err.contains("could not read"), "{err}");
+
+        host.put(
+            "bad.yml",
+            "terms:\n  - expected: JavaScript\n    patterns: [Javascript]\n    specs:\n      - from: Javascript\n        to: Nope\n",
+        );
+        let (status, out, _err) = verify(vec![PathBuf::from("bad.yml")]);
+        assert_eq!(status, ExitStatus::Findings, "{out}");
+        assert!(out.contains("spec failed"), "{out}");
     }
 }

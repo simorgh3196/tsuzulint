@@ -53,3 +53,6 @@ glob = "0.3"
 # JSON output. The diagnostic model is serde-free (it is `no_std`/ABI-frozen), so the CLI
 # builds the JSON document itself from the diagnostic fields rather than deriving `Serialize`.
 serde_json = { workspace = true }
+# YAML output for `tzlint prh migrate` and extended-dictionary format detection. Config-only,
+# pure Rust, matching the config loader's YAML parser.
+yaml_serde = { workspace = true }

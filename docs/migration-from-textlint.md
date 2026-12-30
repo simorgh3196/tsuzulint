@@ -121,16 +121,22 @@ built-in rules (disabled by default, and not bundled into the `ja-*` presets):
 
 Existing `prh` `.prh.yml` dictionaries (as used by `textlint-rule-prh`) load directly into the
 `ja-prh` rule — point at them from `rules.ja-prh.options.dictionaries` (see the
-[config reference](config-reference.md)). The dictionary's
-`version`, `imports`, and `rules` (`expected` + `pattern`/`patterns`) are read; `expected` is the
-replacement and may use `$1`-style capture references for a regex (`/source/flags`) pattern.
+[config reference](config-reference.md)). The dictionary's `version`, `imports` (including
+object-form `disableImports` / `ignoreRules`), and `rules` (`expected` + `pattern`/`patterns`,
+shorthand and `expected`-only rules, `options.wordBoundary`, `regexpMustEmpty`, `specs`, and the
+`prh` message) are honored; `expected` is the replacement and may use `$1`-style capture
+references for a regex (`/source/flags`) pattern.
 
 Regex matching uses a hybrid engine: standard patterns run on `regex` (worst-case `O(m*n)`
 matching, so ReDoS is impossible, with full Unicode support including `\p{…}` property classes),
 and patterns that need lookaround or backreferences fall back to `fancy-regex` bounded by a
-backtrack step limit. A pattern neither engine can compile is skipped rather than failing the
-load. Migration limitations: the prh `specs`, `regexpMustEmpty`, and `options.wordBoundary` fields
-are still parsed but not yet applied.
+backtrack step limit. A pattern neither engine can compile is skipped with a warning on stderr
+rather than failing the load.
+
+To move a dictionary to TsuzuLint's extended, extensible terminology format (YAML or JSONC with
+`terms`, plus `allow`, `autofix`, `message`, …), run `tzlint prh migrate <dictionary.prh.yml>`
+(writes YAML to stdout, or `--json` / `--output <path>`). Use `tzlint prh verify <dictionary…>`
+to check regex compilation and `specs` cases in CI.
 
 **Markdown-structural (markdownlint) rules are implemented.** The MD001-MD060 family (with
 MD057 excepted, as in markdownlint) ships as built-in rules, addressable by their MD number as
@@ -146,8 +152,6 @@ for the rule-by-rule parity design.
   the roadmap (M3).
 - **Editor integration** ships first as a CLI-backed VSCode extension; a full LSP server is the
   0.2.0 upgrade (M5).
-- **Some `prh` fields** (`specs`, `regexpMustEmpty`, `options.wordBoundary`) are
-  parsed-but-skipped, as noted above.
 
 ## Compatibility scope and intentional divergence
 

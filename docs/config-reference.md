@@ -66,26 +66,48 @@
   `no-doubled-joshi`) runs only on Japanese documents, and when `language` is unset only the
   language-neutral rules run — so set `language: ja` (or extend a `ja-*` preset) to lint Japanese.
 - **`ja-prh` terminology dictionaries:** the `ja-prh` rule reads terms two ways, which combine. An
-  inline list under `options.terms` (`{ expected, pattern?, patterns?, regexPatterns? }`), and a
-  list of external [`prh`](https://github.com/prh/prh) `.prh.yml` files under `options.dictionaries`
-  (paths resolved relative to the config file):
+  inline list under `options.terms`, and a list of external dictionaries under `options.dictionaries`
+  (paths resolved relative to the config file). Each term entry accepts:
 
   ```json
   { "rules": { "ja-prh": { "options": {
-      "dictionaries": ["./prh/web.yml", "./prh/tech.yml"],
-      "terms": [{ "expected": "JavaScript", "patterns": ["Javascript"] }]
+      "dictionaries": ["./prh/web.prh.yml", "./terms.yaml", "./terms.jsonc"],
+      "terms": [{
+        "expected": "JavaScript",
+        "patterns": ["Javascript", "/java\\s*script/i"],
+        "regexPatterns": [{ "source": "(?<=[^A-Za-z])API", "ignoreCase": false }],
+        "allow": ["「Javascript」"],
+        "wordBoundary": true,
+        "regexpMustEmpty": "$1",
+        "message": "use JavaScript",
+        "autofix": false,
+        "specs": [{ "from": "Javascript", "to": "JavaScript" }]
+      }]
   } } } }
   ```
 
-  Each dictionary's `version` / `imports` / `rules` are honored: a rule's `expected` is the
-  replacement (a `$1`-style template for a regex match), and a `pattern` written `/source/flags` is
-  a regex. Regex matching uses a hybrid engine: standard patterns run on `regex` (worst-case
-  `O(m*n)` matching, so ReDoS is impossible, with full Unicode support including `\p{…}`
-  property classes), and patterns that need lookaround or backreferences fall back to
-  `fancy-regex` bounded by a backtrack step limit. A pattern neither engine can compile is
-  skipped, while `specs` / `regexpMustEmpty` / `options.wordBoundary` are still parsed but not yet
-  applied. A dictionary that cannot be read or parsed is reported on stderr and skipped (lint still
-  runs). Dictionaries are loaded at `lint`/`fix` time, not for `tzlint rules`.
+  External dictionaries may be legacy [`prh`](https://github.com/prh/prh) `.prh.yml` files
+  (`version` / `imports` / `rules`) or the extended TsuzuLint terminology dictionary in YAML
+  (`terms:`) or JSONC (`terms`). A `.prh.yml` dictionary honors `imports` (including the object
+  form's `disableImports` and `ignoreRules`), shorthand / `expected`-only rules (deriving
+  case-/width-variant patterns), `pattern`/`patterns`, `options.wordBoundary`,
+  `regexpMustEmpty`, `specs`, and the optional `prh` message. The extended dictionary supports
+  `version` / `imports` / `terms` with the full term-entry fields above (`message`, `allow`,
+  `autofix`, `regexPatterns`, …).
+
+  A term's `expected` is the replacement (a `$1`-style template for a regex match), and a pattern
+  written `/source/flags` is a regex. Regex matching uses a hybrid engine: standard patterns run on
+  `regex` (worst-case `O(m*n)` matching, so ReDoS is impossible, with full Unicode support
+  including `\p{…}` property classes), and patterns that need lookaround or backreferences fall
+  back to `fancy-regex` bounded by a backtrack step limit. A pattern neither engine can compile is
+  skipped and reported as a `warning:` on stderr rather than silently ignored. A dictionary that
+  cannot be read or parsed is reported on stderr and skipped (lint still runs). Dictionaries are
+  loaded at `lint`/`fix` time, not for `tzlint rules`.
+
+  Two helper subcommands cover migration and validation: `tzlint prh migrate <file.prh.yml>`
+  converts a legacy prh dictionary to the extended format (YAML by default, `--json` for JSONC, or
+  `--output` to a file), and `tzlint prh verify <paths…>` resolves imports and checks that every
+  regex compiles and every `specs` case passes (exit `1` on failures, `2` on read/parse errors).
 - **JSON Schema:** a Draft 2020-12 schema is published as `tzlint_core::CONFIG_SCHEMA`
   (`$id` `https://tsuzulint.dev/schema/config/v1.json`) for editor completion/validation and
   CLI emission. It describes the **JSON-level** contract and is intentionally stricter than the

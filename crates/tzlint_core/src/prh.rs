@@ -119,10 +119,10 @@ pub enum PrhPattern {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TermDictionary {
     /// The declared schema version, or `None` when absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
     /// Relative paths to imported dictionaries (resolved by the caller).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imports: Vec<String>,
     /// The terminology entries, in document order.
     #[serde(default)]
@@ -135,28 +135,36 @@ pub struct TermEntry {
     /// The preferred spelling / replacement template.
     pub expected: String,
     /// Literal disallowed spellings; `/source/flags` strings are also accepted by the rule.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<String>,
     /// Explicit regular-expression patterns.
-    #[serde(default, rename = "regexPatterns")]
+    #[serde(
+        default,
+        rename = "regexPatterns",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub regex_patterns: Vec<TermRegexPattern>,
     /// Strings whose occurrences mark ranges where matches are ignored.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
     /// Whether to enforce ASCII word boundaries around a match.
-    #[serde(default, rename = "wordBoundary")]
+    #[serde(default, rename = "wordBoundary", skip_serializing_if = "is_false")]
     pub word_boundary: bool,
     /// A replacement/capture template that must expand to empty for a regex match to apply.
-    #[serde(default, rename = "regexpMustEmpty")]
+    #[serde(
+        default,
+        rename = "regexpMustEmpty",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub regexp_must_empty: Option<String>,
     /// A custom diagnostic message.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// Whether to emit autofix edits (default: `true`).
-    #[serde(default = "default_autofix")]
+    #[serde(default = "default_autofix", skip_serializing_if = "is_true")]
     pub autofix: bool,
     /// Test cases asserting that rewriting `from` produces `to`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub specs: Vec<PrhSpec>,
 }
 
@@ -182,15 +190,25 @@ pub struct TermRegexPattern {
     /// The regular-expression source.
     pub source: String,
     /// The `i` flag — case-insensitive matching.
-    #[serde(default, rename = "ignoreCase")]
+    #[serde(default, rename = "ignoreCase", skip_serializing_if = "is_false")]
     pub ignore_case: bool,
     /// The `m` flag — `^`/`$` match at line boundaries.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub multiline: bool,
 }
 
 fn default_autofix() -> bool {
     true
+}
+
+/// `serde` `skip_serializing_if` helper: omit `false` boolean fields from serialized output.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// `serde` `skip_serializing_if` helper: omit `true` boolean fields from serialized output.
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// A failure parsing a prh or terminology dictionary.
