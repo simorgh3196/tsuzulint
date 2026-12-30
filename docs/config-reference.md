@@ -18,21 +18,25 @@
   config size cap cannot bound.
 - **Validation:** serde `deny_unknown_fields` — an unknown top-level key is an error. Accepted
   top-level keys are: `language`, `message-language`, `rules`, `extends`, `formats`,
-  `morphology`, and `plugins` (see below). Keys in the dynamic `rules` map that are not built-in rule ids are not an error but
-  are **warned** by the CLI (`note: config references unknown rule '…'`), so a typo is surfaced
-  rather than silently ignored.
+  `morphology`, and `plugins` (see below). Keys in the dynamic `rules` map that are not built-in
+  rule ids (or configured plugin rule ids) are not an error but are **warned** by the CLI
+  (`note: config references unknown rule '…'`), so a typo is surfaced rather than silently
+  ignored.
 - **Activation model (opt-out):** every built-in rule is **on by default**, except the
   deprecated markdownlint rules (`first-heading-h1`/MD002, `ul-start-left`/MD006) and the opt-in
   Japanese spacing rules (`ja-space-*` / `ja-no-space-*`), which are **off** unless enabled. A bare
   `tzlint lint` runs the default-enabled set; a `rules` entry set to `false` disables that rule and
-  `true` (or an options object) can enable a default-off one. So configuration *narrows* the default
-  set, or opts into a default-off rule.
+  `true` (or an options object) can enable a default-off one. Plugin rules use the same model with
+  their per-rule `default_enabled` metadata (`false` makes a plugin rule opt-in). So configuration
+  *narrows* the default set, or opts into a default-off rule.
 - **Rules:** map of `rule-id` → `false` (off) | `true` (on, defaults) | `{ severity?, options? }`.
   `severity` is one of `error` | `warning` | `info` | `hint` (overrides the rule's default);
   `options` is arbitrary JSON routed into the rule (each rule reads the keys it understands and
-  ignores the rest). In YAML, the boolean spellings `yes`/`no`/`on`/`off` are accepted in
-  addition to `true`/`false`. Use `tzlint rules list` to see the resolved on/off + severity for
-  every rule, and `tzlint rules explain <id>` for one rule's effective state and options.
+  ignores the rest; plugin rules receive their per-rule JSON through the `run-config`
+  interface). In YAML, the boolean spellings `yes`/`no`/`on`/`off` are accepted in addition to
+  `true`/`false`. Use `tzlint rules list` to see the resolved on/off + severity for every rule
+  (including configured plugin rules), and `tzlint rules explain <id>` for one rule's effective
+  state and options.
 - **Presets & `extends`:** `extends` takes a preset id (string) or an array of ids; the
   preset's settings form a base layer that your own `rules` override by id (user wins on a
   collision). Built-in presets:
@@ -225,7 +229,9 @@ is an accepted top-level key (alongside `language`, `message-language`, `rules`,
   - `rules`: a rule overlay in the same shape as the top-level `rules` map
     (`false | true | { severity?, options? }`). **Layering**: the effective rule set is
     `base ⊕ column.rules` — the column overlay wins. To drop a base rule for one column,
-    set it `false` in that column's `rules`.
+    set it `false` in that column's `rules`. Rules contributed by a `.wasm` plugin pack are
+    enabled, disabled, severity-overridden, and optioned individually here just like built-in
+    rules.
 
   A configured column name absent from the actual file header produces a per-file note (not
   a hard error, because it is data-dependent).
@@ -296,17 +302,23 @@ to a pre-morphology run.
 
 ## `plugins` — WebAssembly lint plugins
 
-`plugins` is a list of compiled `.wasm` lint plugins loaded by the native CLI and LSP. Each
-entry is either a bare path string or an object with an optional BLAKE3 pin:
+`plugins` is a list of compiled `.wasm` lint plugins loaded by the native CLI and LSP. A
+single `.wasm` file can provide one rule or a **multi-rule pack** (`1..=N` rules advertised in
+the plugin's metadata), with each rule controlled individually through `rules`. Each entry is
+either a bare path string or an object with an optional BLAKE3 pin:
 
 ```jsonc
 {
   "plugins": [
     "./rules/no-forbidden-word.wasm",
-    { "path": "./rules/style.wasm", "pin": "<64-hex blake3>" }
+    { "path": "./rules/style-pack.wasm", "pin": "<64-hex blake3>" }
   ],
   "rules": {
-    "conformance/no-forbidden-word": { "severity": "error" }
+    "conformance/no-forbidden-word": { "severity": "error" },
+    "conformance/no-triple-bang": {
+      "severity": "warning",
+      "options": { "replacement": "!" }
+    }
   }
 }
 ```
@@ -315,13 +327,20 @@ entry is either a bare path string or an object with an optional BLAKE3 pin:
   paths are used as written). `pin` is an optional 64-hex-character BLAKE3 digest over the
   `.wasm` bytes; a mismatch is an error. Module reads are capped at `MAX_PLUGIN_BYTES`
   (32 MiB).
-- **Rule control:** a plugin's rule id (from its metadata, e.g. `example/my-rule`) is
-  configured through the top-level `rules` map: `false` disables it, `true` or an object
-  enables it, and `severity` overrides the plugin default. The native host also forwards
-  `options` as the `rule-options` JSON interface in the request directory, though the current
-  Rust PDK (`tzlint_pdk::guest`) only extracts `ast-core` and `morphology`, so plugins built
-  with `export_plugin!` do not read `options` yet. Plugin rule ids must be unique and must
-  not collide with built-in rule ids.
+- **Rule control:** every rule advertised by a loaded `.wasm` (a single-rule module or one
+  entry in a multi-rule pack) has its own rule id from plugin metadata (e.g.
+  `example/my-rule`, `conformance/no-forbidden-word`). Each rule is controlled individually
+  under the top-level `rules` map and can also be overridden per column under
+  `formats.<csv|tsv>.columns.<col>.rules`: `false` disables the rule, `true` enables it
+  (including opt-in rules whose metadata sets `default_enabled: false`), an object enables it
+  with an optional `severity` overriding the plugin default, and `options` is passed to that
+  rule through the `run-config` interface (`Context::rule_options_json()` /
+  `rule_with_options`). Rules whose metadata sets `default_enabled: true` run by default
+  unless disabled. One `.wasm` pack receives a single AST hand-off per file and traverses the
+  AST once for all active rules in the pack. Plugin rule ids must be unique and must not
+  collide with built-in rule ids.
+- **Inspection:** `tzlint rules list` and `tzlint rules explain <rule-id>` include configured
+  plugin rules, showing their resolved on/off state, effective severity, and options.
 - **Cache & parity:** the plugin's BLAKE3 content hash is folded into the cache key, so
   swapping a `.wasm` module invalidates cached diagnostics. Plugins run through the same
   shared `lint_document` / `fix` dispatch in both the CLI and LSP.

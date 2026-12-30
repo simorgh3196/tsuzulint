@@ -1,6 +1,6 @@
 # Rule development
 
-> Status: shipped (M1/M3). Authoring rules with the Rust PDK.
+> Status: shipped (M1/M3). Authoring rules and multi-rule plugin packs with the Rust PDK.
 
 - Implement `Rule`: `meta()` (id, `node_kinds`, required interfaces) + `check(node, cx)`;
   optional `finish(cx)` for cross-node rules (accumulate in `Context`, not `&self`).
@@ -8,11 +8,18 @@
   namespaced `<namespace>/<rule>`.
 - **Diagnostics:** `Diagnostic { rule_id, severity, message, span, fixes }`; messages come
   from a per-locale catalog (a language-specific rule may ship a single locale).
-- **Fixes:** `Fix { span, replacement }` (absolute spans); overlaps resolved
+- **Fixes:** `Fix { span, replacement }` (absolute spans into `Ast.text`); overlaps resolved
   deterministically; applied to a fixpoint (≤10 passes).
+- **Rule options:** a rule's configured `options` arrive as optional UTF-8 JSON through the
+  `run-config` interface. A configurable rule parses them in its `from_options` constructor
+  (used with `rule_with_options`), or reads them during `check`/`finish` via
+  `Context::rule_options_json()`.
+- **Multi-rule packs:** one `.wasm` module may export one rule or a multi-rule pack. Inside
+  the guest, `tzlint_pdk::guest` builds one `DocIndex` and walks the AST once for all active
+  rules in the pack.
 - Reserves a future TS/AssemblyScript chapter.
 
-## Writing and building a WASM plugin
+## Writing and building a single-rule WASM plugin
 
 A plugin implements `tzlint_pdk::Rule` and emits the ABI exports with
 `tzlint_pdk::export_plugin!`:
@@ -68,6 +75,21 @@ tzlint_pdk::export_plugin!(
 );
 ```
 
+For a rule that takes configuration, use `rule_with_options = MyRule::from_options` instead
+of `rule = ...`. `from_options` receives the rule's optional `options` JSON as
+`Option<&str>` and returns the configured rule; `Context::rule_options_json()` returns that
+same JSON inside `check`/`finish`. Add `default_enabled = false` to make the rule opt-in (off
+by default until enabled in configuration):
+
+```rust
+tzlint_pdk::export_plugin!(
+    rule_with_options = MaxHeadingDepth::from_options,
+    description = "Limits heading depth.",
+    version = "0.1.0",
+    default_enabled = false,
+);
+```
+
 Set `crate-type = ["cdylib"]` and depend on `tzlint_pdk` (plus `tzlint_ast` for node kinds
 and spans), then build the guest module:
 
@@ -75,19 +97,110 @@ and spans), then build the guest module:
 cargo build --release --target wasm32-unknown-unknown
 ```
 
-The working reference is [`crates/tzlint_plugin_host/fixtures/conformance-plugin/`](../crates/tzlint_plugin_host/fixtures/conformance-plugin/)
-(`conformance/no-forbidden-word`); its README gives the exact rebuild and copy commands.
-Enable the resulting `.wasm` in `.tzlintrc.json` under `plugins`:
+## Publishing a multi-rule pack
+
+`tzlint_pdk::export_plugin_pack!` exports a single `.wasm` module that provides several
+rules. Each entry registers one rule with `rule = ...` or `rule_with_options = ...`, optionally
+declares `description`, and can set `default_enabled = false` for an opt-in rule. This compact
+example combines the stateless `NoForbiddenWord` above with a configurable second rule:
+
+```rust
+use tzlint_ast::{NodeKind, Span};
+use tzlint_pdk::{Context, Fix, NodeRef, Rule, RuleMeta, Severity};
+
+struct NoTripleBang {
+    meta: RuleMeta,
+    replacement: String,
+}
+
+impl NoTripleBang {
+    fn from_options(options_json: Option<&str>) -> Self {
+        let replacement = options_json
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .and_then(|value| value.get("replacement")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| String::from("!"));
+        Self {
+            meta: RuleMeta::new(
+                "example/no-triple-bang",
+                Severity::Warning,
+                [NodeKind::TEXT],
+            ),
+            replacement,
+        }
+    }
+}
+
+impl Rule for NoTripleBang {
+    fn meta(&self) -> &RuleMeta {
+        &self.meta
+    }
+
+    fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
+        let node_span = node.span();
+        for (offset, matched) in node.text().match_indices("!!!") {
+            let Ok(offset) = u32::try_from(offset) else {
+                continue;
+            };
+            let Some(start) = node_span.start.checked_add(offset) else {
+                continue;
+            };
+            let Ok(len) = u32::try_from(matched.len()) else {
+                continue;
+            };
+            let Some(end) = start.checked_add(len) else {
+                continue;
+            };
+            let span = Span::new(start, end);
+            cx.report_with_fixes(
+                span,
+                "three exclamation marks",
+                [Fix::replace(span, self.replacement.clone())],
+            );
+        }
+    }
+}
+
+tzlint_pdk::export_plugin_pack!(
+    version = "0.1.0",
+    rules = [
+        {
+            rule = NoForbiddenWord::new(),
+            description = "Reports forbidden words.",
+        },
+        {
+            rule_with_options = NoTripleBang::from_options,
+            description = "Reports `!!!` with a configured replacement.",
+            default_enabled = false,
+        },
+    ],
+);
+```
+
+The pack receives a **single AST hand-off** per file: the host passes `ast-core`,
+`run-config` (only the active rules for that file/column, each with its resolved `severity`
+and optional `options_json`), and `morphology` only if at least one active rule in the pack
+requires it. Inside the guest one `DocIndex` is built and the AST is traversed once for all
+active rules rather than once per rule.
+
+Each rule in the pack is enabled, disabled, severity-overridden, and given options individually
+through configuration:
 
 ```json
 {
-  "plugins": ["./target/wasm32-unknown-unknown/release/my_rule.wasm"],
+  "plugins": ["./target/wasm32-unknown-unknown/release/my_pack.wasm"],
   "rules": {
-    "example/no-forbidden-word": true
+    "example/no-forbidden-word": true,
+    "example/no-triple-bang": {
+      "severity": "error",
+      "options": { "replacement": "!!" }
+    }
   }
 }
 ```
 
-Paths in `plugins` resolve relative to the config file directory (or absolute as written);
-see [`config-reference.md`](config-reference.md#plugins--webassembly-lint-plugins) for the
-pin, size cap, and rule-option controls.
+The working reference is [`crates/tzlint_plugin_host/fixtures/conformance-plugin/`](../crates/tzlint_plugin_host/fixtures/conformance-plugin/)
+(`conformance/no-forbidden-word` + `conformance/no-triple-bang`); its README gives the exact
+rebuild and copy commands. Paths in `plugins` resolve relative to the config file directory
+(or absolute as written); see [`config-reference.md`](config-reference.md#plugins--webassembly-lint-plugins)
+for the pin, size cap, and per-rule controls (including per-column overrides). The wire
+contract is specified in [`design/abi-spec.md`](design/abi-spec.md).
