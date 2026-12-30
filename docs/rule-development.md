@@ -18,8 +18,8 @@ A plugin implements `tzlint_pdk::Rule` and emits the ABI exports with
 `tzlint_pdk::export_plugin!`:
 
 ```rust
-use tzlint_ast::NodeKind;
-use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
+use tzlint_ast::{NodeKind, Span};
+use tzlint_pdk::{Context, Fix, NodeRef, Rule, RuleMeta, Severity};
 
 struct NoForbiddenWord {
     meta: RuleMeta,
@@ -39,7 +39,25 @@ impl Rule for NoForbiddenWord {
     }
 
     fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        cx.report(node.span(), "forbidden word");
+        const NEEDLE: &str = "FIXME";
+        let base = node.span().start;
+        for (offset, _) in node.text().match_indices(NEEDLE) {
+            let Ok(rel) = u32::try_from(offset) else {
+                continue;
+            };
+            let Some(start) = base.checked_add(rel) else {
+                continue;
+            };
+            let Some(end) = start.checked_add(NEEDLE.len() as u32) else {
+                continue;
+            };
+            let span = Span::new(start, end);
+            cx.report_with_fixes(
+                span,
+                "forbidden word",
+                [Fix::replace(span, "FIXED")],
+            );
+        }
     }
 }
 

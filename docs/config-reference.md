@@ -306,7 +306,7 @@ entry is either a bare path string or an object with an optional BLAKE3 pin:
     { "path": "./rules/style.wasm", "pin": "<64-hex blake3>" }
   ],
   "rules": {
-    "conformance/no-forbidden-word": { "severity": "error", "options": { "max": 2 } }
+    "conformance/no-forbidden-word": { "severity": "error" }
   }
 }
 ```
@@ -316,10 +316,12 @@ entry is either a bare path string or an object with an optional BLAKE3 pin:
   `.wasm` bytes; a mismatch is an error. Module reads are capped at `MAX_PLUGIN_BYTES`
   (32 MiB).
 - **Rule control:** a plugin's rule id (from its metadata, e.g. `example/my-rule`) is
-  configured through the top-level `rules` map: `false` disables it, `true` / a severity or
-  options object enables it, `severity` overrides the plugin default, and `options` is
-  passed to the plugin as the `rule-options` JSON interface. Plugin rule ids must be unique
-  and must not collide with built-in rule ids.
+  configured through the top-level `rules` map: `false` disables it, `true` or an object
+  enables it, and `severity` overrides the plugin default. The native host also forwards
+  `options` as the `rule-options` JSON interface in the request directory, though the current
+  Rust PDK (`tzlint_pdk::guest`) only extracts `ast-core` and `morphology`, so plugins built
+  with `export_plugin!` do not read `options` yet. Plugin rule ids must be unique and must
+  not collide with built-in rule ids.
 - **Cache & parity:** the plugin's BLAKE3 content hash is folded into the cache key, so
   swapping a `.wasm` module invalidates cached diagnostics. Plugins run through the same
   shared `lint_document` / `fix` dispatch in both the CLI and LSP.

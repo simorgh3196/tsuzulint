@@ -53,9 +53,12 @@ The WAT guest exports the full plugin ABI (`memory`, `tzlint_abi_version`, `tzli
    response boundary.
 
 The native baseline performs the same traversal and checksum over the same archived
-`ArchivedAst` in pure Rust and builds the same `Vec<Diagnostic>` (rule id, severity, span,
-message, fixes), including the same diagnostic allocation work as host response decode. It
-does **not** include parsing, config loading, or any host/guest transport.
+`ArchivedAst` in pure Rust and produces the same `Vec<Diagnostic>` values (rule id,
+severity, span, message, fixes). Note that diagnostic *allocations* are not identical:
+`native_lint` constructs one `RuleId` and clones its shared `Arc` per diagnostic, whereas
+host response decoding calls `RuleId::new` per decoded diagnostic, so that allocation
+difference is included in the measured plugin/native ratio. The native baseline does
+**not** include parsing, config loading, or any host/guest transport.
 
 ### Measured modes
 
@@ -132,13 +135,14 @@ plugin / native = **3.50×** (pooled) · worker / native = **3.51×**.
   typical (42.21 → 41.88 µs) and within noise on large (187.46 → 187.98 µs). Reusing the
   worker still costs nothing extra and removes per-call scratch allocations, but the dominant
   variable cost is the fresh guest instance plus the guest/native AST walk.
-- **The plugin hand-off has a fixed overhead and a higher per-node cost than native.** Plugin
-  vs native is **14.3×** on typical (42.21 vs 2.96 µs) and **3.50×** on large (187.46 vs
-  53.54 µs). The ratio shrinks as the document grows because ~35 µs of fixed host work
-  (store creation, epoch-watchdog thread, instantiation, directory build, response decode)
-  dominates small files; on large files the guest's linear-memory traversal loop remains
-  roughly ~3× slower per node than the optimized native Rust traversal over the same
-  archived bytes.
+- **The plugin hand-off has both fixed per-file overhead and input-scaled dispatch work.**
+  Plugin vs native is **14.3×** on typical (42.21 vs 2.96 µs) and **3.50×** on large
+  (187.46 vs 53.54 µs). The ratio shrinks as the document grows because fixed per-call host
+  work (store creation, epoch-watchdog thread, instantiation, directory framing) dominates
+  small files; on large files, the end-to-end plugin dispatch path (which includes copying
+  the AST directory into linear memory, guest traversal, and checked response decoding — not
+  timed separately here) is **3.50×** the pure-Rust native baseline over the same archived
+  bytes.
 
 ## Caveats
 
