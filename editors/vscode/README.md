@@ -18,7 +18,8 @@ cargo install --path crates/tzlint_cli
 ## Features
 
 - Starts `tzlint lsp` (with `--config <PATH>` when `tzlint.configPath` is set) and syncs
-  Markdown, CSV, and TSV documents to the server.
+  Markdown, CSV, and TSV documents to the server. CSV/TSV untitled documents use their language
+  id when the URI has no extension.
 - Publishes server diagnostics with the rule ID as the diagnostic code and exact source ranges.
 - Quick Fix code actions for each diagnostic's fixes plus a `source.fixAll.tzlint` ("Fix all
   auto-fixable issues") source action, provided by the language server.

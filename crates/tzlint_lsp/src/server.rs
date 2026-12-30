@@ -146,6 +146,18 @@ fn extension_for_uri(uri: &str) -> Option<&'static str> {
     }
 }
 
+/// Fallback format mapping from the LSP document `languageId` (used when the URI has no
+/// `.csv`/`.tsv` extension, e.g. `untitled:` buffers).
+fn extension_for_language_id(language_id: &str) -> Option<&'static str> {
+    if language_id.eq_ignore_ascii_case("csv") {
+        Some("csv")
+    } else if language_id.eq_ignore_ascii_case("tsv") {
+        Some("tsv")
+    } else {
+        None
+    }
+}
+
 /// Encode a JSON-RPC success response.
 fn result_response(id: Value, result: Value) -> String {
     json!({"jsonrpc": "2.0", "result": result, "id": id}).to_string()
@@ -181,6 +193,7 @@ pub struct LspServer {
     tsv_plan: FormatPlan,
     docs: BTreeMap<String, String>,
     diags: BTreeMap<String, Vec<Diagnostic>>,
+    language_ids: BTreeMap<String, String>,
     encoding: PositionEncoding,
     initialize_received: bool,
     initialized: bool,
@@ -206,6 +219,7 @@ impl LspServer {
             tsv_plan,
             docs: BTreeMap::new(),
             diags: BTreeMap::new(),
+            language_ids: BTreeMap::new(),
             encoding: PositionEncoding::default(),
             initialize_received: false,
             initialized: false,
@@ -234,8 +248,16 @@ impl LspServer {
     }
 
     /// Resolve the document extension and matching format plan for `uri`.
+    ///
+    /// The URI extension wins; documents without one (such as `untitled:` buffers) fall back
+    /// to the `languageId` reported on `textDocument/didOpen`.
     fn plan_for_uri(&self, uri: &str) -> (Option<&'static str>, &FormatPlan) {
-        match extension_for_uri(uri) {
+        let ext = extension_for_uri(uri).or_else(|| {
+            self.language_ids
+                .get(uri)
+                .and_then(|id| extension_for_language_id(id))
+        });
+        match ext {
             Some("csv") => (Some("csv"), &self.csv_plan),
             Some("tsv") => (Some("tsv"), &self.tsv_plan),
             _ => (None, &self.md_plan),
@@ -492,7 +514,11 @@ impl LspServer {
                 self.initialized = true;
             }
             "textDocument/didOpen" => match parse_open_params(&params) {
-                Some((uri, text)) => {
+                Some((uri, text, language_id)) => {
+                    self.language_ids.remove(&uri);
+                    if let Some(language_id) = language_id {
+                        self.language_ids.insert(uri.clone(), language_id);
+                    }
                     out.push(self.update_document(uri, text));
                 }
                 None => push_invalid_params(&mut out, id),
@@ -518,6 +544,7 @@ impl LspServer {
                 Some(uri) => {
                     self.docs.remove(&uri);
                     self.diags.remove(&uri);
+                    self.language_ids.remove(&uri);
                     let empty: Vec<Diagnostic> = Vec::new();
                     out.push(self.publish_diagnostics_json(&uri, "", &empty));
                 }
@@ -574,11 +601,15 @@ fn parse_document_uri(params: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn parse_open_params(params: &Value) -> Option<(String, String)> {
+fn parse_open_params(params: &Value) -> Option<(String, String, Option<String>)> {
     let document = params.get("textDocument")?;
     let uri = document.get("uri")?.as_str()?.to_string();
     let text = document.get("text")?.as_str()?.to_string();
-    Some((uri, text))
+    let language_id = document
+        .get("languageId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some((uri, text, language_id))
 }
 
 fn parse_change_params(params: &Value) -> Option<(String, String)> {
@@ -1216,6 +1247,96 @@ mod tests {
                 "encoding {encoding}: {diagnostic}"
             );
         }
+    }
+
+    #[test]
+    fn untitled_documents_use_language_id_format_fallback() {
+        let config = r#"{
+            "rules": {
+                "no-hankaku-kana": false,
+                "first-line-h1": false,
+                "single-trailing-newline": false
+            },
+            "formats": {
+                "csv": {"header": true, "columns": {"body": {"parse-mode": "plain", "rules": {"no-todo": true}}}},
+                "tsv": {"header": true, "columns": {"body": {"parse-mode": "plain", "rules": {"no-todo": true}}}}
+            }
+        }"#;
+        let mut server = initialized_server(config);
+
+        let csv_uri = "untitled:Untitled-1";
+        let opened = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": csv_uri,
+                        "languageId": "csv",
+                        "version": 1,
+                        "text": "id,body\n1,TODO fix\n"
+                    }
+                }
+            }),
+        );
+        assert!(
+            diagnostic_item_with_code(&opened[0], "no-todo").is_some(),
+            "{opened:?}"
+        );
+
+        let tsv_uri = "untitled:Untitled-2";
+        let opened_tsv = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": tsv_uri,
+                        "languageId": "tsv",
+                        "version": 1,
+                        "text": "id\tbody\n1\tTODO fix\n"
+                    }
+                }
+            }),
+        );
+        assert!(
+            diagnostic_item_with_code(&opened_tsv[0], "no-todo").is_some(),
+            "{opened_tsv:?}"
+        );
+
+        // Closing drops the stored language id so a later open without one is not reused.
+        call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": {"textDocument": {"uri": csv_uri}}
+            }),
+        );
+        assert!(!server.language_ids.contains_key(csv_uri));
+
+        // A URI extension still wins over a mismatched language id.
+        let reopened = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": "file:///tmp/data.csv",
+                        "languageId": "markdown",
+                        "version": 1,
+                        "text": "id,body\n1,TODO fix\n"
+                    }
+                }
+            }),
+        );
+        assert!(
+            diagnostic_item_with_code(&reopened[0], "no-todo").is_some(),
+            "{reopened:?}"
+        );
     }
 
     #[test]

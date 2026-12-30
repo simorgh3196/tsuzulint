@@ -14,10 +14,32 @@
   "activationEvents": [
     "onLanguage:markdown",
     "onLanguage:csv",
-    "onLanguage:tsv"
+    "onLanguage:tsv",
+    "workspaceContains:**/*.csv",
+    "workspaceContains:**/*.tsv"
   ],
   "main": "./dist/extension.js",
   "contributes": {
+    "languages": [
+      {
+        "id": "csv",
+        "aliases": [
+          "CSV"
+        ],
+        "extensions": [
+          ".csv"
+        ]
+      },
+      {
+        "id": "tsv",
+        "aliases": [
+          "TSV"
+        ],
+        "extensions": [
+          ".tsv"
+        ]
+      }
+    ],
     "configuration": {
       "title": "TsuzuLint",
       "properties": {

@@ -5,7 +5,9 @@ import {
   DEFAULT_BINARY_PATH,
   buildDocumentSelector,
   buildLspArgs,
+  hasSupportedExtension,
   isBinaryNotFoundError,
+  isSupportedDocument,
   isSupportedLanguage,
   missingBinaryMessage,
   normalizeBinaryPath,
@@ -67,6 +69,37 @@ describe("isSupportedLanguage", () => {
     assert.equal(isSupportedLanguage("plaintext"), false);
     assert.equal(isSupportedLanguage("typescript"), false);
     assert.equal(isSupportedLanguage(""), false);
+  });
+});
+
+describe("isSupportedDocument", () => {
+  const doc = (languageId: string, scheme: string, path: string) => ({
+    languageId,
+    uri: { scheme, path },
+  });
+
+  it("accepts supported language ids for file and untitled schemes", () => {
+    assert.equal(isSupportedDocument(doc("markdown", "file", "/tmp/a.md")), true);
+    assert.equal(isSupportedDocument(doc("csv", "untitled", "Untitled-1")), true);
+    assert.equal(isSupportedDocument(doc("tsv", "file", "/tmp/a.tsv")), true);
+  });
+
+  it("accepts plain-text documents matched by the csv/tsv pattern fallback", () => {
+    assert.equal(isSupportedDocument(doc("plaintext", "file", "/tmp/data.csv")), true);
+    assert.equal(isSupportedDocument(doc("plaintext", "file", "/tmp/DATA.TSV")), true);
+    assert.equal(isSupportedDocument(doc("plaintext", "file", "/tmp/data.txt")), false);
+    assert.equal(isSupportedDocument(doc("plaintext", "untitled", "Untitled-1")), false);
+  });
+
+  it("rejects unsupported schemes even when the extension matches", () => {
+    assert.equal(isSupportedDocument(doc("csv", "git", "/tmp/data.csv")), false);
+    assert.equal(isSupportedDocument(doc("markdown", "vscode-notebook-cell", "/tmp/a.md")), false);
+  });
+
+  it("detects csv/tsv extensions case-insensitively", () => {
+    assert.equal(hasSupportedExtension("/tmp/a.CSV"), true);
+    assert.equal(hasSupportedExtension("/tmp/a.tsv"), true);
+    assert.equal(hasSupportedExtension("/tmp/a.csv.bak"), false);
   });
 });
 

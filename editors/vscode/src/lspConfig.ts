@@ -39,7 +39,7 @@ export function buildLspArgs(configPath?: string): string[] {
 /**
  * Document selector for `LanguageClient`. Markdown is matched by language id, while CSV/TSV
  * also get a file-pattern fallback so plain-text `.csv`/`.tsv` documents still reach the server
- * (which selects its format processor from the URI extension).
+ * (which selects its format processor from the URI extension or the document's language id).
  */
 export function buildDocumentSelector(): TzlintDocumentFilter[] {
   return [
@@ -63,6 +63,29 @@ export function normalizeBinaryPath(raw?: string): string {
 /** Whether `languageId` is a document language handled by the TsuzuLint server. */
 export function isSupportedLanguage(languageId: string): languageId is TzlintLanguageId {
   return SUPPORTED_LANGUAGE_IDS.some((supported) => supported === languageId);
+}
+
+/** Structural subset of `vscode.TextDocument` needed to mirror `buildDocumentSelector()`. */
+export interface DocumentLike {
+  languageId: string;
+  uri: { scheme: string; path: string };
+}
+
+/** Whether `path` ends with a supported `.csv`/`.tsv` extension (ASCII case-insensitive). */
+export function hasSupportedExtension(path: string): boolean {
+  return /\.(csv|tsv)$/i.test(path);
+}
+
+/**
+ * Whether `document` matches the client's document selector, so commands accept exactly the
+ * documents that can receive server diagnostics (including plain-text `.csv`/`.tsv` files and
+ * untitled documents whose language id is csv/tsv).
+ */
+export function isSupportedDocument(document: DocumentLike): boolean {
+  if (document.uri.scheme !== "file" && document.uri.scheme !== "untitled") {
+    return false;
+  }
+  return isSupportedLanguage(document.languageId) || hasSupportedExtension(document.uri.path);
 }
 
 /** Human-readable message shown when the configured binary cannot be spawned. */

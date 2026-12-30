@@ -1,3 +1,4 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as vscode from "vscode";
 import {
   CloseAction,
@@ -17,12 +18,25 @@ import {
   buildDocumentSelector,
   buildLspArgs,
   isBinaryNotFoundError,
-  isSupportedLanguage,
+  isSupportedDocument,
   missingBinaryMessage,
   normalizeBinaryPath,
 } from "./lspConfig";
 
 const SOURCE_FIX_ALL = vscode.CodeActionKind.SourceFixAll.append("tzlint");
+const START_TIMEOUT_MS = 30_000;
+const FORCE_KILL_DELAY_MS = 2_000;
+
+interface ClientLifecycle {
+  started: boolean;
+  stopping: boolean;
+}
+
+interface ClientHandle {
+  client: LanguageClient;
+  process: ChildProcessWithoutNullStreams | undefined;
+  lifecycle: ClientLifecycle;
+}
 
 interface ExtensionSettings {
   binaryPath: string;
@@ -78,7 +92,7 @@ class TzlintClientController implements vscode.Disposable {
   private readonly registrations: vscode.Disposable[] = [];
   private readonly reportedMissingBinaries = new Set<string>();
   private readonly reportedErrors = new Set<string>();
-  private client: LanguageClient | undefined;
+  private handle: ClientHandle | undefined;
   private queue: Promise<void> = Promise.resolve();
   private disposed = false;
   private disposePromise: Promise<void> | undefined;
@@ -119,6 +133,11 @@ class TzlintClientController implements vscode.Disposable {
       return this.disposePromise;
     }
     this.disposed = true;
+    const handle = this.handle;
+    if (handle !== undefined && handle.client.state === State.Starting) {
+      handle.lifecycle.stopping = true;
+      this.terminateChild(handle.process);
+    }
     this.disposePromise = (async () => {
       await this.queue;
       await this.stopClient();
@@ -153,6 +172,66 @@ class TzlintClientController implements vscode.Disposable {
     }, "Restarting TsuzuLint language server failed");
   }
 
+  private serverWorkingDirectory(): string | undefined {
+    return vscode.workspace.workspaceFolders?.find(
+      (folder) => folder.uri.scheme === "file",
+    )?.uri.fsPath;
+  }
+
+  private spawnServer(
+    binaryPath: string,
+    args: string[],
+  ): Promise<ChildProcessWithoutNullStreams> {
+    return new Promise((resolve, reject) => {
+      let child: ChildProcessWithoutNullStreams;
+      try {
+        child = spawn(binaryPath, args, {
+          stdio: ["pipe", "pipe", "pipe"],
+          cwd: this.serverWorkingDirectory(),
+        });
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      const onError = (error: Error): void => {
+        child.removeListener("spawn", onSpawn);
+        reject(error);
+      };
+      const onSpawn = (): void => {
+        child.removeListener("error", onError);
+        child.on("error", (error) => {
+          this.output.appendLine(
+            `[error] TsuzuLint language server process error: ${errorMessage(error)}`,
+          );
+        });
+        resolve(child);
+      };
+      child.once("error", onError);
+      child.once("spawn", onSpawn);
+    });
+  }
+
+  private terminateChild(child: ChildProcessWithoutNullStreams | undefined): void {
+    if (child === undefined || child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+    try {
+      child.kill();
+    } catch {
+      // Process already exited or cannot be signalled.
+    }
+    const forceKill = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+      }
+    }, FORCE_KILL_DELAY_MS);
+    forceKill.unref();
+  }
+
   private async startClient(): Promise<void> {
     if (this.disposed) {
       return;
@@ -164,52 +243,92 @@ class TzlintClientController implements vscode.Disposable {
       `[info] Starting tzlint lsp: binary=${JSON.stringify(settings.binaryPath)} args=${JSON.stringify(args)}`,
     );
 
-    // `vscode-languageclient` appends `--stdio` when `transport` is explicitly set to
-    // `TransportKind.stdio`. Omitting `transport` selects the same stdio transport without
-    // adding an argument that `tzlint lsp` does not accept.
-    const serverOptions: ServerOptions = {
-      command: settings.binaryPath,
-      args,
+    const lifecycle: ClientLifecycle = { started: false, stopping: false };
+    let handle: ClientHandle | undefined;
+    const serverOptions: ServerOptions = async () => {
+      const child = await this.spawnServer(settings.binaryPath, args);
+      if (
+        this.disposed ||
+        handle === undefined ||
+        handle.lifecycle !== lifecycle ||
+        this.handle !== handle
+      ) {
+        this.terminateChild(child);
+        throw new Error("TsuzuLint language server start was cancelled.");
+      }
+      handle.process = child;
+      return child;
     };
 
     const client = new TzlintLanguageClient(
       "tzlint",
       "TsuzuLint",
       serverOptions,
-      this.clientOptions(settings),
+      this.clientOptions(settings, lifecycle),
     );
-    this.client = client;
+    handle = { client, process: undefined, lifecycle };
+    this.handle = handle;
 
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await client.start();
+      await Promise.race([
+        client.start(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new Error(
+                `timed out after ${START_TIMEOUT_MS}ms waiting for initialize response`,
+              ),
+            );
+          }, START_TIMEOUT_MS);
+        }),
+      ]);
+      lifecycle.started = true;
       this.output.appendLine("[info] TsuzuLint language server started.");
     } catch (error) {
-      if (this.client === client) {
-        this.client = undefined;
+      if (this.handle === handle) {
+        this.handle = undefined;
       }
-      this.reportStartFailure(settings.binaryPath, error);
+      lifecycle.stopping = true;
+      if (handle !== undefined) {
+        this.terminateChild(handle.process);
+        handle.process = undefined;
+      }
+      if (!this.disposed) {
+        this.reportStartFailure(settings.binaryPath, error);
+      }
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
   }
 
   private async stopClient(): Promise<void> {
-    const client = this.client;
-    this.client = undefined;
-    if (client === undefined) {
+    const handle = this.handle;
+    this.handle = undefined;
+    if (handle === undefined) {
       return;
     }
-    if (client.state !== State.Running) {
-      return;
-    }
+    handle.lifecycle.stopping = true;
     try {
-      await client.stop();
+      if (handle.client.state === State.Running) {
+        await handle.client.stop();
+      }
     } catch (error) {
       this.output.appendLine(
         `[error] Failed to stop TsuzuLint language server: ${errorMessage(error)}`,
       );
+    } finally {
+      this.terminateChild(handle.process);
+      handle.process = undefined;
     }
   }
 
-  private clientOptions(settings: ExtensionSettings): LanguageClientOptions {
+  private clientOptions(
+    settings: ExtensionSettings,
+    lifecycle: ClientLifecycle,
+  ): LanguageClientOptions {
     return {
       documentSelector: buildDocumentSelector(),
       diagnosticCollectionName: "tzlint",
@@ -226,11 +345,14 @@ class TzlintClientController implements vscode.Disposable {
         );
         return false;
       },
-      errorHandler: this.createErrorHandler(settings.binaryPath),
+      errorHandler: this.createErrorHandler(settings.binaryPath, lifecycle),
     };
   }
 
-  private createErrorHandler(binaryPath: string): ErrorHandler {
+  private createErrorHandler(
+    binaryPath: string,
+    lifecycle: ClientLifecycle,
+  ): ErrorHandler {
     return {
       error: (error, _message, count): ErrorHandlerResult => {
         if (isBinaryNotFoundError(error)) {
@@ -238,14 +360,18 @@ class TzlintClientController implements vscode.Disposable {
           return { action: ErrorAction.Shutdown, handled: true };
         }
         if (count !== undefined && count > 3) {
+          if (lifecycle.started) {
+            this.notifyServerStopped();
+          }
           return { action: ErrorAction.Shutdown, handled: true };
         }
         return { action: ErrorAction.Continue };
       },
       closed: (): CloseHandlerResult => {
-        if (this.disposed) {
+        if (this.disposed || lifecycle.stopping || !lifecycle.started) {
           return { action: CloseAction.DoNotRestart, handled: true };
         }
+        this.notifyServerStopped();
         return {
           action: CloseAction.DoNotRestart,
           handled: true,
@@ -254,6 +380,26 @@ class TzlintClientController implements vscode.Disposable {
         };
       },
     };
+  }
+
+  private notifyServerStopped(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.output.appendLine("[error] TsuzuLint language server stopped unexpectedly.");
+    void vscode.window
+      .showWarningMessage(
+        'TsuzuLint: the language server stopped unexpectedly. Run "TsuzuLint: Restart Language Server" to restart it.',
+        "Restart Server",
+        "Open Log",
+      )
+      .then((choice) => {
+        if (choice === "Restart Server") {
+          void this.commandRestartServer();
+        } else if (choice === "Open Log") {
+          this.output.show(true);
+        }
+      });
   }
 
   private reportStartFailure(binaryPath: string, error: unknown): void {
@@ -341,7 +487,7 @@ class TzlintClientController implements vscode.Disposable {
       );
       return undefined;
     }
-    if (!isSupportedLanguage(document.languageId)) {
+    if (!isSupportedDocument(document)) {
       void vscode.window.showInformationMessage(
         "TsuzuLint: the active document is not a supported Markdown, CSV, or TSV document.",
       );
@@ -378,8 +524,20 @@ class TzlintClientController implements vscode.Disposable {
     await this.scheduleRestart("manual restart");
   }
 
+  private runningClient(): LanguageClient | undefined {
+    const handle = this.handle;
+    if (
+      handle === undefined ||
+      !handle.lifecycle.started ||
+      handle.client.state !== State.Running
+    ) {
+      return undefined;
+    }
+    return handle.client;
+  }
+
   private async requestLint(document: vscode.TextDocument): Promise<boolean> {
-    const client = this.client;
+    const client = this.runningClient();
     if (client === undefined) {
       this.reportServerUnavailable();
       return false;
@@ -400,6 +558,11 @@ class TzlintClientController implements vscode.Disposable {
   }
 
   private async applyFixAll(document: vscode.TextDocument): Promise<boolean> {
+    if (this.runningClient() === undefined) {
+      this.reportServerUnavailable();
+      return false;
+    }
+    const version = document.version;
     try {
       const range = new vscode.Range(
         document.positionAt(0),
@@ -422,8 +585,19 @@ class TzlintClientController implements vscode.Disposable {
         .find((edit): edit is vscode.WorkspaceEdit => edit !== undefined);
 
       if (fixAllEdit === undefined) {
+        if (this.runningClient() === undefined) {
+          this.reportServerUnavailable();
+          return false;
+        }
         void vscode.window.showInformationMessage(
           "TsuzuLint: no fixes available for this document.",
+        );
+        return false;
+      }
+
+      if (document.isClosed || document.version !== version) {
+        void vscode.window.showInformationMessage(
+          "TsuzuLint: the document changed before fixes were applied. Run Fix All again.",
         );
         return false;
       }
@@ -446,6 +620,13 @@ class TzlintClientController implements vscode.Disposable {
   private reportServerUnavailable(): void {
     const { binaryPath } = readSettings();
     if (this.reportedMissingBinaries.has(binaryPath)) {
+      return;
+    }
+    const handle = this.handle;
+    if (handle !== undefined && handle.client.state === State.Starting) {
+      void vscode.window.showInformationMessage(
+        "TsuzuLint: the language server is still starting. Try again once it is running.",
+      );
       return;
     }
     this.reportServerError(
