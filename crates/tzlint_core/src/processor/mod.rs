@@ -6,6 +6,8 @@ use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span};
 use tzlint_pdk::{Diagnostic, Rule};
 
 use crate::ParseError;
+use crate::coords::FileOffset;
+use crate::engine::{EnginePlan, EngineScratch};
 
 /// A format-specific parser. Adding a new format = implement this trait and register it in
 /// [`Registry::with_builtins`].
@@ -297,21 +299,23 @@ pub fn lint_document(
     match parsed {
         Parsed::Ast(ast) => {
             let region_rules = rules.for_tag(&RegionTag::whole());
+            let plan = EnginePlan::new(&region_rules);
+            let mut scratch = EngineScratch::default();
             let before = diagnostics.len();
-            lint_ast_into(&ast, &region_rules, morphology, &mut diagnostics)?;
+            lint_ast_into(&ast, &plan, morphology, &mut scratch, &mut diagnostics)?;
             // `parse` strips a leading BOM and reports spans relative to the stripped text; shift
             // diagnostics (and fixes) back into original-source coordinates.
-            let bom_len =
-                (source.len() - source.strip_prefix('\u{feff}').unwrap_or(source).len()) as u32;
-            if bom_len > 0
-                && let Some(slice) = diagnostics.get_mut(before..)
-            {
-                shift_diagnostics(slice, bom_len);
+            if let Some(slice) = diagnostics.get_mut(before..) {
+                FileOffset::bom_of(source).rebase_diagnostics(slice);
             }
         }
         Parsed::Regions(regions) => {
             for region in &regions {
                 let region_rules = rules.for_tag(&region.tag);
+                // Build the dispatch plan and walk scratch once per region, then reuse both for
+                // every cell in the region instead of rebuilding them per cell.
+                let plan = EnginePlan::new(&region_rules);
+                let mut scratch = EngineScratch::default();
                 for slice in &region.slices {
                     // Stream cell-by-cell: each cell becomes a tiny self-contained AST whose text is
                     // only that cell (never a clone of the whole source). Diagnostics are shifted
@@ -319,22 +323,15 @@ pub fn lint_document(
                     let text = source
                         .get(slice.start as usize..slice.end as usize)
                         .unwrap_or("");
-                    let (ast, bom_len) = match region.parse_mode {
-                        ParseMode::Markdown => {
-                            let bom_len = (text.len()
-                                - text.strip_prefix('\u{feff}').unwrap_or(text).len())
-                                as u32;
-                            (crate::parse(text)?, bom_len)
-                        }
-                        ParseMode::PlainText => (plaintext_cell_ast(text), 0),
+                    let (ast, local_base) = match region.parse_mode {
+                        ParseMode::Markdown => (crate::parse(text)?, FileOffset::bom_of(text)),
+                        ParseMode::PlainText => (plaintext_cell_ast(text), FileOffset::ZERO),
                     };
                     let before = diagnostics.len();
-                    lint_ast_into(&ast, &region_rules, morphology, &mut diagnostics)?;
-                    let shift = slice.start.saturating_add(bom_len);
-                    if shift > 0
-                        && let Some(slice) = diagnostics.get_mut(before..)
-                    {
-                        shift_diagnostics(slice, shift);
+                    lint_ast_into(&ast, &plan, morphology, &mut scratch, &mut diagnostics)?;
+                    let offset = FileOffset::new(slice.start).advance(local_base);
+                    if let Some(slice) = diagnostics.get_mut(before..) {
+                        offset.rebase_diagnostics(slice);
                     }
                 }
             }
@@ -351,17 +348,19 @@ pub fn lint_document(
 ///
 /// This is the **M2 morphology integration point**. When `morphology` is `Some` and some enabled
 /// rule requires a registered language, the registry's providers tokenize this AST's nodes into a
-/// [`MorphologyV1`] table that is archived and passed to [`Engine::lint`]; otherwise the table is
-/// `None` and morphology-requiring rules are skipped, byte-for-byte as before. The archived AST and
-/// morphology buffers are siblings in this scope, so both outlive the borrow `Engine::lint` takes.
+/// [`MorphologyV1`] table that is archived and passed to [`EnginePlan::lint_into`]; otherwise the
+/// table is `None` and morphology-requiring rules are skipped, byte-for-byte as before. The
+/// archived AST and morphology buffers are siblings in this scope, so both outlive the borrow
+/// `lint_into` takes.
 ///
 /// For a region produced by a delimited processor, each cell is an *independent mini-document* with
 /// its own text spine and absolute spans, so it is tokenized independently here (correct per-cell);
 /// reconciling that with the whole-`RegionRules` cache fingerprint is deferred (see design §16).
 fn lint_ast_into(
     ast: &Ast,
-    rules: &[&dyn Rule],
+    plan: &EnginePlan<'_>,
     morphology: Option<&crate::MorphologyRegistry>,
+    scratch: &mut EngineScratch,
     out: &mut Vec<Diagnostic>,
 ) -> Result<(), ParseError> {
     let bytes = tzlint_ast::to_archive(ast).map_err(|e| ParseError {
@@ -373,13 +372,13 @@ fn lint_ast_into(
     // Build the per-document morphology table (None when no provider is active for these rules).
     let table = match morphology {
         Some(registry) => registry
-            .build_table(archived, rules)
+            .build_table(archived, plan.rules())
             .map_err(|e| ParseError {
                 message: format!("morphology failed: {e}"),
             })?,
         None => None,
     };
-    // Archive it into a sibling buffer that outlives the `Engine::lint` borrow below.
+    // Archive it into a sibling buffer that outlives the `lint_into` borrow below.
     let morph_bytes = match &table {
         Some(table) => Some(
             tzlint_ast::morphology::to_archive_morphology(table).map_err(|e| ParseError {
@@ -396,24 +395,8 @@ fn lint_ast_into(
         ),
         None => None,
     };
-    out.extend(crate::Engine::lint(archived, morphology, rules));
+    plan.lint_into(archived, morphology, scratch, out);
     Ok(())
-}
-
-/// Shift every diagnostic's span (and every fix span) by `shift` bytes into source coordinates.
-fn shift_diagnostics(diagnostics: &mut [Diagnostic], shift: u32) {
-    for diagnostic in diagnostics {
-        diagnostic.span = Span::new(
-            diagnostic.span.start.saturating_add(shift),
-            diagnostic.span.end.saturating_add(shift),
-        );
-        for fix in &mut diagnostic.fixes {
-            fix.span = Span::new(
-                fix.span.start.saturating_add(shift),
-                fix.span.end.saturating_add(shift),
-            );
-        }
-    }
 }
 
 /// A fixed Root → Paragraph → Text spine spanning the whole cell text `0..text.len()`, with the
