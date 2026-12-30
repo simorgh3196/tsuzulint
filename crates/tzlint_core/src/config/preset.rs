@@ -17,6 +17,8 @@ pub enum Preset {
     JaBasic,
     /// The stricter Japanese technical-writing rule set.
     JaTechnicalWriting,
+    /// The opt-in Japanese spacing rules (the seven spacing rules that are off by default).
+    JaSpacing,
 }
 
 impl Preset {
@@ -25,6 +27,7 @@ impl Preset {
         match self {
             Preset::JaBasic => "ja-basic",
             Preset::JaTechnicalWriting => "ja-technical-writing",
+            Preset::JaSpacing => "ja-spacing",
         }
     }
 
@@ -33,6 +36,7 @@ impl Preset {
         match id {
             "ja-basic" => Some(Preset::JaBasic),
             "ja-technical-writing" => Some(Preset::JaTechnicalWriting),
+            "ja-spacing" => Some(Preset::JaSpacing),
             _ => None,
         }
     }
@@ -42,7 +46,7 @@ impl Preset {
     /// future language-neutral preset would return `None`.
     pub fn language(self) -> Option<&'static str> {
         match self {
-            Preset::JaBasic | Preset::JaTechnicalWriting => Some("ja"),
+            Preset::JaBasic | Preset::JaTechnicalWriting | Preset::JaSpacing => Some("ja"),
         }
     }
 
@@ -58,6 +62,7 @@ impl Preset {
         match self {
             Preset::JaBasic => ja_basic(),
             Preset::JaTechnicalWriting => ja_technical_writing(),
+            Preset::JaSpacing => ja_spacing(),
         }
     }
 }
@@ -130,6 +135,23 @@ fn ja_technical_writing() -> BTreeMap<RuleId, RuleSetting> {
     .collect()
 }
 
+/// The `ja-spacing` preset: the seven opt-in Japanese spacing rules, all off by default.
+fn ja_spacing() -> BTreeMap<RuleId, RuleSetting> {
+    use serde_json::Value;
+    [
+        "ja-space-between-half-and-full-width",
+        "ja-space-around-code",
+        "ja-space-around-link",
+        "ja-space-after-exclamation",
+        "ja-space-after-question",
+        "ja-no-space-between-full-width",
+        "ja-no-space-around-parentheses",
+    ]
+    .into_iter()
+    .map(|id| (RuleId::from(id), on(Value::Null)))
+    .collect()
+}
+
 /// Resolve a `user` config over an optional `preset` base.
 ///
 /// The preset's rules form the base layer; the user's rules override by id (user wins on a
@@ -143,6 +165,7 @@ pub fn resolve(preset: Option<Preset>, user: Config) -> Config {
             .language
             .or_else(|| preset.and_then(Preset::language).map(str::to_string)),
         message_language: user.message_language,
+        default_rules: user.default_rules,
         rules: merge(base, user.rules),
         // Formats are not preset-layered; layering preserves the user's resolved formats.
         formats: user.formats,
@@ -176,7 +199,11 @@ mod tests {
 
     #[test]
     fn preset_id_roundtrips() {
-        for p in [Preset::JaBasic, Preset::JaTechnicalWriting] {
+        for p in [
+            Preset::JaBasic,
+            Preset::JaTechnicalWriting,
+            Preset::JaSpacing,
+        ] {
             assert_eq!(Preset::from_id(p.id()), Some(p));
         }
         assert_eq!(Preset::from_id("nope"), None);
@@ -255,7 +282,11 @@ mod tests {
 
     #[test]
     fn presets_are_populated_with_kebab_ids() {
-        for preset in [Preset::JaBasic, Preset::JaTechnicalWriting] {
+        for preset in [
+            Preset::JaBasic,
+            Preset::JaTechnicalWriting,
+            Preset::JaSpacing,
+        ] {
             let rules = preset.rules();
             assert!(!rules.is_empty(), "{} should have rules", preset.id());
             for id in rules.keys() {
@@ -379,13 +410,50 @@ mod tests {
     #[test]
     fn ja_prh_is_not_bundled_in_a_preset() {
         // `ja-prh` is configured per project (its term list is supplied via `options.terms`), so it
-        // is intentionally not part of either built-in preset — it is a no-op without terms.
-        for preset in [Preset::JaBasic, Preset::JaTechnicalWriting] {
+        // is intentionally not part of any built-in preset — it is a no-op without terms.
+        for preset in [
+            Preset::JaBasic,
+            Preset::JaTechnicalWriting,
+            Preset::JaSpacing,
+        ] {
             assert!(
                 !preset.rules().contains_key(&RuleId::from("ja-prh")),
                 "{} should not bundle ja-prh",
                 preset.id()
             );
         }
+    }
+
+    #[test]
+    fn ja_spacing_enables_all_seven_opt_in_spacing_rules() {
+        let spacing = Preset::JaSpacing.rules();
+        let expected = [
+            "ja-space-between-half-and-full-width",
+            "ja-space-around-code",
+            "ja-space-around-link",
+            "ja-space-after-exclamation",
+            "ja-space-after-question",
+            "ja-no-space-between-full-width",
+            "ja-no-space-around-parentheses",
+        ];
+        assert_eq!(spacing.len(), expected.len());
+        for id in expected {
+            assert_eq!(
+                spacing.get(&RuleId::from(id)),
+                Some(&on()),
+                "ja-spacing should enable {id} with null options"
+            );
+        }
+        assert_eq!(Preset::JaSpacing.language(), Some("ja"));
+    }
+
+    #[test]
+    fn resolve_preserves_the_users_default_rules_mode() {
+        let user = Config {
+            default_rules: false,
+            ..Default::default()
+        };
+        assert!(!resolve(Some(Preset::JaSpacing), user).default_rules);
+        assert!(resolve(Some(Preset::JaBasic), Config::default()).default_rules);
     }
 }

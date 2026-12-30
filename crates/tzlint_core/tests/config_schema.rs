@@ -64,6 +64,27 @@ const CORPUS: &[(&str, &str, Mode)] = &[
         r#"{"langauge":"ja"}"#,
         Mode::Reject,
     ),
+    // `default-rules` selects opt-in mode when false; boolean only.
+    (
+        "default-rules true",
+        r#"{"default-rules":true}"#,
+        Mode::Accept,
+    ),
+    (
+        "default-rules false",
+        r#"{"default-rules":false}"#,
+        Mode::Accept,
+    ),
+    (
+        "default-rules string",
+        r#"{"default-rules":"false"}"#,
+        Mode::Reject,
+    ),
+    (
+        "default-rules number",
+        r#"{"default-rules":1}"#,
+        Mode::Reject,
+    ),
     // `extends` selects preset(s): a known id (string or array) is accepted; null is a no-op;
     // an unknown id or a non-string/array value is rejected by both schema and loader.
     ("extends null", r#"{"extends":null}"#, Mode::Accept),
@@ -71,6 +92,16 @@ const CORPUS: &[(&str, &str, Mode)] = &[
     (
         "extends array",
         r#"{"extends":["ja-basic","ja-technical-writing"]}"#,
+        Mode::Accept,
+    ),
+    (
+        "extends ja-spacing",
+        r#"{"extends":"ja-spacing"}"#,
+        Mode::Accept,
+    ),
+    (
+        "extends ja-technical-writing and ja-spacing",
+        r#"{"extends":["ja-technical-writing","ja-spacing"]}"#,
         Mode::Accept,
     ),
     ("extends unknown id", r#"{"extends":"nope"}"#, Mode::Reject),
@@ -434,7 +465,26 @@ fn extends_distinguishes_unknown_preset_from_parse_error() {
     ));
     // A known preset resolves; `extends: null` is a no-op.
     assert!(Config::parse(r#"{"extends":"ja-basic"}"#, ConfigFormat::Json).is_ok());
+    assert!(Config::parse(r#"{"extends":"ja-spacing"}"#, ConfigFormat::Json).is_ok());
     assert!(Config::parse(r#"{"extends":null}"#, ConfigFormat::Json).is_ok());
+}
+
+#[test]
+fn default_rules_option_defaults_true_and_ja_spacing_resolves_seven_rules() {
+    assert!(
+        Config::parse("{}", ConfigFormat::Json)
+            .expect("empty config parses")
+            .default_rules
+    );
+    assert!(
+        !Config::parse(r#"{"default-rules":false}"#, ConfigFormat::Json)
+            .expect("opt-in config parses")
+            .default_rules
+    );
+    let spacing =
+        Config::parse(r#"{"extends":"ja-spacing"}"#, ConfigFormat::Json).expect("ja-spacing");
+    assert_eq!(spacing.language.as_deref(), Some("ja"));
+    assert_eq!(spacing.rules.len(), 7);
 }
 
 #[test]

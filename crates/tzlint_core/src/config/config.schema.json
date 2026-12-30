@@ -14,6 +14,10 @@
       "description": "Diagnostic-message locale, independent of the document language.",
       "type": ["string", "null"]
     },
+    "default-rules": {
+      "type": "boolean",
+      "description": "Whether built-in default-on rules run automatically (true = opt-out, default; false = opt-in, only rules enabled via extends or rules run)."
+    },
     "rules": {
       "$ref": "#/$defs/rules"
     },
@@ -39,7 +43,7 @@
     "presetId": {
       "description": "A built-in preset id.",
       "type": "string",
-      "enum": ["ja-basic", "ja-technical-writing"]
+      "enum": ["ja-basic", "ja-technical-writing", "ja-spacing"]
     },
     "morphology": {
       "description": "Optional morphology-dictionary source for morphology-dependent rules (e.g. no-doubled-joshi). The compressed container is provisioned at runtime, verified against `pin`, and decompressed in memory. Exactly one of `path`/`url` must be set.",

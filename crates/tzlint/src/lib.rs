@@ -148,11 +148,27 @@ pub fn merge_rule_settings(
     merged
 }
 
-/// Build the boxed rule set for an explicit rule-settings map: every built-in rule on by
-/// default, minus those turned off, each with its configured options/severity. Rule ids and
-/// their markdownlint aliases (`MD001`, …) resolve to the canonical id.
+/// Build the boxed rule set for an explicit rule-settings map in opt-out mode (the default):
+/// every built-in default-on rule is on unless turned off, and each rule uses its configured
+/// options/severity. Rule ids and their markdownlint aliases (`MD001`, …) resolve to the
+/// canonical id.
 #[must_use]
 pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<dyn Rule>> {
+    resolve_rules_from_map_with_default(rules, true)
+}
+
+/// Build the boxed rule set for an explicit rule-settings map under the given `default_rules`
+/// activation mode.
+///
+/// When `default_rules` is `true`, every built-in default-on rule is on unless a setting turns
+/// it off. When `false` (opt-in mode), only rules present as [`RuleSetting::On`] are constructed;
+/// absent rules stay off. Rule ids and their markdownlint aliases (`MD001`, …) resolve to the
+/// canonical id.
+#[must_use]
+pub fn resolve_rules_from_map_with_default(
+    rules: &BTreeMap<RuleId, RuleSetting>,
+    default_rules: bool,
+) -> Vec<Box<dyn Rule>> {
     let canonical = canonicalize_rule_settings(rules);
     RULE_IDS
         .iter()
@@ -163,7 +179,7 @@ pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<
                 Some(RuleSetting::Off) => None,
                 Some(RuleSetting::On { severity, options }) => build_rule(id, options, *severity),
                 None => {
-                    if is_default_off(id) {
+                    if !default_rules || is_default_off(id) {
                         None
                     } else {
                         build_rule(id, &Value::Null, None)
@@ -174,13 +190,14 @@ pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<
         .collect()
 }
 
-/// Build the boxed rule set to run for `config`: every built-in rule (in [`RULE_IDS`] order)
-/// except those a `config.rules` entry turns off, each constructed with its configured options
-/// and severity. This is the unscoped set; callers that lint a document scope it to the
-/// document language (see [`Linter`]).
+/// Build the boxed rule set to run for `config` (in [`RULE_IDS`] order): every built-in rule
+/// except those a `config.rules` entry turns off when `default_rules` is `true`, or only the
+/// rules enabled through `config.rules`/presets when `default_rules` is `false`. Each is
+/// constructed with its configured options and severity. This is the unscoped set; callers that
+/// lint a document scope it to the document language (see [`Linter`]).
 #[must_use]
 pub fn resolve_rules(config: &Config) -> Vec<Box<dyn Rule>> {
-    resolve_rules_from_map(&config.rules)
+    resolve_rules_from_map_with_default(&config.rules, config.default_rules)
 }
 
 /// The embeddable linter: a resolved [`Config`] plus the built-in rule/processor registries,
@@ -583,6 +600,85 @@ mod tests {
                 .iter()
                 .any(|id| id == "no-trailing-spaces")
         );
+    }
+
+    #[test]
+    fn default_rules_false_runs_no_builtins_with_empty_rules() {
+        let config = Config::parse(r#"{"default-rules":false}"#, ConfigFormat::Json).unwrap();
+        assert!(resolve_rules(&config).is_empty());
+        let linter = Linter::from_config_json(r#"{"default-rules":false}"#).unwrap();
+        assert!(
+            rule_ids(&linter, "本文だけの文です。\n").is_empty(),
+            "opt-in mode with no enabled rules must run nothing"
+        );
+    }
+
+    #[test]
+    fn default_rules_false_runs_only_explicitly_enabled_rules() {
+        let json = r#"{
+            "default-rules": false,
+            "language": "ja",
+            "rules": {
+                "ja-prh": {
+                    "options": {
+                        "terms": [{ "expected": "JavaScript", "pattern": "Javascript" }]
+                    }
+                }
+            }
+        }"#;
+        let config = Config::parse(json, ConfigFormat::Json).unwrap();
+        let ids: Vec<String> = resolve_rules(&config)
+            .iter()
+            .map(|r| r.meta().id.as_str().to_string())
+            .collect();
+        assert_eq!(ids, vec!["ja-prh"]);
+        let linter = Linter::from_config_json(json).unwrap();
+        let diagnostics = linter.lint_text("Javascriptを使う。\n").unwrap();
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|d| d.rule_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ja-prh"],
+            "only the explicitly enabled rule should run"
+        );
+    }
+
+    #[test]
+    fn default_rules_false_with_selected_presets_runs_only_their_rules() {
+        let technical = Config::parse(
+            r#"{"default-rules":false,"extends":"ja-technical-writing"}"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        let technical_ids: BTreeMap<String, ()> = resolve_rules(&technical)
+            .iter()
+            .map(|r| (r.meta().id.as_str().to_string(), ()))
+            .collect();
+        assert_eq!(technical_ids.len(), 24, "ja-technical-writing has 24 rules");
+
+        let combined = Config::parse(
+            r#"{"default-rules":false,"extends":["ja-technical-writing","ja-spacing"]}"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        let combined_ids: BTreeMap<String, ()> = resolve_rules(&combined)
+            .iter()
+            .map(|r| (r.meta().id.as_str().to_string(), ()))
+            .collect();
+        assert_eq!(combined_ids.len(), 31, "24 technical + 7 spacing rules");
+        for id in [
+            "sentence-length",
+            "ja-space-between-half-and-full-width",
+            "ja-space-around-code",
+            "ja-space-around-link",
+            "ja-space-after-exclamation",
+            "ja-space-after-question",
+            "ja-no-space-between-full-width",
+            "ja-no-space-around-parentheses",
+        ] {
+            assert!(combined_ids.contains_key(id), "missing {id}");
+        }
     }
 
     #[test]

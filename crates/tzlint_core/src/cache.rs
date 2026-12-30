@@ -282,11 +282,19 @@ pub fn config_fingerprint(config: &Config) -> Result<[u8; 32], serde_json::Error
         }
     }
 
+    // Activation mode: `default_rules: false` (opt-in) is non-default, so append a
+    // length-prefixed domain tag only for it. `true` is omitted so a default config keeps the
+    // exact pre-change byte image and cache key.
+    if !config.default_rules {
+        put(&mut hasher, b"default_rules=0");
+    }
+
     // Plugin configuration (path + optional pin). Folded only when non-empty so a plugin-free
-    // config keeps the exact pre-M3g byte image and cache key. Placed after the formats fold
-    // because BLAKE3 commits to the total input length: a trailing optional section cannot be
-    // re-segmented into an identical preimage for a different config shape.
+    // config keeps the exact pre-M3g byte image and cache key. Each optional trailing section is
+    // introduced by its own length-prefixed domain tag so the `default_rules` and `plugins`
+    // sections can never collide by re-segmentation (BLAKE3 commits to the total input length).
     if !config.plugins.is_empty() {
+        put(&mut hasher, b"plugins");
         hasher.update(&(config.plugins.len() as u64).to_le_bytes());
         for plugin in &config.plugins {
             put(&mut hasher, plugin.path.as_bytes());
@@ -1953,6 +1961,36 @@ mod tests {
                 0xab, 0xe0, 0xea, 0x7d
             ],
             "a plugin-free config must keep the exact pre-M3 fingerprint bytes"
+        );
+    }
+
+    #[test]
+    fn default_rules_mode_changes_the_cache_key_with_and_without_plugins() {
+        let default_on = Config::default();
+        let opt_in = cfg(r#"{"default-rules":false}"#);
+        assert_ne!(key_of("x", &default_on), key_of("x", &opt_in));
+        assert_ne!(
+            config_fingerprint(&default_on).unwrap(),
+            config_fingerprint(&opt_in).unwrap()
+        );
+        // Explicit `true` is indistinguishable from the absent default (preserves keys).
+        assert_eq!(
+            key_of("x", &default_on),
+            key_of("x", &cfg(r#"{"default-rules":true}"#))
+        );
+
+        // The same distinction holds when plugins are configured.
+        let plugins_on = cfg(r#"{"plugins":["./a.wasm"]}"#);
+        let plugins_opt_in = cfg(r#"{"default-rules":false,"plugins":["./a.wasm"]}"#);
+        assert_ne!(key_of("x", &plugins_on), key_of("x", &plugins_opt_in));
+        assert_ne!(
+            config_fingerprint(&plugins_on).unwrap(),
+            config_fingerprint(&plugins_opt_in).unwrap()
+        );
+        // The opt-in tag cannot collide with a plugin section (distinct tagged framing).
+        assert_ne!(
+            config_fingerprint(&opt_in).unwrap(),
+            config_fingerprint(&cfg(r#"{"plugins":["./default_rules=0"]}"#)).unwrap()
         );
     }
 

@@ -43,15 +43,21 @@ use crate::io::IoError;
 /// A resolved configuration: the document/message languages and the per-rule settings map.
 ///
 /// Build one with [`Config::parse`] (from a single file's text), [`discover`] (walk-up
-/// discovery), or [`resolve`] (layer a user config over a preset). [`Config::default`] is the
-/// empty config (no language pins, no rule overrides).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// discovery), or [`resolve`] (layer a user config over a preset). [`Config::default`] has no
+/// language pins and no rule overrides, with `default_rules: true` so built-in default-on rules
+/// run automatically.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// The document language (e.g. `"ja"`), or `None` to let the embedder decide.
     pub language: Option<String>,
     /// The diagnostic-message locale, independent of [`language`](Config::language).
     pub message_language: Option<String>,
-    /// Per-rule settings, keyed by [`RuleId`]. Absent ids fall back to a rule's own defaults.
+    /// Whether built-in default-on rules run automatically. `true` (the default) keeps the
+    /// opt-out model (a `rules` entry turns a rule off); `false` selects the opt-in model where
+    /// only rules enabled via `extends` or `rules` run.
+    pub default_rules: bool,
+    /// Per-rule settings, keyed by [`RuleId`]. Absent ids fall back to a rule's own defaults
+    /// (when `default_rules` is `true`) or stay off (when it is `false`).
     pub rules: BTreeMap<RuleId, RuleSetting>,
     /// Per-format settings (e.g. `formats.csv`), keyed by format id. Empty by default.
     pub formats: BTreeMap<String, FormatConfig>,
@@ -63,6 +69,20 @@ pub struct Config {
     /// Configured WebAssembly lint plugins (`.wasm` modules). Empty by default, keeping the
     /// document cache key byte-identical to a plugin-free run.
     pub plugins: Vec<PluginConfig>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            language: None,
+            message_language: None,
+            default_rules: true,
+            rules: BTreeMap::new(),
+            formats: BTreeMap::new(),
+            morphology: None,
+            plugins: Vec::new(),
+        }
+    }
 }
 
 /// One configured plugin entry: a path to a compiled `.wasm` module and an optional BLAKE3 pin
@@ -317,6 +337,10 @@ mod tests {
         let c = Config::default();
         assert!(c.language.is_none());
         assert!(c.message_language.is_none());
+        assert!(
+            c.default_rules,
+            "default config must keep built-in defaults on"
+        );
         assert!(c.rules.is_empty());
     }
 

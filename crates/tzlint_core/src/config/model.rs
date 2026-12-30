@@ -24,6 +24,10 @@ pub(super) struct RawConfig {
     language: Option<String>,
     #[serde(default)]
     message_language: Option<String>,
+    /// Whether built-in default-on rules run automatically. Absent/`true` keeps the opt-out
+    /// model; `false` selects opt-in mode (only rules enabled via `extends` or `rules` run).
+    #[serde(default)]
+    default_rules: Option<bool>,
     #[serde(default)]
     rules: BTreeMap<String, RuleSetting>,
     /// Preset(s) to extend: a base rule layer this file's own `rules` override. A bare string
@@ -214,6 +218,7 @@ impl RawConfig {
         let user = Config {
             language: self.language,
             message_language: self.message_language,
+            default_rules: self.default_rules.unwrap_or(true),
             rules,
             plugins,
             ..Default::default()

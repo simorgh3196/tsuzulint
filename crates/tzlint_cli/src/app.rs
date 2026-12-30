@@ -1979,6 +1979,77 @@ mod tests {
     }
 
     #[test]
+    fn default_rules_false_lint_and_rules_list_run_no_builtins() {
+        let host = MockHost::new();
+        host.put("a.md", "本文だけの文です。\n");
+        host.put("c.json", r#"{"default-rules":false}"#);
+
+        let mut lint = lint_cli("a.md", OutputFormat::Json);
+        lint.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&lint, &host);
+        assert_eq!(status, ExitStatus::Clean, "err={err}");
+        let files: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            files[0]["diagnostics"].as_array().unwrap().is_empty(),
+            "{out}"
+        );
+        assert!(
+            err.contains("every built-in rule is disabled by config"),
+            "{err}"
+        );
+
+        let mut rules = rules_list_cli(RuleListFormat::Json);
+        rules.config = Some(PathBuf::from("c.json"));
+        let (status, out, _err) = run_capture(&rules, &host);
+        assert_eq!(status, ExitStatus::Clean);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|info| info["enabled"] == false),
+            "{out}"
+        );
+
+        let mut explain = rules_explain_cli("max-ten");
+        explain.config = Some(PathBuf::from("c.json"));
+        let (status, out, _err) = run_capture(&explain, &host);
+        assert_eq!(status, ExitStatus::Clean);
+        assert!(out.contains("disabled"), "{out}");
+    }
+
+    #[test]
+    fn default_rules_false_runs_only_explicit_rule_without_markdownlint_noise() {
+        let host = MockHost::new();
+        host.put("a.md", "Javascriptを使う。\n");
+        host.put(
+            "c.json",
+            r#"{
+                "default-rules": false,
+                "language": "ja",
+                "rules": {
+                    "ja-prh": {
+                        "options": {
+                            "terms": [{ "expected": "JavaScript", "pattern": "Javascript" }]
+                        }
+                    }
+                }
+            }"#,
+        );
+        let mut lint = lint_cli("a.md", OutputFormat::Json);
+        lint.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&lint, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let files: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let diagnostics = files[0]["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{out}");
+        assert_eq!(diagnostics[0]["rule_id"], "ja-prh");
+        assert!(!out.contains("first-line-h1"), "{out}");
+        assert!(!out.contains("single-trailing-newline"), "{out}");
+    }
+
+    #[test]
     fn rules_list_reflects_a_config_disable() {
         // `rules list` honors the resolved config: a rule turned off shows as disabled.
         let host = MockHost::new();
@@ -3804,6 +3875,72 @@ mod tests {
             &Registry::with_builtins(),
             &processor_config_for(&config, Some("csv")),
             &region_rules_for(&config, Some("csv")),
+            None,
+        );
+        assert_eq!(fixed_by_lsp, expected);
+    }
+
+    #[test]
+    fn lsp_matches_cli_diagnostics_and_fix_with_default_rules_false() {
+        let config_json = r#"{
+            "default-rules": false,
+            "language": "ja",
+            "rules": { "ja-no-space-between-full-width": true }
+        }"#;
+        let text = "これは ダメです。\n";
+        let host = MockHost::new();
+        host.put("a.md", text);
+        host.put("c.json", config_json);
+        let mut cli = lint_cli("a.md", OutputFormat::Json);
+        cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&cli, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let cli_diags = cli_diagnostics_for_parity(&out);
+        assert!(
+            !cli_diags.is_empty(),
+            "fixture must produce diagnostics: {out}"
+        );
+        assert!(
+            cli_diags
+                .iter()
+                .all(|(id, ..)| id == "ja-no-space-between-full-width"),
+            "opt-in mode must run only the enabled rule: {cli_diags:?}"
+        );
+
+        let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
+        let mut server = tzlint_lsp::LspServer::new(config.clone(), None);
+        lsp_message(
+            &mut server,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {
+                        "textDocument": {
+                            "codeAction": {
+                                "codeActionLiteralSupport": {
+                                    "codeActionKind": {
+                                        "valueSet": ["quickfix", "source.fixAll"]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        let published = lsp_open_and_publish(&mut server, "file:///tmp/a.md", text);
+        let lsp_diags = lsp_diagnostics_for_parity(&published);
+        assert_eq!(lsp_diags, cli_diags, "CLI/LSP opt-in diagnostics diverged");
+
+        let fixed_by_lsp = fix_all_result(&mut server, "file:///tmp/a.md", text);
+        let expected = tzlint_core::fix(
+            Some("md"),
+            text,
+            &Registry::with_builtins(),
+            &processor_config_for(&config, Some("md")),
+            &region_rules_for(&config, Some("md")),
             None,
         );
         assert_eq!(fixed_by_lsp, expected);
