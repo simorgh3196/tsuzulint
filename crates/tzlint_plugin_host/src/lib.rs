@@ -1355,8 +1355,17 @@ fn decode_metadata(
     }
     let node_kinds = archived.node_kinds.iter().map(|kind| kind.get()).collect();
     let default_severity = decode_severity(&archived.default_severity);
+    let rule_id = archived.rule_id.as_str();
+    if rule_id
+        .chars()
+        .any(|ch| matches!(ch, '\u{00}'..='\u{1f}' | '\u{7f}'..='\u{9f}'))
+    {
+        return Err(PluginHostError::InvalidDiagnostic(
+            "plugin metadata rule_id contains control characters".to_owned(),
+        ));
+    }
     Ok(PluginMetadata {
-        rule_id: RuleId::new(archived.rule_id.as_str()),
+        rule_id: RuleId::new(rule_id),
         description: archived.description.as_str().to_owned(),
         default_severity,
         requires_interfaces,

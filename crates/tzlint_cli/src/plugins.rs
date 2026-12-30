@@ -153,23 +153,6 @@ impl PluginSource {
             severity_override,
         )))
     }
-
-    /// Adapter for [`LspServer::new_with_plugins`](tzlint_lsp::LspServer::new_with_plugins):
-    /// `config.rules` options are pre-baked, but severity stays raw so the server can resolve
-    /// base and per-column severity overrides (including clearing a base override in a column).
-    fn lsp_adapter_for(
-        &self,
-        setting: Option<&RuleSetting>,
-    ) -> Result<Arc<dyn PluginRule>, String> {
-        let options_json = self.options_json_for(setting)?;
-        Ok(Arc::new(WasmPluginRule::from_shared(
-            Arc::clone(&self.compiled),
-            self.meta.clone(),
-            options_json,
-            self.blake3_hash,
-            None,
-        )))
-    }
 }
 
 /// The detailed load result: active plugins to attach plus every plugin rule id discovered (even
@@ -210,15 +193,6 @@ impl LoadedPlugins {
             }
         }
         Ok(out)
-    }
-
-    /// Adapters for every configured plugin (including top-level-disabled ones) for the LSP
-    /// server, which applies base/column Off, On, applicability, and severity itself.
-    pub(crate) fn lsp_rules(&self, config: &Config) -> Result<Vec<Arc<dyn PluginRule>>, String> {
-        self.sources
-            .iter()
-            .map(|source| source.lsp_adapter_for(config.rules.get(&source.rule_id)))
-            .collect()
     }
 
     /// `(plugin rule id, BLAKE3 hex)` pairs for every configured plugin, for the cache key.

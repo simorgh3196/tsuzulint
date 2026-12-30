@@ -261,9 +261,14 @@ pub unsafe fn access_host_ast_unchecked(bytes: &[u8]) -> Result<&ArchivedAst, Bo
     // even when the base is aligned.
     let root_addr = addr.wrapping_add(actual - required);
     if !addr.is_multiple_of(required_align) || !root_addr.is_multiple_of(required_align) {
+        let offending = if !addr.is_multiple_of(required_align) {
+            addr
+        } else {
+            root_addr
+        };
         return Err(BoundaryError::Misaligned {
             required: required_align,
-            addr: root_addr,
+            addr: offending,
         });
     }
     // SAFETY: The caller guarantees `bytes` is a valid host-produced `AstCoreV1` archive,
@@ -342,9 +347,9 @@ mod tests {
         let required = core::mem::size_of::<ArchivedAst>();
 
         // A 1-byte-shifted slice has a misaligned base even though its root address is
-        // aligned; the root address is reported.
+        // A 1-byte-shifted base is misaligned even when the trailing root happens to remain
+        // aligned; the offending base address is reported.
         let shifted = aligned.get(1..).unwrap();
-        let shifted_root = (shifted.as_ptr() as usize).wrapping_add(shifted.len() - required);
         let err = expect_err(unsafe { access_host_ast_unchecked(shifted) });
         match err {
             BoundaryError::Misaligned {
@@ -352,7 +357,7 @@ mod tests {
                 addr,
             } => {
                 assert_eq!(req, core::mem::align_of::<ArchivedAst>());
-                assert_eq!(addr, shifted_root);
+                assert_eq!(addr, shifted.as_ptr() as usize);
             }
             other => panic!("expected Misaligned, got {other:?}"),
         }

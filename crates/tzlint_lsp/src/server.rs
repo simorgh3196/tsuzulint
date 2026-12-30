@@ -30,15 +30,6 @@ struct FormatPlan {
     region_rules: RegionRules,
 }
 
-impl FormatPlan {
-    fn build(config: &Config, ext: Option<&str>, plugins: &[Arc<dyn PluginRule>]) -> Self {
-        FormatPlan {
-            processor_config: processor_config_for(config, ext),
-            region_rules: region_rules_for(config, ext, plugins),
-        }
-    }
-}
-
 /// A plugin wrapper that applies a configured severity override to the plugin's diagnostics (and
 /// reports the overridden default in its metadata). The CLI pre-applies this when loading plugins;
 /// keeping it in the server too means direct embedders of [`LspServer::new_with_plugins`] get the
@@ -302,18 +293,45 @@ impl LspServer {
     /// top level, so a column overlay can re-enable them.
     ///
     /// `config.rules.<id>.options` must be **pre-baked** into each [`PluginRule`] adapter before
-    /// calling this constructor (as `tzlint_cli` does via `WasmPluginRule`); the `PluginRule`
-    /// trait has no way to supply or change options at lint time, so the server cannot apply
-    /// option overrides itself.
+    /// calling this constructor; the `PluginRule` trait has no way to supply or change options at
+    /// lint time, so the server cannot apply option overrides itself. Callers that already resolve
+    /// per-format [`RegionRules`] (including per-column plugin `options`, as `tzlint_cli` does)
+    /// should use [`Self::new_with_region_rules`] instead.
     #[must_use]
     pub fn new_with_plugins(
         config: Config,
         morphology: Option<MorphologyRegistry>,
         plugins: Vec<Arc<dyn PluginRule>>,
     ) -> Self {
-        let md_plan = FormatPlan::build(&config, None, &plugins);
-        let csv_plan = FormatPlan::build(&config, Some("csv"), &plugins);
-        let tsv_plan = FormatPlan::build(&config, Some("tsv"), &plugins);
+        let md_rules = region_rules_for(&config, None, &plugins);
+        let csv_rules = region_rules_for(&config, Some("csv"), &plugins);
+        let tsv_rules = region_rules_for(&config, Some("tsv"), &plugins);
+        Self::new_with_region_rules(config, morphology, md_rules, csv_rules, tsv_rules)
+    }
+
+    /// Construct the server with pre-resolved per-format [`RegionRules`], so CLI-resolved
+    /// per-column plugin `options` overrides, `Off`/`true` resets, and severities match
+    /// `tzlint lint` / `tzlint fix` identically.
+    #[must_use]
+    pub fn new_with_region_rules(
+        config: Config,
+        morphology: Option<MorphologyRegistry>,
+        md_rules: RegionRules,
+        csv_rules: RegionRules,
+        tsv_rules: RegionRules,
+    ) -> Self {
+        let md_plan = FormatPlan {
+            processor_config: processor_config_for(&config, None),
+            region_rules: md_rules,
+        };
+        let csv_plan = FormatPlan {
+            processor_config: processor_config_for(&config, Some("csv")),
+            region_rules: csv_rules,
+        };
+        let tsv_plan = FormatPlan {
+            processor_config: processor_config_for(&config, Some("tsv")),
+            region_rules: tsv_rules,
+        };
         LspServer {
             config,
             registry: Registry::with_builtins(),

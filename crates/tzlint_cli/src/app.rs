@@ -211,7 +211,11 @@ pub fn run(cli: &Cli, host: &dyn Host, cwd: &Path, streams: &mut Streams) -> Exi
         Err(message) => {
             // stderr is best-effort (see the module's output policy); the `Error` status below
             // is the authoritative signal regardless of whether this message lands.
-            let _ = writeln!(streams.stderr, "error: {message}");
+            let _ = writeln!(
+                streams.stderr,
+                "error: {}",
+                output::sanitize_terminal_text(&message)
+            );
             ExitStatus::Error
         }
     }
@@ -540,7 +544,12 @@ fn lint(
         match result {
             Ok(report) => reports.push(report),
             Err((path, message)) => {
-                let _ = writeln!(stderr, "error: {}: {message}", path.display());
+                let _ = writeln!(
+                    stderr,
+                    "error: {}: {}",
+                    path.display(),
+                    output::sanitize_terminal_text(&message)
+                );
                 had_error = true;
             }
         }
@@ -549,7 +558,12 @@ fn lint(
         match result {
             Ok(report) => reports.push(report),
             Err((path, message)) => {
-                let _ = writeln!(stderr, "error: {}: {message}", path.display());
+                let _ = writeln!(
+                    stderr,
+                    "error: {}: {}",
+                    path.display(),
+                    output::sanitize_terminal_text(&message)
+                );
                 had_error = true;
             }
         }
@@ -694,7 +708,11 @@ fn fix(
                 }
             }
             Err(message) => {
-                let _ = writeln!(stderr, "error: {STDIN_LABEL}: {message}");
+                let _ = writeln!(
+                    stderr,
+                    "error: {STDIN_LABEL}: {}",
+                    output::sanitize_terminal_text(&message)
+                );
                 had_error = true;
             }
         }
@@ -809,7 +827,7 @@ fn read_stdin(stdin: &mut dyn Read) -> Result<String, String> {
 /// glob) as a best-effort `warning:` on stderr.
 fn note_expansion(notes: &[String], stderr: &mut dyn Write) {
     for note in notes {
-        let _ = writeln!(stderr, "warning: {note}");
+        let _ = writeln!(stderr, "warning: {}", output::sanitize_terminal_text(note));
     }
 }
 
@@ -882,7 +900,11 @@ fn rules_cmd(
             None => {
                 // Not a built-in rule (likely a typo). Name it and exit `Error` rather than
                 // printing a misleading "all defaults" block for a rule that does not exist.
-                let _ = writeln!(stderr, "error: unknown rule '{id}'");
+                let _ = writeln!(
+                    stderr,
+                    "error: unknown rule '{}'",
+                    output::sanitize_terminal_text(id)
+                );
                 Ok(ExitStatus::Error)
             }
         },
@@ -910,7 +932,7 @@ fn prh_cmd(
                 .map_err(|e| format!("{}: {e}", input.display()))?;
             let migrated = prh_dict::migrate_prh_text(input, &text)?;
             for warning in &migrated.warnings {
-                let _ = writeln!(stderr, "note: {warning}");
+                let _ = writeln!(stderr, "note: {}", output::sanitize_terminal_text(warning));
             }
             let as_json = *json
                 || output
@@ -999,8 +1021,21 @@ fn lsp(
         plan_for(&config, Some("tsv"), &loaded_plugins)?,
     );
     let morphology = build_morphology_registry(host, cwd, &config, &plans)?;
-    let plugin_rules = loaded_plugins.lsp_rules(&config)?;
-    let server = tzlint_lsp::LspServer::new_with_plugins(config, morphology, plugin_rules);
+    let md_rules = plans
+        .remove(&None)
+        .map(|plan| plan.region_rules)
+        .unwrap_or_else(|| RegionRules::base_only(Vec::new()));
+    let csv_rules = plans
+        .remove(&Some("csv".to_string()))
+        .map(|plan| plan.region_rules)
+        .unwrap_or_else(|| RegionRules::base_only(Vec::new()));
+    let tsv_rules = plans
+        .remove(&Some("tsv".to_string()))
+        .map(|plan| plan.region_rules)
+        .unwrap_or_else(|| RegionRules::base_only(Vec::new()));
+    let server = tzlint_lsp::LspServer::new_with_region_rules(
+        config, morphology, md_rules, csv_rules, tsv_rules,
+    );
     let code = tzlint_lsp::run_streams(server, stdin, stdout);
     Ok(if code == 0 {
         ExitStatus::Clean
@@ -1045,7 +1080,11 @@ fn load_config(
             if cli.verbose {
                 let _ = writeln!(stderr, "note: using config {}", found.path.display());
                 for warning in &found.warnings {
-                    let _ = writeln!(stderr, "note: {warning}");
+                    let _ = writeln!(
+                        stderr,
+                        "note: {}",
+                        output::sanitize_terminal_text(&warning.to_string())
+                    );
                 }
             }
             let base = config_base_dir(&found.path, cwd);
@@ -2967,6 +3006,117 @@ mod tests {
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert_eq!(diagnostics[0].0, "acme/test");
         assert_eq!(diagnostics[0].1, 2, "diagnostic should be a warning");
+    }
+
+    #[test]
+    fn plugin_column_overlay_options_and_reset_match_between_cli_and_lsp() {
+        // Guest returns a diagnostic only when the request directory carries `rule-options`
+        // (entry_count >= 2); when options are absent (`true` reset), it returns no diagnostic.
+        let meta = tzlint_abi::PluginMetaV1 {
+            rule_id: "acme/opts".to_string(),
+            description: "checks rule-options presence".to_string(),
+            default_severity: tzlint_abi::WireSeverity::Warning,
+            requires_interfaces: vec![tzlint_abi::InterfaceRequirement {
+                name: tzlint_abi::IFACE_AST_CORE.to_string(),
+                major: tzlint_abi::AST_CORE_MAJOR,
+                minor: 0,
+            }],
+            node_kinds: vec![tzlint_ast::NodeKind::TEXT],
+            applicability: tzlint_abi::WireApplicability::Universal,
+            plugin_version: "0.1.0".to_string(),
+        };
+        let diag_resp = tzlint_abi::LintResponseV1 {
+            diagnostics: vec![tzlint_abi::WireDiagnostic {
+                rule_id: "acme/opts".to_string(),
+                severity: tzlint_abi::WireSeverity::Warning,
+                span: tzlint_ast::Span::new(0, 3),
+                message: "has options".to_string(),
+                fixes: Vec::new(),
+            }],
+            error: None,
+        };
+        let empty_resp = tzlint_abi::LintResponseV1 {
+            diagnostics: Vec::new(),
+            error: None,
+        };
+        let meta_bytes = tzlint_abi::to_archive_meta(&meta).expect("archive meta");
+        let diag_bytes = tzlint_abi::to_archive_response(&diag_resp).expect("archive diag");
+        let empty_bytes = tzlint_abi::to_archive_response(&empty_resp).expect("archive empty");
+        let meta_packed = tzlint_abi::pack_ptr_len(1024, meta_bytes.len() as u32);
+        let diag_packed = tzlint_abi::pack_ptr_len(4096, diag_bytes.len() as u32);
+        let empty_packed = tzlint_abi::pack_ptr_len(8192, empty_bytes.len() as u32);
+        let wat = format!(
+            r#"(module
+  (memory (export "memory") 1)
+  (global $heap (mut i32) (i32.const 16384))
+  (data (i32.const 1024) "{meta}")
+  (data (i32.const 4096) "{diag}")
+  (data (i32.const 8192) "{empty}")
+  (func (export "tzlint_abi_version") (result i32)
+    i32.const {abi})
+  (func (export "tzlint_meta") (result i64)
+    i64.const 0x{meta_packed:016x})
+  (func (export "tzlint_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (if (result i32)
+      (i32.eqz (local.get $len))
+      (then (i32.const 0))
+      (else
+        (local.set $ptr (global.get $heap))
+        (global.set $heap
+          (i32.add (local.get $ptr)
+            (i32.and (i32.add (local.get $len) (i32.const 15)) (i32.const -16))))
+        (local.get $ptr))))
+  (func (export "tzlint_free") (param i32 i32))
+  (func (export "tzlint_lint") (param $dir_ptr i32) (param $dir_len i32) (result i64)
+    ;; Interface directory header offset 8 holds `entry_count: u32` (LE).
+    (if (result i64)
+      (i32.ge_u (i32.load (i32.add (local.get $dir_ptr) (i32.const 8))) (i32.const 2))
+      (then (i64.const 0x{diag_packed:016x}))
+      (else (i64.const 0x{empty_packed:016x})))))
+"#,
+            meta = wat_data(meta_bytes.as_slice()),
+            diag = wat_data(diag_bytes.as_slice()),
+            empty = wat_data(empty_bytes.as_slice()),
+            abi = tzlint_abi::ABI_VERSION,
+        );
+        let wasm = wat::parse_str(&wat).expect("compile options WAT fixture");
+
+        let host = MockHost::new();
+        let base_off = all_builtins_off_rules();
+        let config_json = format!(
+            r#"{{
+                "plugins": ["rule.wasm"],
+                "rules": {{ {base_off}, "acme/opts": {{ "options": {{ "max": 5 }} }} }},
+                "formats": {{
+                    "csv": {{
+                        "header": true,
+                        "columns": {{
+                            "title": {{
+                                "parse-mode": "plain",
+                                "rules": {{ "acme/opts": true }}
+                            }},
+                            "body": {{
+                                "parse-mode": "plain",
+                                "rules": {{ "acme/opts": {{ "options": {{ "max": 1 }} }} }}
+                            }}
+                        }}
+                    }}
+                }}
+            }}"#
+        );
+        let source = "title,body\nfoo,bar\n";
+        let diagnostics = assert_plugin_csv_lsp_matches_cli(
+            &host,
+            &wasm,
+            &config_json,
+            "file:///tmp/data.csv",
+            source,
+        );
+        // Only `body` retains options (column `title` resets to `true` => no options).
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].0, "acme/opts");
+        assert_eq!(diagnostics[0].2, (1, 4, 1, 7));
     }
 
     #[test]

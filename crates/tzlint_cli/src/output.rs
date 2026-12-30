@@ -35,9 +35,10 @@ fn severity_str(severity: Severity) -> &'static str {
     }
 }
 
-/// Neutralize terminal control sequences in untrusted diagnostic text (e.g. plugin messages)
-/// before it is written to a terminal or log line. JSON/SARIF renderers keep strings lossless.
-fn sanitize_terminal_text(text: &str) -> Cow<'_, str> {
+/// Neutralize terminal control sequences in untrusted diagnostic text (e.g. plugin messages,
+/// plugin rule ids, and plugin-reported stderr errors) before it is written to a terminal or log
+/// line. JSON/SARIF renderers keep strings lossless.
+pub(crate) fn sanitize_terminal_text(text: &str) -> Cow<'_, str> {
     let needs_escape = text
         .chars()
         .any(|ch| matches!(ch, '\u{00}'..='\u{1f}' | '\u{7f}'..='\u{9f}'));
@@ -64,6 +65,7 @@ pub fn render_text(writer: &mut dyn Write, reports: &[FileReport]) -> io::Result
         for diagnostic in &report.diagnostics {
             let (line, column) = index.position(&report.source, diagnostic.span.start);
             let message = sanitize_terminal_text(&diagnostic.message);
+            let rule_id = sanitize_terminal_text(diagnostic.rule_id.as_str());
             writeln!(
                 writer,
                 "{}:{}:{}: {}: {} [{}]",
@@ -72,7 +74,7 @@ pub fn render_text(writer: &mut dyn Write, reports: &[FileReport]) -> io::Result
                 column,
                 severity_str(diagnostic.severity),
                 message,
-                diagnostic.rule_id,
+                rule_id,
             )?;
             total_issues += 1;
         }
@@ -713,5 +715,26 @@ mod tests {
         assert!(write_fails(|w| render_rule_list_text(w, &infos)));
         assert!(write_fails(|w| render_rule_list_json(w, &infos)));
         assert!(write_fails(|w| render_rule_explain(w, &infos[0])));
+    }
+
+    #[test]
+    fn render_text_sanitizes_control_chars_in_rule_id_and_message() {
+        let reports = [report(
+            "a.md",
+            "hello",
+            vec![Diagnostic::new(
+                "acme/\x1b[31mspoof\r\n",
+                Severity::Warning,
+                Span::new(0, 5),
+                "\x1b[31mfake\x1b[0m\r\n\u{9b}2J",
+            )],
+        )];
+        let mut out = Vec::new();
+        render_text(&mut out, &reports).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains('\x1b'), "ESC leaked: {text:?}");
+        assert!(!text.contains('\u{9b}'), "CSI leaked: {text:?}");
+        assert!(!text.contains('\r'), "CR leaked: {text:?}");
+        assert!(text.contains(r"[acme/\u{1b}[31mspoof\u{d}\u{a}]"), "{text}");
     }
 }
