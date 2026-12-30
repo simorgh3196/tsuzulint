@@ -81,7 +81,7 @@ impl Rule for NoTodo {
             while let Some((start, end)) =
                 find_pattern(text, pattern, search_start, self.case_sensitive)
             {
-                let matched = &text[start..end];
+                let matched = text.get(start..end).unwrap_or("");
                 let ignored = self
                     .ignore_patterns
                     .iter()
@@ -114,27 +114,50 @@ fn find_pattern(
     start: usize,
     case_sensitive: bool,
 ) -> Option<(usize, usize)> {
-    if pattern.is_empty() || start > haystack.len() {
+    if pattern.is_empty() || start > haystack.len() || !haystack.is_char_boundary(start) {
         return None;
     }
     if case_sensitive {
-        let idx = haystack[start..].find(pattern)?;
+        let idx = haystack.get(start..)?.find(pattern)?;
         let match_start = start + idx;
         return Some((match_start, match_start + pattern.len()));
     }
 
+    // Fast path: ASCII pattern, case-insensitive. Scan the original bytes directly (no per-char
+    // lowercase iteration), and verify char boundaries before returning.
+    if pattern.is_ascii() {
+        let pat = pattern.as_bytes();
+        let hay = haystack.as_bytes();
+        if let Some(last) = hay.len().checked_sub(pat.len()) {
+            for pos in start..=last {
+                if hay
+                    .get(pos..pos + pat.len())
+                    .is_some_and(|slice| slice.eq_ignore_ascii_case(pat))
+                    && haystack.is_char_boundary(pos)
+                    && haystack.is_char_boundary(pos + pat.len())
+                {
+                    return Some((pos, pos + pat.len()));
+                }
+            }
+        }
+        return None;
+    }
+
     let pattern_chars: Vec<char> = pattern.chars().collect();
-    for (offset, _) in haystack[start..].char_indices() {
+    for (offset, _) in haystack.get(start..)?.char_indices() {
         let anchor = start + offset;
         let mut cursor = anchor;
         let mut matched = true;
         for &pc in &pattern_chars {
-            match haystack[cursor..].chars().next() {
-                Some(hc) if chars_equal_ignore_case(pc, hc) => cursor += hc.len_utf8(),
-                _ => {
-                    matched = false;
-                    break;
-                }
+            let Some(next) = haystack.get(cursor..).and_then(|rest| rest.chars().next()) else {
+                matched = false;
+                break;
+            };
+            if chars_equal_ignore_case(pc, next) {
+                cursor += next.len_utf8();
+            } else {
+                matched = false;
+                break;
             }
         }
         if matched {

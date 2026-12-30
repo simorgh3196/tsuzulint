@@ -8,6 +8,8 @@ use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::collect_non_code_text_runs_with_visited;
+
 /// The rule id.
 pub const ID: &str = "ja-no-mixed-period";
 
@@ -24,23 +26,25 @@ impl JaNoMixedPeriod {
         }
     }
 
-    /// Collect `。` (Japanese) and qualifying `.` (English) terminator spans from one text node.
-    fn collect(base: u32, text: &str, ja_hits: &mut Vec<Span>, en_hits: &mut Vec<Span>) {
-        let mut byte_pos = 0usize;
+    /// Collect `。` (Japanese) and qualifying `.` (English) terminator spans across the
+    /// concatenated non-code text runs of one prose block, preserving absolute offsets.
+    fn collect_runs(runs: &[(u32, &str)], ja_hits: &mut Vec<Span>, en_hits: &mut Vec<Span>) {
         let mut prev: Option<char> = None;
-        let mut chars = text.chars().peekable();
-        while let Some(c) = chars.next() {
-            let len = c.len_utf8();
-            let span = Span::new(
-                base.saturating_add(byte_pos as u32),
-                base.saturating_add((byte_pos + len) as u32),
-            );
+        let mut iter = runs
+            .iter()
+            .flat_map(|&(base, text)| {
+                text.char_indices()
+                    .map(move |(rel, c)| (base.saturating_add(rel as u32), c))
+            })
+            .peekable();
+        while let Some((abs, c)) = iter.next() {
+            let span = Span::new(abs, abs.saturating_add(c.len_utf8() as u32));
             match c {
                 '。' => ja_hits.push(span),
                 '.' => {
                     // A `.` counts as a sentence end only when followed by whitespace / end of
-                    // text, and not between digits (a decimal like "1.5").
-                    let after = chars.peek().copied();
+                    // block, and not between digits (a decimal like "1.5").
+                    let after = iter.peek().map(|&(_, ch)| ch);
                     let looks_like_sentence_end = after.is_none_or(char::is_whitespace);
                     let looks_numeric = prev.is_some_and(|p| p.is_ascii_digit())
                         && after.is_some_and(|a| a.is_ascii_digit());
@@ -50,7 +54,6 @@ impl JaNoMixedPeriod {
                 }
                 _ => {}
             }
-            byte_pos += len;
             prev = Some(c);
         }
     }
@@ -75,21 +78,33 @@ impl Rule for JaNoMixedPeriod {
         if let Some(slot) = visited.get_mut(root.id().0 as usize) {
             *slot = true;
         }
+        // One document-wide visited bitmap and one reused runs buffer: a diamond-DAG archive
+        // cannot force shared subtrees to be re-walked once per block.
+        let mut runs: Vec<(u32, &'ast str)> = Vec::new();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             match node.kind() {
                 NodeKind::CODE | NodeKind::INLINE_CODE => {}
-                NodeKind::TEXT => {
-                    Self::collect(node.span().start, node.text(), &mut ja_hits, &mut en_hits);
+                NodeKind::PARAGRAPH | NodeKind::HEADING | NodeKind::TABLE_CELL => {
+                    // Collect the block's non-code text runs in document order so a `.` directly
+                    // before inline markup sees the following prose char (not end-of-node).
+                    runs.clear();
+                    collect_non_code_text_runs_with_visited(node, &mut visited, &mut runs);
+                    Self::collect_runs(&runs, &mut ja_hits, &mut en_hits);
                 }
                 _ => {
+                    let start = stack.len();
                     for child in node.children() {
-                        if let Some(slot) = visited.get_mut(child.id().0 as usize)
+                        let idx = child.id().0 as usize;
+                        if let Some(slot) = visited.get_mut(idx)
                             && !*slot
                         {
                             *slot = true;
                             stack.push(child);
                         }
+                    }
+                    if let Some(tail) = stack.get_mut(start..) {
+                        tail.reverse();
                     }
                 }
             }
@@ -150,9 +165,75 @@ mod tests {
     }
 
     #[test]
+    fn period_before_inline_markup_is_not_a_terminator() {
+        // `foo.*bar*`: the `.` is followed by the emphasis text `bar`, not whitespace/end.
+        assert!(diagnose(&JaNoMixedPeriod::new(), "これは文です。foo.*bar*\n").is_empty());
+    }
+
+    #[test]
     fn decimal_dot_is_not_a_terminator() {
         // The `.` in "3.14" is between digits → not counted, so no mix with `。`.
         assert!(diagnose(&JaNoMixedPeriod::new(), "円周率は 3.14 です。\n").is_empty());
+    }
+
+    #[test]
+    fn shared_subtree_is_visited_once_across_blocks() {
+        // Two paragraphs share the same TEXT sibling chain (`共有。` + `.`). A document-wide
+        // visited bitmap must collect the shared subtree only for the first block; otherwise the
+        // second block re-counts the same `。` and `.` (a diamond-DAG DoS).
+        use tzlint_ast::{Ast, Node, NodeId, OptionNodeId};
+        use tzlint_pdk::Context;
+
+        let ast = Ast {
+            nodes: vec![
+                Node {
+                    kind: NodeKind::ROOT,
+                    span: Span::new(0, 10),
+                    parent: NodeId(0),
+                    first_child: OptionNodeId::some(NodeId(1)),
+                    next_sibling: OptionNodeId::NONE,
+                },
+                Node {
+                    kind: NodeKind::PARAGRAPH,
+                    span: Span::new(0, 10),
+                    parent: NodeId(0),
+                    first_child: OptionNodeId::some(NodeId(3)),
+                    next_sibling: OptionNodeId::some(NodeId(2)),
+                },
+                Node {
+                    kind: NodeKind::PARAGRAPH,
+                    span: Span::new(0, 10),
+                    parent: NodeId(0),
+                    first_child: OptionNodeId::some(NodeId(3)),
+                    next_sibling: OptionNodeId::NONE,
+                },
+                Node {
+                    kind: NodeKind::TEXT,
+                    span: Span::new(0, 9),
+                    parent: NodeId(1),
+                    first_child: OptionNodeId::NONE,
+                    next_sibling: OptionNodeId::some(NodeId(4)),
+                },
+                Node {
+                    kind: NodeKind::TEXT,
+                    span: Span::new(9, 10),
+                    parent: NodeId(3),
+                    first_child: OptionNodeId::NONE,
+                    next_sibling: OptionNodeId::NONE,
+                },
+            ],
+            text: "共有。.".to_string(),
+            root: NodeId(0),
+        };
+        let bytes = tzlint_ast::to_archive(&ast).unwrap();
+        let archived = tzlint_ast::access(&bytes).unwrap();
+        let rule = JaNoMixedPeriod::new();
+        let mut cx = Context::new(archived, "ja-no-mixed-period".into(), Severity::Warning);
+        if let Some(root) = NodeRef::root(archived) {
+            rule.check(root, &mut cx);
+        }
+        let diags = cx.into_diagnostics();
+        assert_eq!(diags.len(), 1, "{diags:?}");
     }
 
     #[test]

@@ -25,13 +25,13 @@ tzlint_pdk = { path = "../tzlint_pdk", version = "0.1.0" }
 # The morphological analyzer. NATIVE-ONLY by construction: this crate has no dependency edge from
 # the wasm-facing crates (ast/pdk/core), so cargo never resolves lindera for the `wasm32` build,
 # and the crate's `lib.rs` is `#![cfg(not(target_arch = "wasm32"))]` as a second guard. MIT.
-lindera = "4.0.0"
+lindera = "7.4.2"
 # The dictionary component types + their byte-`load()`s (PrefixDictionary, ConnectionCostMatrix,
-# CharacterDefinition, UnknownDictionary, Metadata, and the `Dictionary` struct), which the
-# `lindera` meta-crate does not re-export. Needed to assemble a `Dictionary` in memory from the
-# container's component byte ranges (`from_dictionary_bytes`). Already in the graph as a transitive
-# dependency of `lindera` at this exact version; MIT.
-lindera-dictionary = "4.0.0"
+# CharacterDefinition, UnknownDictionary, Metadata, and the `Dictionary` struct). Needed to
+# assemble a `Dictionary` in memory from the container's component byte ranges
+# (`from_dictionary_bytes`) and to re-serialize packaging components. Already in the graph as a
+# transitive dependency of `lindera` at this exact version; MIT.
+lindera-dictionary = "7.4.2"
 # The wasm-clean, lindera-free dictionary-container codec (`tzlint_core::dict::container`) used to
 # split the decompressed blob into component byte ranges. A native-only edge (core never depends on
 # this crate, so there is no cycle and the wasm graph is untouched).
@@ -48,12 +48,19 @@ rkyv = { version = "0.8", optional = true }
 # dictionary directory, no committed fixture). Default-off and intended for tests only — the
 # production path loads a pre-built dictionary directory from a filesystem path. Enabling it pulls
 # the full IPADIC into the (test) binary, so it is never on by default. It also enables `package`
-# so the round-trip tests can build a container from the embedded dictionary.
-embed-ipadic = ["lindera/embed-ipadic", "package"]
-# The dictionary-container PACKAGING side: `extract_components` (split a loaded `Dictionary` back
-# into the 8 component byte arrays) + the `pack_ipadic` example. Dev/maintainer-only; pulls the
-# re-serialization deps above. Never needed by the runtime provider (which only ever LOADS a
-# container via `from_dictionary_bytes`).
+# so the round-trip tests can build a container from the embedded dictionary, and the optional
+# `lindera-ipadic` build-dependency so our build script can locate its raw
+# `dict.trie`/`dict.valsidx` export for the packaging path.
+embed-ipadic = [
+    "lindera/embed-ipadic",
+    "package",
+    "dep:lindera-ipadic",
+    "tzlint_core",
+]
+# The dictionary-container PACKAGING side: `extract_components` (split a loaded `Dictionary` plus
+# the raw prefix trie/index blobs into the 9 component byte arrays) + the `pack_ipadic` example.
+# Dev/maintainer-only; pulls the re-serialization deps above. Never needed by the runtime provider
+# (which only ever LOADS a container via `from_dictionary_bytes`).
 package = ["dep:serde_json", "dep:rkyv"]
 
 # The maintainer packaging tool (build a `.dict` container from embedded IPADIC). Needs the
@@ -62,6 +69,17 @@ package = ["dep:serde_json", "dep:rkyv"]
 [[example]]
 name = "pack_ipadic"
 required-features = ["embed-ipadic"]
+
+[build-dependencies]
+# Build-order only: with `embed-ipadic`, `lindera-ipadic`'s build script exports the raw dictionary
+# component files (including `dict.trie`/`dict.valsidx`, which lindera 7 does not expose from a
+# loaded Dictionary) for this crate's build script to locate. `dep:lindera-ipadic` is enabled only
+# by `embed-ipadic`; normal builds and the wasm graph never build it.
+lindera-ipadic = { version = "7.4.2", optional = true, features = ["embed-ipadic"] }
+# The centralized I/O boundary the build script uses to list Cargo's build-script output dirs.
+# Optional so non-`embed-ipadic` builds do not compile tzlint_core a second time for the
+# build-script context; `embed-ipadic` activates it via the implicit `tzlint_core` feature.
+tzlint_core = { path = "../tzlint_core", version = "0.1.0", optional = true }
 
 [dev-dependencies]
 # The morphology rule under test (`NoDoubledJoshi`) for the end-to-end firing test: a real lindera

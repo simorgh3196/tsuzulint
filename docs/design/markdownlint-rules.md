@@ -4,7 +4,7 @@ TsuzuLint に広く使われている `markdownlint` (`markdownlint-cli-2`) 互�
 
 ## 0. 実装状況（2026-08 現在）
 
-- **MD001〜MD060 全ルール実装済み**（各ルールは `crates/tzlint_rules/src/rules/` 配下にビルトインルールとして実装。実在ルールは MD057 が欠番のため MD058 `blanks-around-tables` / MD059 `descriptive-link-text` / MD060 `table-column-style` で完結）。
+- **MD001〜MD060 全ルール実装済み**（各ルールは `crates/tzlint_rules/src/rules/` 配下にビルトインルールとして実装。実在ルールは MD008 / MD015 / MD016 / MD017 / MD057 が欠番のため、MD058 `blanks-around-tables` / MD059 `descriptive-link-text` / MD060 `table-column-style` を含む全 55 ルールで完結）。
 - **移行互換（markdownlint とのデフォルト整合）**:
   - 全 markdownlint ルールは **言語中立**（日本語ドキュメントに限定しない。markdown 構造ルールはあらゆる文書で動作）。
   - **デフォルト ON**: 非 deprecated ルール（markdownlint の `default: true` に一致）。

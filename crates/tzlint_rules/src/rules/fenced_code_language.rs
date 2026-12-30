@@ -35,9 +35,17 @@ impl Rule for FencedCodeLanguage {
         let text = node.text();
         let trimmed = text.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fence_char = trimmed.as_bytes()[0];
+            let Some(&fence_char) = trimmed.as_bytes().first() else {
+                return;
+            };
             let fence_len = trimmed.bytes().take_while(|&b| b == fence_char).count();
-            let first_line = trimmed[fence_len..].lines().next().unwrap_or("").trim();
+            let first_line = trimmed
+                .get(fence_len..)
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim();
             if first_line.is_empty() {
                 cx.report(
                     node.span(),

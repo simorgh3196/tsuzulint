@@ -30,6 +30,11 @@ impl<'ast> NodeRef<'ast> {
         self.id
     }
 
+    /// The archived AST this cursor points into.
+    pub fn ast(&self) -> &'ast ArchivedAst {
+        self.ast
+    }
+
     /// This node's kind.
     pub fn kind(&self) -> NodeKind {
         self.node.kind()

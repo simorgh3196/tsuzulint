@@ -61,7 +61,10 @@ impl Rule for ListMarkerSpace {
         if items.is_empty() {
             return;
         }
-        let ordered = list_marker_char(items[0].text()).is_some_and(|m| m.is_ascii_digit());
+        let ordered = items
+            .first()
+            .and_then(|item| list_marker_char(item.text()))
+            .is_some_and(|m| m.is_ascii_digit());
         // A list is "single-line" when its line span equals its item count (every item is one
         // line of content). The map is over `list.text()`, so offsets must be list-relative:
         // the span length, not the document-absolute span.

@@ -4,7 +4,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, nodes_of_kind};
+use crate::md_util::{LineMap, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "headings-space";
@@ -54,9 +54,8 @@ impl Rule for HeadingsSpace {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let text = root.text();
-        let map = LineMap::new(text);
-        for heading in nodes_of_kind(root, NodeKind::HEADING) {
+        let map = LineMap::from_context(root, cx);
+        for heading in nodes_of_kind_cx(root, NodeKind::HEADING, cx) {
             let start_line = map.line_of(heading.span().start);
             let end_line = map.line_of(heading.span().end.saturating_sub(1));
             // Count consecutive blank lines directly above the heading. The region before the

@@ -26,6 +26,7 @@
 //! [`strings`]: MorphologyV1::strings
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use rkyv::{Archive, Serialize};
@@ -293,6 +294,19 @@ pub struct MorphologyV1 {
     pub strings: String,
 }
 
+/// Initial slot count of the interning hash table (a power of two).
+const INITIAL_SLOTS: usize = 256;
+
+/// 64-bit FNV-1a hash of `bytes`.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Builds a [`MorphologyV1`], interning strings into the pool and tracking feature ranges.
 ///
 /// This is the one construction path (used by the test provider and, later, real backends), so
@@ -300,11 +314,31 @@ pub struct MorphologyV1 {
 /// offsets/lengths ([`StrRef`] is a frozen pair of `u32`); the whole AST text is itself
 /// `u32`-bounded ([`Span`]), so a realistic pool always fits. A pathological pool exceeding
 /// `u32::MAX` bytes would truncate an offset — a `debug_assert` in `intern` catches that in tests.
-#[derive(Debug, Default, Clone)]
+///
+/// Interning uses an open-addressed FNV-1a table (`slots`) that indexes directly into
+/// `strings` by [`StrRef`], so lookups hash the candidate bytes and compare against the pool
+/// in place — zero `String` allocation per lookup.
+#[derive(Debug, Clone)]
 pub struct MorphologyBuilder {
     tokens: Vec<Token>,
     features: Vec<Feature>,
     strings: String,
+    /// Power-of-two open-addressed table of `StrRef`s into `strings`; `StrRef::NONE` is empty.
+    slots: Vec<StrRef>,
+    /// Number of occupied slots (distinct interned strings).
+    interned: usize,
+}
+
+impl Default for MorphologyBuilder {
+    fn default() -> Self {
+        Self {
+            tokens: Vec::new(),
+            features: Vec::new(),
+            strings: String::new(),
+            slots: vec![StrRef::NONE; INITIAL_SLOTS],
+            interned: 0,
+        }
+    }
 }
 
 impl MorphologyBuilder {
@@ -314,10 +348,77 @@ impl MorphologyBuilder {
         Self::default()
     }
 
+    /// Look `s` up in the interning table without allocating.
+    fn lookup(&self, s: &str) -> Option<StrRef> {
+        let mask = self.slots.len().saturating_sub(1);
+        if mask == 0 {
+            return None;
+        }
+        let mut probe = 0usize;
+        let mut index = (fnv1a(s.as_bytes()) as usize) & mask;
+        while probe < self.slots.len() {
+            let slot = *self.slots.get(index)?;
+            if slot.is_none() {
+                return None;
+            }
+            let start = slot.offset as usize;
+            let end = start.saturating_add(slot.len as usize);
+            if self.strings.get(start..end) == Some(s) {
+                return Some(slot);
+            }
+            index = (index + 1) & mask;
+            probe += 1;
+        }
+        None
+    }
+
+    /// Place an existing `r` into the (not yet full) open-addressed table.
+    fn place(&mut self, r: StrRef) {
+        let mask = self.slots.len().saturating_sub(1);
+        if mask == 0 {
+            return;
+        }
+        let start = r.offset as usize;
+        let end = start.saturating_add(r.len as usize);
+        let hash = self
+            .strings
+            .get(start..end)
+            .map_or(0, |text| fnv1a(text.as_bytes()));
+        let mut index = (hash as usize) & mask;
+        while let Some(slot) = self.slots.get_mut(index) {
+            if slot.is_none() {
+                *slot = r;
+                return;
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    /// Double the table and re-place every occupied entry (stays a power of two).
+    fn grow(&mut self) {
+        let new_len = self.slots.len().saturating_mul(2).max(INITIAL_SLOTS);
+        let old = core::mem::replace(&mut self.slots, vec![StrRef::NONE; new_len]);
+        for r in old {
+            if !r.is_none() {
+                self.place(r);
+            }
+        }
+    }
+
     /// Intern `s` into the pool and return a [`StrRef`]; an empty string is [`StrRef::NONE`].
+    ///
+    /// Repeated strings reuse their existing [`StrRef`] rather than appending duplicate bytes to
+    /// the pool, keeping feature strings such as part-of-speech tags compact.
     fn intern(&mut self, s: &str) -> StrRef {
         if s.is_empty() {
             return StrRef::NONE;
+        }
+        if let Some(existing) = self.lookup(s) {
+            return existing;
+        }
+        // Keep load at or below 70% so probing always reaches an empty slot.
+        if (self.interned + 1) * 10 > self.slots.len() * 7 {
+            self.grow();
         }
         // The pool is u32-addressed (a frozen StrRef is a pair of u32). This only fires for a
         // pathological (>4 GiB) pool; the assert catches it in tests rather than silently
@@ -331,10 +432,13 @@ impl MorphologyBuilder {
         );
         let offset = self.strings.len() as u32;
         self.strings.push_str(s);
-        StrRef {
+        let r = StrRef {
             offset,
             len: s.len() as u32,
-        }
+        };
+        self.place(r);
+        self.interned += 1;
+        r
     }
 
     /// Append one token. `reading`/`base_form` of `None` (or `Some("")`) become [`StrRef::NONE`].
@@ -367,9 +471,17 @@ impl MorphologyBuilder {
         });
     }
 
-    /// Finish into a [`MorphologyV1`].
+    /// Finish into a [`MorphologyV1`], guaranteeing tokens are in `(node, surface.start)` order
+    /// so [`ArchivedMorphologyV1::tokens_of`]'s binary search is valid even if a provider pushed
+    /// tokens out of node order. Already-sorted input is left untouched (zero swaps/allocations).
     #[must_use]
-    pub fn finish(self) -> MorphologyV1 {
+    pub fn finish(mut self) -> MorphologyV1 {
+        if !self
+            .tokens
+            .is_sorted_by_key(|t| (t.node.0, t.surface.start))
+        {
+            self.tokens.sort_by_key(|t| (t.node.0, t.surface.start));
+        }
         MorphologyV1 {
             interface_version: MORPHOLOGY_INTERFACE_VERSION,
             tokens: self.tokens,
@@ -506,7 +618,8 @@ impl ArchivedToken {
             .saturating_add(self.features_len.to_native() as usize)
             .min(all.len());
         let pool = table.strings();
-        all[start..end]
+        all.get(start..end)
+            .unwrap_or_default()
             .iter()
             .map(move |f| (f.key(), f.value(pool)))
     }
@@ -544,8 +657,17 @@ impl ArchivedMorphologyV1 {
         self.tokens.is_empty()
     }
     /// The tokens that belong to `node`.
+    ///
+    /// Tokens are stored in `(node, surface.start)` order, so the node's tokens form a contiguous
+    /// run found in O(log T) by binary search.
     pub fn tokens_of(&self, node: NodeId) -> impl Iterator<Item = &ArchivedToken> {
-        self.tokens().iter().filter(move |t| t.node() == node)
+        let tokens = self.tokens();
+        let start = tokens.partition_point(|t| t.node().0 < node.0);
+        tokens
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(move |t| t.node() == node)
     }
 }
 
@@ -684,6 +806,112 @@ mod tests {
     }
 
     #[test]
+    fn builder_deduplicates_interned_strings() {
+        let mut b = MorphologyBuilder::new();
+        for i in 0..3 {
+            b.push_token(
+                TokenAttrs {
+                    node: NodeId(i),
+                    surface: Span::new(i, i + 1),
+                    lang: Lang::JA,
+                    tagset: Tagset::IPADIC,
+                    flags: 0,
+                },
+                Some("名詞"),
+                Some("一般"),
+                &[(FeatureKey::POS, "名詞")],
+            );
+        }
+        let table = b.finish();
+        // "名詞" and "一般" appear once each despite three tokens.
+        assert_eq!(table.strings.len(), "名詞".len() + "一般".len());
+        assert_eq!(table.tokens[0].reading, table.tokens[1].reading);
+        assert_eq!(table.tokens[1].reading, table.tokens[2].reading);
+        assert_eq!(table.tokens[0].base_form, table.tokens[2].base_form);
+        assert_eq!(table.features[0].value, table.features[2].value);
+    }
+
+    #[test]
+    fn builder_grows_interning_table_and_still_deduplicates() {
+        let mut b = MorphologyBuilder::new();
+        let distinct = 600usize;
+        for i in 0..distinct {
+            let s = alloc::format!("s{i}");
+            b.push_token(
+                TokenAttrs {
+                    node: NodeId(0),
+                    surface: Span::new(0, 1),
+                    lang: Lang::JA,
+                    tagset: Tagset::NONE,
+                    flags: 0,
+                },
+                Some(&s),
+                Some(&s),
+                &[],
+            );
+        }
+        for i in 0..distinct {
+            let s = alloc::format!("s{i}");
+            b.push_token(
+                TokenAttrs {
+                    node: NodeId(0),
+                    surface: Span::new(0, 1),
+                    lang: Lang::JA,
+                    tagset: Tagset::NONE,
+                    flags: 0,
+                },
+                Some(&s),
+                None,
+                &[],
+            );
+        }
+        let table = b.finish();
+        let expected: usize = (0..distinct).map(|i| alloc::format!("s{i}").len()).sum();
+        assert_eq!(table.strings.len(), expected);
+        assert_eq!(table.tokens.len(), distinct * 2);
+        for (i, token) in table.tokens.iter().take(distinct).enumerate() {
+            let s = alloc::format!("s{i}");
+            assert_eq!(token.reading.get(&table.strings), Some(s.as_str()));
+            assert_eq!(token.base_form.get(&table.strings), Some(s.as_str()));
+        }
+    }
+
+    #[test]
+    fn tokens_of_returns_each_nodes_contiguous_run_in_order() {
+        let mut b = MorphologyBuilder::new();
+        for node in [
+            NodeId(0),
+            NodeId(0),
+            NodeId(2),
+            NodeId(2),
+            NodeId(2),
+            NodeId(5),
+        ] {
+            b.push_token(
+                TokenAttrs {
+                    node,
+                    surface: Span::new(0, 1),
+                    lang: Lang::JA,
+                    tagset: Tagset::NONE,
+                    flags: 0,
+                },
+                None,
+                None,
+                &[],
+            );
+        }
+        let bytes = to_archive_morphology(&b.finish()).unwrap();
+        let archived = access_morphology(&bytes).unwrap();
+        assert_eq!(archived.tokens_of(NodeId(0)).count(), 2);
+        assert_eq!(archived.tokens_of(NodeId(1)).count(), 0);
+        assert_eq!(archived.tokens_of(NodeId(2)).count(), 3);
+        assert_eq!(archived.tokens_of(NodeId(3)).count(), 0);
+        assert_eq!(archived.tokens_of(NodeId(5)).count(), 1);
+        let nodes: Vec<u32> = archived.tokens_of(NodeId(2)).map(|t| t.node().0).collect();
+        assert_eq!(nodes, vec![2, 2, 2]);
+    }
+
+    #[test]
     fn builder_collapses_empty_strings_to_absent() {
         // A `Some("")` reading/base form interns to the absent sentinel (the builder collapses an
         // empty value rather than storing a 0-length ref; providers should omit empties anyway).
@@ -745,6 +973,53 @@ mod tests {
     fn checked_access_rejects_garbage() {
         let garbage = [0xFFu8; 12];
         assert!(access_morphology(&garbage).is_err());
+    }
+
+    #[test]
+    fn finish_sorts_out_of_order_tokens_by_node_and_surface() {
+        let mut b = MorphologyBuilder::new();
+        for (node, surface) in [
+            (NodeId(5), Span::new(10, 11)),
+            (NodeId(1), Span::new(0, 1)),
+            (NodeId(5), Span::new(2, 3)),
+            (NodeId(2), Span::new(5, 6)),
+        ] {
+            b.push_token(
+                TokenAttrs {
+                    node,
+                    surface,
+                    lang: Lang::JA,
+                    tagset: Tagset::NONE,
+                    flags: 0,
+                },
+                None,
+                None,
+                &[],
+            );
+        }
+        let bytes = to_archive_morphology(&b.finish()).unwrap();
+        let archived = access_morphology(&bytes).unwrap();
+
+        let one: Vec<_> = archived
+            .tokens_of(NodeId(1))
+            .map(|t| (t.node(), t.surface()))
+            .collect();
+        assert_eq!(one, vec![(NodeId(1), Span::new(0, 1))]);
+
+        let two: Vec<_> = archived
+            .tokens_of(NodeId(2))
+            .map(|t| (t.node(), t.surface()))
+            .collect();
+        assert_eq!(two, vec![(NodeId(2), Span::new(5, 6))]);
+
+        let five: Vec<_> = archived
+            .tokens_of(NodeId(5))
+            .map(|t| (t.node(), t.surface()))
+            .collect();
+        assert_eq!(
+            five,
+            vec![(NodeId(5), Span::new(2, 3)), (NodeId(5), Span::new(10, 11)),]
+        );
     }
 
     #[test]

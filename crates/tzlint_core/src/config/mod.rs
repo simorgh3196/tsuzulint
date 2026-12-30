@@ -147,6 +147,14 @@ pub enum ConfigError {
         /// The offending delimiter character.
         delimiter: char,
     },
+    /// A format's `delimiter` override collides with CSV/TSV structure characters (quote,
+    /// newline, carriage return, or NUL) and cannot delimit fields safely.
+    InvalidDelimiter {
+        /// The format id (`csv`/`tsv`) whose delimiter override is invalid.
+        format: String,
+        /// The offending delimiter character.
+        delimiter: char,
+    },
     /// The `morphology` section did not set exactly one of `path` / `url`.
     MorphologySource,
     /// The `morphology.pin` is not 64 hexadecimal characters.
@@ -181,6 +189,12 @@ impl fmt::Display for ConfigError {
                 write!(
                     f,
                     "delimiter '{delimiter}' in format '{format}' is not ASCII (only single-byte delimiters are supported)"
+                )
+            }
+            ConfigError::InvalidDelimiter { format, delimiter } => {
+                write!(
+                    f,
+                    "delimiter {delimiter:?} in format '{format}' is not allowed (cannot be a quote, newline, carriage return, or NUL)"
                 )
             }
             ConfigError::MorphologySource => {

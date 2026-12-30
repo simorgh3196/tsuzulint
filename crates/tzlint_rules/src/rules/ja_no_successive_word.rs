@@ -84,7 +84,9 @@ impl Rule for JaNoSuccessiveWord {
 
         // Collect and sort tokens into source order.
         let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+            tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        }
 
         // Walk adjacent pairs: compare `prev` and `curr` by surface form.
         let mut prev_surface: Option<&str> = None;

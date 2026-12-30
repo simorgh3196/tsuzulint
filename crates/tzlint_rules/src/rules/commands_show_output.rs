@@ -64,7 +64,8 @@ fn is_closing_fence(line: &str, open: (u8, usize)) -> bool {
 fn code_content_lines(text: &str) -> Vec<&str> {
     let mut lines: Vec<&str> = text.lines().collect();
     if lines.len() >= 2
-        && let Some(open) = fence_run(lines[0])
+        && let Some(first) = lines.first().copied()
+        && let Some(open) = fence_run(first)
     {
         lines.remove(0);
         if let Some(last) = lines.last()

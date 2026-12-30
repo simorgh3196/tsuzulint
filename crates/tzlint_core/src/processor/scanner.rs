@@ -49,7 +49,10 @@ pub(crate) fn scan_records(source: &str, delimiter: u8) -> Vec<Vec<Span>> {
         } else {
             // Unquoted field: runs to the next delimiter or newline.
             let mut j = i;
-            while j < n && b[j] != delimiter && b[j] != b'\n' && b[j] != b'\r' {
+            while let Some(&byte) = b.get(j) {
+                if byte == delimiter || byte == b'\n' || byte == b'\r' {
+                    break;
+                }
                 j += 1;
             }
             content_start = i;
@@ -62,14 +65,16 @@ pub(crate) fn scan_records(source: &str, delimiter: u8) -> Vec<Vec<Span>> {
 
         // --- advance to the separator (delimiter / newline / EOF) ---
         let mut k = after_field;
-        while k < n && b[k] != delimiter && b[k] != b'\n' && b[k] != b'\r' {
+        while let Some(&byte) = b.get(k) {
+            if byte == delimiter || byte == b'\n' || byte == b'\r' {
+                break;
+            }
             k += 1; // tolerate any trailing bytes after a closing quote
         }
-        if k >= n {
+        let Some(&sep) = b.get(k) else {
             records.push(core::mem::take(&mut record));
             break;
-        }
-        let sep = b[k];
+        };
         if sep == delimiter {
             i = k + 1; // another field in the same record
         } else {

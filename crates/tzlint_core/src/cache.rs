@@ -18,11 +18,11 @@
 //! a version bump that does not alter linting never needlessly invalidates the cache. Bump the
 //! relevant const whenever the corresponding behavior changes (see each const's doc).
 //!
-//! **Scope:** only the in-memory cache exists; persistence is deferred to the CLI (M1g),
-//! where a `Cache` trait would gain a native-only `Host`-backed implementation keyed by
-//! [`CacheKey::to_hex`], stamping the version blob per entry and discarding on mismatch so an
-//! upgraded binary can never serve a stale on-disk hit. Keeping the cache in-memory-only means a
-//! stale result cannot outlive the process.
+//! **Scope:** [`DocumentCache`] is bounded, process-local, and can be persisted between runs
+//! through the [`Host`] abstraction ([`DocumentCache::load`]/[`DocumentCache::save`]) keyed by
+//! [`CacheKey::to_hex`]. Entries are content-/config-/version-addressed, and the version blob
+//! and behavior constants below turn over when behavior changes, so an upgraded binary never
+//! serves a stale on-disk hit.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -46,7 +46,7 @@ const PARSER_VERSION: &str = "markdown@1.0";
 const AST_TRANSFORM_VERSION: &str = "v1";
 /// Engine traversal/dispatch and the diagnostic sort order. Bump on any change to
 /// `Engine::lint`'s walk or its `(span.start, span.end, rule_id, message)` ordering.
-const ENGINE_BEHAVIOR_VERSION: &str = "v1";
+const ENGINE_BEHAVIOR_VERSION: &str = "v2";
 /// The frozen `AstCoreV1` ABI tag.
 const ASTCORE_VERSION: &str = "v1";
 
@@ -132,7 +132,7 @@ pub fn document_cache_key(input: &CacheKeyInput) -> Result<CacheKey, serde_json:
     // a key (see `CacheKeyInput::processor`).
     put(&mut hasher, input.processor.as_bytes());
     // 3. Config fingerprint.
-    put(&mut hasher, &fingerprint_config(input.config)?);
+    put(&mut hasher, &config_fingerprint(input.config)?);
     // 4. Parser/transform/engine/ABI versions, as one canonical string.
     let version_blob = format!(
         "parser={PARSER_VERSION};transform={AST_TRANSFORM_VERSION};\
@@ -155,13 +155,54 @@ pub fn document_cache_key(input: &CacheKeyInput) -> Result<CacheKey, serde_json:
     Ok(CacheKey(*hasher.finalize().as_bytes()))
 }
 
+/// Build a document cache key from a precomputed [`config_fingerprint`].
+///
+/// Identical byte-for-byte to [`document_cache_key`], but lets callers fingerprint the config once
+/// per run and reuse the digest for every file instead of re-serializing config JSON each time.
+pub fn cache_key_with_fingerprint(
+    content: &str,
+    processor: &str,
+    config_fp: &[u8; 32],
+    rule_versions: &[(&str, &str)],
+    morphology_fingerprint: &[u8],
+) -> CacheKey {
+    let mut hasher = Hasher::new_derive_key(KEY_CONTEXT);
+    // 1. Key-schema version (fixed width; no length prefix needed).
+    hasher.update(&KEY_SCHEMA_VERSION.to_le_bytes());
+    // 2. Content, hashed in the default BLAKE3 domain (distinct from the derive-key domain).
+    put(&mut hasher, blake3::hash(content.as_bytes()).as_bytes());
+    // 2b. Processor identity.
+    put(&mut hasher, processor.as_bytes());
+    // 3. Precomputed config fingerprint.
+    put(&mut hasher, config_fp);
+    // 4. Parser/transform/engine/ABI versions, as one canonical string.
+    let version_blob = format!(
+        "parser={PARSER_VERSION};transform={AST_TRANSFORM_VERSION};\
+         engine={ENGINE_BEHAVIOR_VERSION};astcore={ASTCORE_VERSION}"
+    );
+    put(&mut hasher, version_blob.as_bytes());
+    // 5. Rule versions, sorted so order is irrelevant.
+    let mut rule_versions = rule_versions.to_vec();
+    rule_versions.sort_unstable();
+    hasher.update(&(rule_versions.len() as u64).to_le_bytes());
+    for (id, version) in rule_versions {
+        put(&mut hasher, id.as_bytes());
+        put(&mut hasher, version.as_bytes());
+    }
+    // 6. Morphology: a kind discriminant (0 = none) then the fingerprint bytes.
+    let kind: u8 = u8::from(!morphology_fingerprint.is_empty());
+    hasher.update(&[kind]);
+    put(&mut hasher, morphology_fingerprint);
+    CacheKey(*hasher.finalize().as_bytes())
+}
+
 /// Canonical 32-byte fingerprint of a [`Config`].
 ///
 /// `Config` can't derive `Hash` (its `options` are `serde_json::Value`), so build a
 /// deterministic byte image and hash it. Rule entries iterate in sorted order (the map is a
 /// `BTreeMap`), and `serde_json::to_vec` emits object keys in sorted order (serde_json has no
 /// `preserve_order` feature here — a CI test pins this), so the image is canonical.
-fn fingerprint_config(config: &Config) -> Result<[u8; 32], serde_json::Error> {
+pub fn config_fingerprint(config: &Config) -> Result<[u8; 32], serde_json::Error> {
     let mut hasher = Hasher::new_derive_key(CONFIG_CONTEXT);
     put_opt_str(&mut hasher, config.language.as_deref());
     // `message_language` changes diagnostic message *text*, so it must be in the key.
@@ -284,6 +325,8 @@ pub struct DocumentCache {
     /// Recency order: front = least-recently-used, back = most-recently-used.
     recency: VecDeque<CacheKey>,
     capacity: usize,
+    /// Whether entries were inserted/changed since the cache was created or loaded.
+    dirty: bool,
 }
 
 impl DocumentCache {
@@ -298,7 +341,14 @@ impl DocumentCache {
             entries: HashMap::new(),
             recency: VecDeque::new(),
             capacity: capacity.max(1),
+            dirty: false,
         }
+    }
+
+    /// Whether entries have been inserted or updated since creation/load.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     /// Look up `key`, returning a clone and marking it most-recently-used. Takes `&mut self`
@@ -312,6 +362,7 @@ impl DocumentCache {
     /// Insert (or replace) the diagnostics for `key`, evicting the least-recently-used entries
     /// if over capacity.
     pub fn insert(&mut self, key: CacheKey, diagnostics: Vec<Diagnostic>) {
+        self.dirty = true;
         if self.entries.insert(key, diagnostics).is_some() {
             self.mark_recent(&key); // replaced an existing entry
             return;
@@ -383,6 +434,7 @@ impl DocumentCache {
                 cache.insert(key, diagnostics);
             }
         }
+        cache.dirty = false;
         cache
     }
 
@@ -418,6 +470,9 @@ impl DocumentCache {
 
     /// Move `key` to the most-recently-used position.
     fn mark_recent(&mut self, key: &CacheKey) {
+        if self.recency.back() == Some(key) {
+            return;
+        }
         if let Some(pos) = self.recency.iter().position(|k| k == key) {
             self.recency.remove(pos);
         }
@@ -1553,6 +1608,50 @@ mod tests {
         }
         let result = DocumentCache::new().save(&FailingHost, Path::new("/x/.tzlintcache"));
         assert!(matches!(result, Err(CacheError::Io(_))));
+    }
+
+    #[test]
+    fn cache_key_with_fingerprint_matches_document_cache_key() {
+        let config =
+            cfg(r#"{"language":"ja","rules":{"r":{"severity":"error","options":{"max":2}}}}"#);
+        let fp = config_fingerprint(&config).unwrap();
+        let direct = document_cache_key(&CacheKeyInput {
+            content: "doc",
+            processor: "md",
+            config: &config,
+            rule_versions: &[("b", "2"), ("a", "1")],
+            morphology_fingerprint: &[0xAB; 32],
+        })
+        .unwrap();
+        let precomputed =
+            cache_key_with_fingerprint("doc", "md", &fp, &[("a", "1"), ("b", "2")], &[0xAB; 32]);
+        assert_eq!(direct, precomputed);
+        // Different config fingerprint → different key.
+        let other_fp = config_fingerprint(&Config::default()).unwrap();
+        let other = cache_key_with_fingerprint(
+            "doc",
+            "md",
+            &other_fp,
+            &[("a", "1"), ("b", "2")],
+            &[0xAB; 32],
+        );
+        assert_ne!(direct, other);
+    }
+
+    #[test]
+    fn cache_dirty_flag_tracks_inserts_and_resets_on_load() {
+        let key = key_of("doc\n", &cfg("{}"));
+        let mut cache = DocumentCache::new();
+        assert!(!cache.is_dirty());
+        cache.insert(key, vec![]);
+        assert!(cache.is_dirty());
+        let host = MemHost::new();
+        let path = Path::new("/work/.tzlintcache");
+        cache.save(&host, path).unwrap();
+        let mut loaded = DocumentCache::load(&host, path);
+        assert!(!loaded.is_dirty());
+        loaded.insert(key, vec![]);
+        assert!(loaded.is_dirty());
     }
 
     #[test]

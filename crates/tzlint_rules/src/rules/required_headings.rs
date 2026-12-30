@@ -6,7 +6,7 @@ use serde_json::Value;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{heading_inner_text, heading_level, nodes_of_kind};
+use crate::md_util::{heading_inner_text, heading_level, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "required-headings";
@@ -70,7 +70,7 @@ impl Rule for RequiredHeadings {
                 s.to_lowercase()
             }
         };
-        let headings: Vec<(u32, String)> = nodes_of_kind(root, NodeKind::HEADING)
+        let headings: Vec<(u32, String)> = nodes_of_kind_cx(root, NodeKind::HEADING, cx)
             .filter_map(|h| {
                 heading_level(h.text()).map(|level| (level, heading_inner_text(h.text())))
             })
@@ -95,7 +95,9 @@ impl Rule for RequiredHeadings {
 
         let mut heading_idx = 0usize;
         while heading_idx < headings.len() && !has_error {
-            let (level, text) = &headings[heading_idx];
+            let Some((level, text)) = headings.get(heading_idx) else {
+                break;
+            };
             let actual = format!("{} {}", "#".repeat(*level as usize), text);
             let expected = take(&mut i);
             if expected == "*" {
@@ -139,11 +141,14 @@ impl Rule for RequiredHeadings {
         let all_star = self.required.iter().all(|h| h == "*");
         // Any number of trailing `*`s match zero headings, so a remainder of only `*`s is
         // satisfied; a leftover literal, `+`, or `?` is still missing.
-        let remaining_all_star = self.required[i.min(self.required.len())..]
+        let remaining_all_star = self
+            .required
+            .get(i.min(self.required.len())..)
+            .unwrap_or_default()
             .iter()
             .all(|h| h == "*");
         if extra > 0 && !remaining_all_star && (!headings.is_empty() || !all_star) {
-            let span = if let Some(node) = nodes_of_kind(root, NodeKind::HEADING).last() {
+            let span = if let Some(node) = nodes_of_kind_cx(root, NodeKind::HEADING, cx).last() {
                 node.span()
             } else {
                 let len = root.text().len() as u32;

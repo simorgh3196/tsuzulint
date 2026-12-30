@@ -19,6 +19,8 @@ use tzlint_ast::morphology::{ArchivedMorphologyV1, ArchivedToken, FeatureKey, La
 use tzlint_ast::{ArchivedAst, NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::SentenceCursor;
+
 /// The rule id.
 pub const ID: &str = "no-doubled-joshi";
 
@@ -121,7 +123,9 @@ impl Rule for NoDoubledJoshi {
         // 1. Collect this node's tokens, source-ordered. The `(node, surface.start)` emission order
         //    is a producer contract the builder does not enforce, so sort defensively.
         let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+            tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        }
 
         // 2. Extract particles, skipping OOV guesses, `allow`ed surfaces, and (non-strict) the
         //    idiomatic exceptions の/を/て.
@@ -148,7 +152,8 @@ impl Rule for NoDoubledJoshi {
             }
             let prev_word = idx
                 .checked_sub(1)
-                .and_then(|i| ast.text_of(tokens[i].surface()))
+                .and_then(|i| tokens.get(i))
+                .and_then(|tok| ast.text_of(tok.surface()))
                 .unwrap_or("");
             let key = match subtype {
                 Some(st) => format!("{surface}:助詞.{st}"),
@@ -182,18 +187,12 @@ impl Rule for NoDoubledJoshi {
 
         // 4+5. Group by (sentence index, key). The BTreeMap is deterministic and each group's Vec is
         //      source-ordered because `merged` is sorted by start.
-        let sentence_idx = |start: u32| -> usize {
-            let upto = start.saturating_sub(base) as usize;
-            text.get(..upto)
-                .unwrap_or("")
-                .chars()
-                .filter(|c| self.separator_characters.contains(c))
-                .count()
-        };
+        let mut cursor =
+            SentenceCursor::with_terminators(text, base, self.separator_characters.as_slice());
         let mut groups: BTreeMap<(usize, &str), Vec<usize>> = BTreeMap::new();
         for (i, particle) in merged.iter().enumerate() {
             groups
-                .entry((sentence_idx(particle.start), particle.key.as_str()))
+                .entry((cursor.sentence_of(particle.start), particle.key.as_str()))
                 .or_default()
                 .push(i);
         }
@@ -206,15 +205,27 @@ impl Rule for NoDoubledJoshi {
             }
             // Non-strict: a group made up only of 並立助詞 (parallel particles) is idiomatic.
             if !self.strict
-                && members
-                    .iter()
-                    .all(|&i| merged[i].subtype == Some("並立助詞"))
+                && members.iter().all(|&i| {
+                    merged
+                        .get(i)
+                        .is_some_and(|particle| particle.subtype == Some("並立助詞"))
+                })
             {
                 continue;
             }
             for pair in members.windows(2) {
-                let prev = &merged[pair[0]];
-                let curr = &merged[pair[1]];
+                let Some(&prev_idx) = pair.first() else {
+                    continue;
+                };
+                let Some(&curr_idx) = pair.get(1) else {
+                    continue;
+                };
+                let Some(prev) = merged.get(prev_idx) else {
+                    continue;
+                };
+                let Some(curr) = merged.get(curr_idx) else {
+                    continue;
+                };
                 if !self.strict && is_ka_douka(prev, curr, &tokens, ast) {
                     continue;
                 }

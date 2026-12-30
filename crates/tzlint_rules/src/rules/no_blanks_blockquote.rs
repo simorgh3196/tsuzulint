@@ -3,7 +3,7 @@
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, nodes_of_kind};
+use crate::md_util::{LineMap, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "no-blanks-blockquote";
@@ -35,9 +35,8 @@ impl Rule for NoBlanksBlockquote {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
-        let map = LineMap::new(text);
-        let blockquotes: Vec<NodeRef> = nodes_of_kind(root, NodeKind::BLOCKQUOTE).collect();
-        for quote in &blockquotes {
+        let map = LineMap::from_context(root, cx);
+        for quote in nodes_of_kind_cx(root, NodeKind::BLOCKQUOTE, cx) {
             // Compare against the actual next sibling (a child quote is not a sibling, so
             // document-order neighbours must not be paired).
             let Some(next) = quote.next_sibling() else {
@@ -49,7 +48,9 @@ impl Rule for NoBlanksBlockquote {
             let next = &next;
             let gap_start = quote.span().end as usize;
             let gap_end = next.span().start as usize;
-            let gap = &text[gap_start..gap_end];
+            let Some(gap) = text.get(gap_start..gap_end) else {
+                continue;
+            };
             if gap.is_empty() || !gap.lines().all(|l| l.trim().is_empty()) {
                 continue;
             }

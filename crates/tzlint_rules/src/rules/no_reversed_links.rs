@@ -3,7 +3,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, nodes_in_document_order};
+use crate::md_util::{LineMap, code_lines_cx, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "no-reversed-links";
@@ -43,29 +43,15 @@ impl Rule for NoReversedLinks {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let text = root.text();
-        let map = LineMap::new(text);
-        let nodes = nodes_in_document_order(root);
-
+        let map = LineMap::from_context(root, cx);
         // Lines covered by fenced/indented code blocks are skipped.
-        let mut code_lines = vec![false; map.count()];
-        for node in &nodes {
-            if node.kind() == NodeKind::CODE {
-                let start = map.line_of(node.span().start);
-                let end = map.line_of(node.span().end.saturating_sub(1));
-                for line in start..=end.min(code_lines.len().saturating_sub(1)) {
-                    code_lines[line] = true;
-                }
-            }
-        }
+        let code_lines = code_lines_cx(root, &map, cx);
         // Inline-code spans are skipped.
-        let inline_codes: Vec<NodeRef> = nodes
-            .iter()
-            .copied()
-            .filter(|n| n.kind() == NodeKind::INLINE_CODE)
-            .collect();
+        let inline_codes: Vec<NodeRef> =
+            nodes_of_kind_cx(root, NodeKind::INLINE_CODE, cx).collect();
 
         for (line_idx, line) in text.lines().enumerate() {
-            if code_lines[line_idx] {
+            if code_lines.get(line_idx).copied().unwrap_or(false) {
                 continue;
             }
             let line_start = map.line_start(line_idx);

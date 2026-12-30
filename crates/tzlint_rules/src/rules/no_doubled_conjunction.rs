@@ -12,11 +12,10 @@ use tzlint_ast::NodeKind;
 use tzlint_ast::morphology::{ArchivedMorphologyV1, ArchivedToken, FeatureKey, Lang};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::{MORPHOLOGY_SENTENCE_TERMINATORS, SentenceCursor};
+
 /// The rule id.
 pub const ID: &str = "no-doubled-conjunction";
-
-/// Sentence terminators that separate sentences within a block node.
-const TERMINATORS: [char; 7] = ['。', '．', '.', '！', '？', '!', '?'];
 
 /// Flags the same sentence-initial conjunction (接続詞) in consecutive sentences.
 pub struct NoDoubledConjunction {
@@ -56,19 +55,16 @@ impl Rule for NoDoubledConjunction {
         let base = node.span().start;
         let text = node.text();
 
-        // Collect and sort tokens into source order.
+        // Collect and sort tokens into source order (skipping the sort when already sorted).
         let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+            tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        }
 
-        // The sentence index of a byte offset = the number of terminators before it in the block.
-        let sentence_idx = |start: u32| -> usize {
-            let upto = start.saturating_sub(base) as usize;
-            text.get(..upto)
-                .unwrap_or("")
-                .chars()
-                .filter(|c| TERMINATORS.contains(c))
-                .count()
-        };
+        // Single linear sweep: the sentence index of a byte offset is the number of terminators
+        // before it in the block. `cursor` advances monotonically across the sorted tokens.
+        let mut cursor =
+            SentenceCursor::with_terminators(text, base, &MORPHOLOGY_SENTENCE_TERMINATORS);
 
         // Build a list of (sentence_index, surface, span) for the FIRST 接続詞 of each sentence,
         // skipping any 接続詞 whose immediately preceding token is a whitespace (空白) token —
@@ -87,14 +83,14 @@ impl Rule for NoDoubledConjunction {
             }
             // Skip if the immediately preceding token (in source order) is a whitespace token.
             // IPADIC tags whitespace as 記号/空白 (POS_SUB_1 = "空白").
-            if tok_idx > 0 {
-                let prev = tokens[tok_idx - 1];
-                if !prev.is_unknown() && feature(prev, table, FeatureKey::POS_SUB_1) == Some("空白")
-                {
-                    continue;
-                }
+            if tok_idx > 0
+                && let Some(&prev) = tokens.get(tok_idx - 1)
+                && !prev.is_unknown()
+                && feature(prev, table, FeatureKey::POS_SUB_1) == Some("空白")
+            {
+                continue;
             }
-            let sidx = sentence_idx(tok.surface().start);
+            let sidx = cursor.sentence_of(tok.surface().start);
             // Only record the first 接続詞 per sentence.
             if first_per_sentence.last().map(|(s, _, _)| *s) == Some(sidx) {
                 continue;
@@ -103,11 +99,19 @@ impl Rule for NoDoubledConjunction {
             first_per_sentence.push((sidx, surface, tok.surface()));
         }
 
-        // Report the opening 接続詞 of the current sentence whenever it matches the previous one.
+        // Report the opening 接続詞 of the current sentence whenever it matches the previous one
+        // and the two sentences are actually adjacent (a conjunction-free sentence breaks the run).
         for pair in first_per_sentence.windows(2) {
-            let (_, prev_surface, _) = pair[0];
-            let (_, curr_surface, curr_span) = pair[1];
-            if prev_surface == curr_surface && !curr_surface.is_empty() {
+            let Some(&(prev_sidx, prev_surface, _)) = pair.first() else {
+                continue;
+            };
+            let Some(&(curr_sidx, curr_surface, curr_span)) = pair.get(1) else {
+                continue;
+            };
+            if prev_sidx + 1 == curr_sidx
+                && prev_surface == curr_surface
+                && !curr_surface.is_empty()
+            {
                 cx.report(
                     curr_span,
                     format!("同じ接続詞（{curr_surface}）が連続して使われています。"),
@@ -256,13 +260,23 @@ mod tests {
             word(b, p, 27, 29); // _C
         });
         // s0's conjunction: しかし, s1: none (no conjunction recorded), s2: しかし.
-        // first_per_sentence = [(0, "しかし"), (2, "しかし")] with no s1 entry.
-        // windows(2) sees [(s0,しかし),(s2,しかし)] — they ARE adjacent in the per-sentence list
-        // even though s1 was skipped. This matches the upstream behaviour: only sentences that
-        // *have* a leading conjunction participate, and adjacent entries are compared.
-        // So we DO expect a diagnostic here (both s0 and s2 open with しかし and no s1 conjunction
-        // interrupts the sequence from the upstream's perspective of only-conjunction sentences).
-        assert_eq!(diags.len(), 1, "{diags:?}");
+        // The skipped sentence 1 means s0 and s2 are NOT adjacent sentences, so no diagnostic.
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn non_consecutive_sentence_regression() {
+        // "しかし、Aである。Bである。しかし、Cである。" — the middle sentence has no conjunction,
+        // so the two しかし sentences are not consecutive → 0 diagnostics.
+        let diags = diagnose_with_morphology(
+            &NoDoubledConjunction::new(),
+            "しかし、Aである。Bである。しかし、Cである。",
+            |p, b| {
+                conjunction(b, p, 0, 9); // しかし (sentence 0)
+                conjunction(b, p, 38, 47); // しかし (sentence 2)
+            },
+        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     #[test]
@@ -318,6 +332,42 @@ mod tests {
             word(b, p, 31, 33); // _C
         });
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn consecutive_punctuation_boundary_is_one_sentence() {
+        // しかし、本当か？！しかし、嘘だ。 — `？！` is one sentence boundary, so the two しかし
+        // are consecutive (sentence 0 → 1) and the second is flagged.
+        let src = "しかし、本当か？！しかし、嘘だ。";
+        let second = src.find("しかし、嘘").unwrap() as u32;
+        let second_end = second + "しかし".len() as u32;
+        let diags = diagnose_with_morphology(&NoDoubledConjunction::new(), src, |p, b| {
+            conjunction(b, p, 0, 9); // しかし (sentence 0)
+            conjunction(b, p, second, second_end); // しかし (sentence 1) -> flagged
+        });
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(
+            (diags[0].span.start, diags[0].span.end),
+            (second, second_end)
+        );
+    }
+
+    #[test]
+    fn decimal_dot_does_not_break_sentence_adjacency() {
+        // しかし、版 1.0 を公開した。しかし、問題が残った。 — `1.0` must not create an extra
+        // boundary; only `。` separates the sentences, so the second しかし is flagged.
+        let src = "しかし、版 1.0 を公開した。しかし、問題が残った。";
+        let second = src.find("しかし、問題").unwrap() as u32;
+        let second_end = second + "しかし".len() as u32;
+        let diags = diagnose_with_morphology(&NoDoubledConjunction::new(), src, |p, b| {
+            conjunction(b, p, 0, 9); // しかし (sentence 0)
+            conjunction(b, p, second, second_end); // しかし (sentence 1) -> flagged
+        });
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(
+            (diags[0].span.start, diags[0].span.end),
+            (second, second_end)
+        );
     }
 
     #[test]

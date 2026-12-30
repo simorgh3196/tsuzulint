@@ -7,7 +7,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{LineMap, nodes_of_kind};
+use crate::md_util::{LineMap, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "blanks-around-tables";
@@ -38,9 +38,8 @@ impl Rule for BlanksAroundTables {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let text = root.text();
-        let map = LineMap::new(text);
-        for table in nodes_of_kind(root, NodeKind::TABLE) {
+        let map = LineMap::from_context(root, cx);
+        for table in nodes_of_kind_cx(root, NodeKind::TABLE, cx) {
             let start_line = map.line_of(table.span().start);
             if start_line > 0 && !map.is_blank(start_line - 1) {
                 cx.report(table.span(), "Table should be preceded by a blank line.");

@@ -96,7 +96,11 @@ impl MorphologyRegistry {
             .entries
             .binary_search_by_key(&lang.as_u32(), |(l, _)| l.as_u32())
         {
-            Ok(pos) => self.entries[pos] = (lang, entry),
+            Ok(pos) => {
+                if let Some(slot) = self.entries.get_mut(pos) {
+                    *slot = (lang, entry);
+                }
+            }
             Err(pos) => self.entries.insert(pos, (lang, entry)),
         }
     }
@@ -183,11 +187,28 @@ impl MorphologyRegistry {
             return Ok(None);
         }
         // The node kinds the active morphology rules visit — tokens key to exactly these nodes.
-        let active_kinds: Vec<NodeKind> = rules
-            .iter()
-            .filter(|rule| rule.meta().needs_morphology())
-            .flat_map(|rule| rule.meta().node_kinds.iter().copied())
-            .collect();
+        // Fold known kinds into a u64 bitmask for O(1) matching; keep an overflow list for open-enum
+        // kinds >= 64 so future node kinds still match.
+        let mut active_kind_mask: u64 = 0;
+        let mut active_kinds_overflow: Vec<NodeKind> = Vec::new();
+        for rule in rules.iter().filter(|rule| rule.meta().needs_morphology()) {
+            for &kind in &rule.meta().node_kinds {
+                let raw = kind.as_u32();
+                if raw < 64 {
+                    active_kind_mask |= 1u64 << raw;
+                } else if !active_kinds_overflow.contains(&kind) {
+                    active_kinds_overflow.push(kind);
+                }
+            }
+        }
+        let visits_active_kind = |kind: NodeKind| {
+            let raw = kind.as_u32();
+            if raw < 64 {
+                active_kind_mask & (1u64 << raw) != 0
+            } else {
+                active_kinds_overflow.contains(&kind)
+            }
+        };
 
         // Collect matching nodes via a cycle-safe pre-order walk (mirrors `Engine::lint`), then sort
         // node-ascending so tokens land in the documented `(node, surface.start)` order.
@@ -199,7 +220,7 @@ impl MorphologyRegistry {
             }
             let mut stack = vec![root];
             while let Some(node) = stack.pop() {
-                if active_kinds.contains(&node.kind()) {
+                if visits_active_kind(node.kind()) {
                     nodes.push(node);
                 }
                 for child in node.children() {
@@ -220,33 +241,10 @@ impl MorphologyRegistry {
             let base = node.span().start;
 
             if providers.len() == 1 {
-                // Fast path: only one provider active (the common case). No temp sorting buffer.
-                let (_lang, provider) = &providers[0];
-                let table = provider.analyze(text, base, node.id())?;
-                let pool = table.strings.as_str();
-                for token in &table.tokens {
-                    let start = (token.features_start as usize).min(table.features.len());
-                    let end = start
-                        .saturating_add(token.features_len as usize)
-                        .min(table.features.len());
-                    let features: Vec<(FeatureKey, &str)> = table.features[start..end]
-                        .iter()
-                        .filter_map(|feature| {
-                            feature.value.get(pool).map(|value| (feature.key, value))
-                        })
-                        .collect();
-                    builder.push_token(
-                        TokenAttrs {
-                            node: token.node,
-                            surface: token.surface,
-                            lang: token.lang,
-                            tagset: token.tagset,
-                            flags: token.flags,
-                        },
-                        token.reading.get(pool),
-                        token.base_form.get(pool),
-                        &features,
-                    );
+                // Fast path: only one provider active (the common case). Tokenize directly into the
+                // shared builder — no intermediate table, no per-token feature Vec.
+                if let Some((_lang, provider)) = providers.first() {
+                    provider.analyze_into(text, base, node.id(), &mut builder)?;
                 }
             } else {
                 // Slow path: multiple providers are active (e.g. multi-lingual region).
@@ -265,7 +263,10 @@ impl MorphologyRegistry {
                         let end = start
                             .saturating_add(token.features_len as usize)
                             .min(table.features.len());
-                        let features: Vec<(FeatureKey, &str)> = table.features[start..end]
+                        let features: Vec<(FeatureKey, &str)> = table
+                            .features
+                            .get(start..end)
+                            .unwrap_or_default()
                             .iter()
                             .filter_map(|feature| {
                                 feature.value.get(pool).map(|value| (feature.key, value))
@@ -524,6 +525,81 @@ mod tests {
                 .active_providers(&as_refs(&ja))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn build_table_uses_analyze_into_on_the_single_provider_fast_path() {
+        use tzlint_ast::morphology::{MorphologyBuilder, Tagset, TokenAttrs};
+        use tzlint_ast::{Node, NodeId, OptionNodeId, Span};
+        use tzlint_pdk::MorphologyError;
+
+        struct IntoOnlyProvider;
+        impl MorphologyProvider for IntoOnlyProvider {
+            fn lang(&self) -> Lang {
+                Lang::JA
+            }
+            fn analyze(
+                &self,
+                _text: &str,
+                _base: u32,
+                _node: NodeId,
+            ) -> Result<MorphologyV1, MorphologyError> {
+                Err(MorphologyError::Backend(
+                    "analyze must not be called on the fast path".into(),
+                ))
+            }
+            fn analyze_into(
+                &self,
+                _text: &str,
+                base: u32,
+                node: NodeId,
+                builder: &mut MorphologyBuilder,
+            ) -> Result<(), MorphologyError> {
+                builder.push_token(
+                    TokenAttrs {
+                        node,
+                        surface: Span::new(base, base + 1),
+                        lang: Lang::JA,
+                        tagset: Tagset::NONE,
+                        flags: 0,
+                    },
+                    None,
+                    None,
+                    &[],
+                );
+                Ok(())
+            }
+        }
+
+        let mut reg = MorphologyRegistry::new();
+        reg.insert(Box::new(IntoOnlyProvider), DictId::from_pin([1; 32]));
+        let rule_boxes = [morph_rule("ja", Lang::JA)];
+        let rules = as_refs(&rule_boxes);
+        let ast = tzlint_ast::Ast {
+            nodes: vec![
+                Node {
+                    kind: NodeKind::ROOT,
+                    span: Span::new(0, 1),
+                    parent: NodeId(0),
+                    first_child: OptionNodeId::some(NodeId(1)),
+                    next_sibling: OptionNodeId::NONE,
+                },
+                Node {
+                    kind: NodeKind::TEXT,
+                    span: Span::new(0, 1),
+                    parent: NodeId(0),
+                    first_child: OptionNodeId::NONE,
+                    next_sibling: OptionNodeId::NONE,
+                },
+            ],
+            text: "x".to_string(),
+            root: NodeId(0),
+        };
+        let bytes = tzlint_ast::to_archive(&ast).unwrap();
+        let archived = tzlint_ast::access(&bytes).unwrap();
+        let table = reg.build_table(archived, &rules).unwrap().unwrap();
+        assert_eq!(table.tokens.len(), 1);
+        assert_eq!(table.tokens[0].node, NodeId(1));
     }
 
     #[test]

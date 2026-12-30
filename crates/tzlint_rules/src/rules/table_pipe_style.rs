@@ -11,7 +11,7 @@ use serde_json::Value;
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::{nodes_of_kind, strip_container_prefix};
+use crate::md_util::{nodes_of_kind_cx, strip_container_prefix};
 
 /// The rule id.
 pub const ID: &str = "table-pipe-style";
@@ -57,7 +57,7 @@ fn trailing_pipe_is_escaped(trimmed: &str) -> bool {
     }
     let mut count = 0usize;
     let mut i = trimmed.len() - 1;
-    while i > 0 && bytes[i - 1] == b'\\' {
+    while i > 0 && bytes.get(i - 1) == Some(&b'\\') {
         count += 1;
         i -= 1;
     }
@@ -84,7 +84,7 @@ impl Rule for TablePipeStyle {
         let mut style = self.style.clone();
         let mut expected = expected_pipes(&style);
 
-        for table in nodes_of_kind(root, NodeKind::TABLE) {
+        for table in nodes_of_kind_cx(root, NodeKind::TABLE, cx) {
             let table_text = table.text();
             let table_start = table.span().start as usize;
             let mut line_offset = 0usize;

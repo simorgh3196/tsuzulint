@@ -3,7 +3,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::heading_level;
+use crate::md_util::{heading_level, nodes_of_kind_cx};
 
 /// The rule id.
 pub const ID: &str = "single-h1";
@@ -40,30 +40,14 @@ impl Rule for SingleH1 {
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let mut h1_count = 0;
-        let mut visited = vec![false; cx.ast().len()];
-        if let Some(slot) = visited.get_mut(root.id().0 as usize) {
-            *slot = true;
-        }
-        let mut stack = vec![root];
-
-        while let Some(node) = stack.pop() {
-            if node.kind() == NodeKind::HEADING && Self::is_h1(node.text()) {
+        for node in nodes_of_kind_cx(root, NodeKind::HEADING, cx) {
+            if Self::is_h1(node.text()) {
                 h1_count += 1;
                 if h1_count > 1 {
                     cx.report(
                         node.span(),
                         "Multiple top-level headings (H1) found in document.",
                     );
-                }
-            }
-
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
-                if let Some(slot) = visited.get_mut(child.id().0 as usize)
-                    && !*slot
-                {
-                    *slot = true;
-                    stack.push(child);
                 }
             }
         }

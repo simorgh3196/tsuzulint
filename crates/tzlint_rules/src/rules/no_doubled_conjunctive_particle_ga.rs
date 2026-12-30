@@ -12,11 +12,10 @@ use tzlint_ast::NodeKind;
 use tzlint_ast::morphology::{ArchivedMorphologyV1, ArchivedToken, FeatureKey, Lang};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::util::{MORPHOLOGY_SENTENCE_TERMINATORS, SentenceCursor};
+
 /// The rule id.
 pub const ID: &str = "no-doubled-conjunctive-particle-ga";
-
-/// Sentence terminators that reset the per-sentence count.
-const TERMINATORS: [char; 7] = ['。', '．', '.', '！', '？', '!', '?'];
 
 /// Flags the conjunctive「が」repeated within one sentence.
 pub struct NoDoubledConjunctiveParticleGa {
@@ -57,17 +56,14 @@ impl Rule for NoDoubledConjunctiveParticleGa {
         let text = node.text();
 
         let mut tokens: Vec<&ArchivedToken> = cx.tokens_of(node.id()).collect();
-        tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        if !tokens.is_sorted_by_key(|t| (t.surface().start, t.surface().end)) {
+            tokens.sort_by_key(|t| (t.surface().start, t.surface().end));
+        }
 
-        // The sentence index of a byte offset = the number of terminators before it in the block.
-        let sentence_idx = |start: u32| -> usize {
-            let upto = start.saturating_sub(base) as usize;
-            text.get(..upto)
-                .unwrap_or("")
-                .chars()
-                .filter(|c| TERMINATORS.contains(c))
-                .count()
-        };
+        // Single linear sweep: the sentence index of a byte offset is the number of terminators
+        // before it in the block.
+        let mut cursor =
+            SentenceCursor::with_terminators(text, base, &MORPHOLOGY_SENTENCE_TERMINATORS);
 
         // Walk source-ordered tokens; per sentence, the first conjunctive が is allowed and every
         // later one is reported.
@@ -77,7 +73,7 @@ impl Rule for NoDoubledConjunctiveParticleGa {
             if !is_conjunctive_ga(tok, table, ast) {
                 continue;
             }
-            let idx = sentence_idx(tok.surface().start);
+            let idx = cursor.sentence_of(tok.surface().start);
             if current_sentence != Some(idx) {
                 current_sentence = Some(idx);
                 seen_in_sentence = 0;
@@ -265,6 +261,29 @@ mod tests {
         assert_eq!(diags.len(), 2, "{diags:?}");
         assert_eq!((diags[0].span.start, diags[0].span.end), (9, 12));
         assert_eq!((diags[1].span.start, diags[1].span.end), (15, 18));
+    }
+
+    #[test]
+    fn decimal_dot_does_not_split_a_sentence() {
+        // 版 1.0 が公開されたが、不具合がある。 — `1.0` must not split the sentence, so both
+        // conjunctive が stay in sentence 0 and the second is flagged.
+        let src = "版 1.0 が公開されたが、不具合がある。";
+        let mut ga_positions = src.match_indices('が').map(|(i, _)| i as u32);
+        let first = ga_positions.next().unwrap();
+        let second = ga_positions.next().unwrap();
+        let diags =
+            diagnose_with_morphology(&NoDoubledConjunctiveParticleGa::new(), src, |p, b| {
+                word(b, p, 0, first); // 版 1.0
+                conj_ga(b, p, first, first + 3); // が (1st)
+                word(b, p, first + 3, second);
+                conj_ga(b, p, second, second + 3); // が (2nd) -> flagged
+                word(b, p, second + 3, src.len() as u32);
+            });
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(
+            (diags[0].span.start, diags[0].span.end),
+            (second, second + 3)
+        );
     }
 
     #[test]

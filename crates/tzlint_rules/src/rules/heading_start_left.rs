@@ -3,7 +3,7 @@
 use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-use crate::md_util::nodes_of_kind;
+use crate::md_util::nodes_of_kind_cx;
 
 /// The rule id.
 pub const ID: &str = "heading-start-left";
@@ -35,7 +35,7 @@ impl Rule for HeadingStartLeft {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        for heading in nodes_of_kind(root, NodeKind::HEADING) {
+        for heading in nodes_of_kind_cx(root, NodeKind::HEADING, cx) {
             let text = heading.text();
             let content_line = text.lines().next().unwrap_or("");
             if content_line.starts_with([' ', '\t']) {

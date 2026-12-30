@@ -1,0 +1,77 @@
+{
+  "name": "tzlint",
+  "displayName": "TsuzuLint",
+  "description": "CLI-backed VSCode extension for TsuzuLint — a fast natural-language linter for CJK.",
+  "version": "0.1.0",
+  "publisher": "simorgh3196",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:markdown"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "TsuzuLint",
+      "properties": {
+        "tzlint.binaryPath": {
+          "type": "string",
+          "default": "tzlint",
+          "description": "Path to the tzlint executable. A bare name is resolved via PATH."
+        },
+        "tzlint.configPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to a tzlint configuration file. When empty, tzlint discovers a config by walking up from the document directory."
+        },
+        "tzlint.runOnChange": {
+          "type": "boolean",
+          "default": true,
+          "description": "Lint the document after edits (debounced)."
+        },
+        "tzlint.runOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Lint the document when it is saved."
+        },
+        "tzlint.debounceMs": {
+          "type": "number",
+          "default": 500,
+          "minimum": 0,
+          "description": "Delay in milliseconds before linting after an edit."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "tzlint.lint",
+        "title": "TsuzuLint: Lint Document"
+      },
+      {
+        "command": "tzlint.fix",
+        "title": "TsuzuLint: Fix Document"
+      },
+      {
+        "command": "tzlint.fixAll",
+        "title": "TsuzuLint: Fix All Issues"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && tsc -p tsconfig.test.json && node --test dist-test/protocol.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.4.0"
+  }
+}

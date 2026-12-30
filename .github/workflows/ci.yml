@@ -62,23 +62,34 @@ jobs:
           targets: wasm32-unknown-unknown, wasm32-wasip1
       - uses: Swatinem/rust-cache@v2
       # The morphology seam must stay wasm-clean with NO tokenizer backend: the frozen model
-      # (`tzlint_ast`), the injected-provider trait (`tzlint_pdk`), and the engine + provider
-      # registry + cache fingerprint (`tzlint_core`) are dictionary-free by default — embedders
-      # inject providers Host-style. Build all three wasm-facing crates for both wasm targets.
-      - run: cargo build -p tzlint_ast -p tzlint_pdk -p tzlint_core --target wasm32-unknown-unknown
+      # (`tzlint_ast`), the injected-provider trait (`tzlint_pdk`), the plugin ABI (`tzlint_abi`),
+      # the engine + provider registry + cache fingerprint (`tzlint_core`), and the built-in rules
+      # (`tzlint_rules`) are dictionary-free by default — embedders inject providers Host-style.
+      # Build the full wasm-facing set for `wasm32-unknown-unknown` and the core three for WASI.
+      - run: cargo build -p tzlint_ast -p tzlint_pdk -p tzlint_abi -p tzlint_core -p tzlint_rules --target wasm32-unknown-unknown
       - run: cargo build -p tzlint_ast -p tzlint_pdk -p tzlint_core --target wasm32-wasip1
       # Seam-purity tripwire (replaces the backend crate's former `#![cfg(not(wasm32))]` gate). The
       # lindera backend is now target-agnostic — it compiles for wasm so the M2k browser provider
       # can reuse it — so a successful seam build no longer proves lindera is absent. Assert it via
-      # the dependency tree instead: lindera must NOT be reachable from any seam crate on wasm. If a
-      # seam crate ever gains a path to lindera (a stray dependency edge), this fails loudly.
-      - name: morphology seam stays lindera-free on wasm
+      # the dependency tree instead: the wasm-facing seam crates must NOT be able to reach the
+      # tokenizer (`lindera`), a network client (`ureq`/`reqwest`), or an async runtime (`tokio`)
+      # on either the wasm32 or native normal dependency graph. If a seam crate ever gains a path to
+      # one of those (a stray dependency edge), this fails loudly.
+      - name: capability seam stays free of tokenizer, network, and async runtime
         run: |
-          for c in tzlint_ast tzlint_pdk tzlint_core; do
-            if cargo tree -p "$c" --target wasm32-unknown-unknown -e normal -f '{p}' | grep -qi lindera; then
-              echo "lindera is reachable from $c on wasm32 — the morphology seam must stay lindera-free"
-              exit 1
-            fi
+          for c in tzlint_ast tzlint_pdk tzlint_abi tzlint_core tzlint_rules; do
+            for target in wasm32-unknown-unknown native; do
+              if [ "$target" = native ]; then
+                tree=$(cargo tree -p "$c" -e normal -f '{p}')
+              else
+                tree=$(cargo tree -p "$c" --target "$target" -e normal -f '{p}')
+              fi
+              if printf '%s\n' "$tree" | grep -qiE 'lindera|ureq|reqwest|tokio'; then
+                echo "banned capability dependency reachable from $c ($target) — the seam must stay free of tokenizer, network, and async runtime"
+                printf '%s\n' "$tree" | grep -iE 'lindera|ureq|reqwest|tokio'
+                exit 1
+              fi
+            done
           done
       # The wasm bindings crate (M2k): build BOTH artifacts the embedder chooses between — lean
       # (default, tokenizer-free, tiny) and full (`--features morphology`, the morphology backend
@@ -125,6 +136,14 @@ jobs:
         run: |
           ! git grep -nE 'std::fs::(read|write|create_dir)' -- 'crates/*/src/**.rs' \
             ':!crates/tzlint_core/src/io*' || (echo "raw fs outside io module"; exit 1)
+      # The remaining filesystem boundary stays inside `tzlint_core::io` too. Clippy's
+      # disallowed-methods catches direct paths, but this grep guard also catches the underlying
+      # constructors/APIs (`File::open`/`create`, `OpenOptions`, `DirBuilder`, metadata/rename/
+      # copy/canonicalize) that could bypass the atomic-write and TOCTOU-safe read helpers.
+      - name: reject raw file constructors and fs metadata/rename/copy APIs outside io
+        run: |
+          ! git grep -nE 'File::(open|create)|OpenOptions|DirBuilder|std::fs::(metadata|symlink_metadata|rename|copy|canonicalize)' -- 'crates/*/src/**.rs' \
+            ':!crates/tzlint_core/src/io*' || (echo "raw fs outside io module"; exit 1)
       # Network egress has a single boundary too: the dictionary fetch goes through
       # `Host::fetch`, implemented only in the CLI's `host.rs` with `ureq`. Keep the HTTP client
       # out of every other module (and out of `tzlint_core`, which must stay network-free / wasm).
@@ -132,6 +151,13 @@ jobs:
         run: |
           ! git grep -nE '\bureq\b' -- 'crates/*/src/**.rs' \
             ':!crates/tzlint_cli/src/host.rs' || (echo "network egress (ureq) must go through CliHost::fetch in host.rs"; exit 1)
+      # Capability boundary: no raw sockets or subprocess spawning in crate sources.
+      # `std::net::IpAddr`/`Ipv4Addr`/`Ipv6Addr` (the SSRF guard in `tzlint_core::net`) and
+      # `std::process::ExitCode`/`id()` remain allowed; only socket and Command APIs are banned.
+      - name: reject raw sockets and subprocess spawning
+        run: |
+          ! git grep -nE 'std::net::(TcpStream|UdpSocket)|std::process::Command' -- 'crates/*/src/**.rs' \
+            || (echo "raw sockets or subprocesses are not allowed in crate sources"; exit 1)
       # The lindera tokenizer backend must stay confined to the dedicated backend crate(s) and out
       # of the morphology SEAM (`tzlint_ast`/`tzlint_pdk`/`tzlint_core`). It lives in
       # `tzlint_morphology_native`; every consumer (the CLI, the wasm `morphology` build) depends on THAT

@@ -12,9 +12,9 @@ use tzlint_ast::NodeKind;
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
 use crate::md_util::{
-    LineMap, collect_definitions, definition_destination, encode_uri_component,
-    github_heading_fragment, html_tags, is_line_fragment, nodes_in_document_order, nodes_of_kind,
-    parse_inline_link, parse_reference,
+    LineMap, collect_definitions_cx, definition_destination, encode_uri_component,
+    github_heading_fragment, html_tags, is_line_fragment, nodes_in_document_order,
+    nodes_of_kind_cx, parse_inline_link, parse_reference,
 };
 
 /// The rule id.
@@ -69,50 +69,50 @@ fn find_attr(attrs: &str, name: &str) -> Option<String> {
     let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
     let mut quote: Option<u8> = None;
     let mut i = 0usize;
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         match quote {
-            Some(q) if bytes[i] == q => {
+            Some(q) if byte == q => {
                 quote = None;
                 i += 1;
             }
             Some(_) => i += 1,
-            None if bytes[i] == b'"' || bytes[i] == b'\'' => {
-                quote = Some(bytes[i]);
+            None if byte == b'"' || byte == b'\'' => {
+                quote = Some(byte);
                 i += 1;
             }
             None => {
-                let preceded_by_ws = i == 0 || is_ws(bytes[i - 1]);
+                let preceded_by_ws = i == 0 || bytes.get(i - 1).is_some_and(|&prev| is_ws(prev));
                 if preceded_by_ws
-                    && bytes.len() - i >= name.len()
-                    && bytes[i..i + name.len()].eq_ignore_ascii_case(name.as_bytes())
+                    && bytes
+                        .get(i..i + name.len())
+                        .is_some_and(|slice| slice.eq_ignore_ascii_case(name.as_bytes()))
                 {
                     let mut j = i + name.len();
-                    while j < bytes.len() && is_ws(bytes[j]) {
+                    while bytes.get(j).is_some_and(|&b| is_ws(b)) {
                         j += 1;
                     }
                     if bytes.get(j) == Some(&b'=') {
                         j += 1;
-                        while j < bytes.len() && is_ws(bytes[j]) {
+                        while bytes.get(j).is_some_and(|&b| is_ws(b)) {
                             j += 1;
                         }
-                        if j >= bytes.len() {
+                        let Some(&quote_byte) = bytes.get(j) else {
                             return Some(String::new());
-                        }
-                        if bytes[j] == b'"' || bytes[j] == b'\'' {
-                            let q = bytes[j];
+                        };
+                        if quote_byte == b'"' || quote_byte == b'\'' {
                             let value_start = j + 1;
                             let mut k = value_start;
-                            while k < bytes.len() && bytes[k] != q {
+                            while k < bytes.len() && bytes.get(k) != Some(&quote_byte) {
                                 k += 1;
                             }
-                            return Some(attrs[value_start..k].to_string());
+                            return Some(attrs.get(value_start..k).unwrap_or("").to_string());
                         }
                         let value_start = j;
                         let mut k = value_start;
-                        while k < bytes.len() && !is_ws(bytes[k]) && bytes[k] != b'>' {
+                        while bytes.get(k).is_some_and(|&b| !is_ws(b) && b != b'>') {
                             k += 1;
                         }
-                        return Some(attrs[value_start..k].to_string());
+                        return Some(attrs.get(value_start..k).unwrap_or("").to_string());
                     }
                 }
                 i += 1;
@@ -144,19 +144,19 @@ fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'%'
             && i + 2 < bytes.len()
             && let (Some(h), Some(l)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
+                bytes.get(i + 1).and_then(|&b| (b as char).to_digit(16)),
+                bytes.get(i + 2).and_then(|&b| (b as char).to_digit(16)),
             )
         {
             out.push((h * 16 + l) as u8);
             i += 3;
             continue;
         }
-        out.push(bytes[i]);
+        out.push(byte);
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -169,8 +169,12 @@ fn html_anchor_fragments(text: &str) -> Vec<String> {
         if close {
             continue;
         }
-        let tag = &text[start..end];
-        let attrs = &tag[name.len() + 1..];
+        let Some(tag) = text.get(start..end) else {
+            continue;
+        };
+        let Some(attrs) = tag.get(name.len() + 1..) else {
+            continue;
+        };
         if let Some(value) = find_attr(attrs, "id")
             && !value.is_empty()
         {
@@ -190,9 +194,11 @@ fn html_anchor_fragments(text: &str) -> Vec<String> {
 fn custom_anchors(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
-    while let Some(rel) = text[pos..].find('{') {
+    while let Some(rel) = text.get(pos..).and_then(|tail| tail.find('{')) {
         let start = pos + rel;
-        let rest = &text[start + 1..];
+        let Some(rest) = text.get(start + 1..) else {
+            break;
+        };
         let Some(body) = rest.strip_prefix('#') else {
             pos = start + 1;
             continue;
@@ -203,8 +209,9 @@ fn custom_anchors(text: &str) -> Vec<String> {
             pos = start + 1;
             continue;
         }
-        let consumed = body.len() - body[name.len()..].len();
-        if body[name.len()..].starts_with('}') {
+        let after_name = body.get(name.len()..).unwrap_or("");
+        let consumed = body.len() - after_name.len();
+        if after_name.starts_with('}') {
             out.push(format!("#{name}"));
             pos = start + 1 + consumed + 1;
         } else {
@@ -220,9 +227,8 @@ impl Rule for LinkFragments {
     }
 
     fn check<'ast>(&self, root: NodeRef<'ast>, cx: &mut Context<'ast>) {
-        let text = root.text();
-        let map = LineMap::new(text);
-        let definitions = collect_definitions(root, &map);
+        let map = LineMap::from_context(root, cx);
+        let definitions = collect_definitions_cx(root, &map, cx);
 
         // Registered fragments (keys), in registration order for the case-insensitive lookup.
         // `used` holds every registered key so generated slugs can avoid collisions with
@@ -231,7 +237,7 @@ impl Rule for LinkFragments {
         let mut used: std::collections::HashSet<String> = keys.iter().cloned().collect();
 
         // Heading fragments (GitHub slug, with `-n` suffixes for duplicates).
-        for heading in nodes_of_kind(root, NodeKind::HEADING) {
+        for heading in nodes_of_kind_cx(root, NodeKind::HEADING, cx) {
             let fragment = format!(
                 "#{}",
                 github_heading_fragment(&heading_display_text(heading))
@@ -250,7 +256,7 @@ impl Rule for LinkFragments {
             }
         }
         // HTML id/name anchors.
-        for html in nodes_of_kind(root, NodeKind::HTML) {
+        for html in nodes_of_kind_cx(root, NodeKind::HTML, cx) {
             for anchor in html_anchor_fragments(html.text()) {
                 register_key(&mut keys, &mut used, anchor);
             }
@@ -259,12 +265,12 @@ impl Rule for LinkFragments {
         // Destinations to check: inline links, reference links (resolved via definitions)
         // and reference definitions themselves.
         let mut destinations: Vec<(tzlint_ast::Span, String)> = Vec::new();
-        for link in nodes_of_kind(root, NodeKind::LINK) {
+        for link in nodes_of_kind_cx(root, NodeKind::LINK, cx) {
             if let Some((_label, dest)) = parse_inline_link(link.text()) {
                 destinations.push((link.span(), dest));
             }
         }
-        for node in nodes_of_kind(root, NodeKind::LINK_REFERENCE) {
+        for node in nodes_of_kind_cx(root, NodeKind::LINK_REFERENCE, cx) {
             if let Some((label, _kind)) = parse_reference(node.text()) {
                 let key = crate::md_util::normalize_label(&label);
                 if let Some(dest) = definitions
@@ -276,7 +282,7 @@ impl Rule for LinkFragments {
                 }
             }
         }
-        for def in nodes_of_kind(root, NodeKind::DEFINITION) {
+        for def in nodes_of_kind_cx(root, NodeKind::DEFINITION, cx) {
             if let Some(dest) = definition_destination(def.text()) {
                 destinations.push((def.span(), dest));
             }

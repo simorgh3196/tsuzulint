@@ -21,6 +21,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod coords;
 pub mod dict;
 pub mod engine;
 pub mod fix;
@@ -33,21 +34,23 @@ pub mod prh;
 pub mod processor;
 
 pub use cache::{
-    CacheError, CacheKey, CacheKeyInput, DocumentCache, document_cache_key, lint_cached,
+    CacheError, CacheKey, CacheKeyInput, DocumentCache, cache_key_with_fingerprint,
+    config_fingerprint, document_cache_key, lint_cached,
 };
 pub use config::{
     CONFIG_SCHEMA, ColumnConfig, Config, ConfigError, ConfigFormat, DictSource, DiscoveredConfig,
     FormatConfig, MorphologyConfig, Preset, RuleSetting, ShadowedCandidate, discover, resolve,
 };
+pub use coords::{FileOffset, LocalSpan};
 pub use dict::container::{ContainerError, DictContainer, Member};
 pub use dict::{
     DictError, decompress_dictionary, provision_dictionary, provision_dictionary_from_url,
 };
-pub use engine::Engine;
-pub use fix::{FixPass, MAX_FIX_PASSES, apply_fixes, fix};
+pub use engine::{Engine, EnginePlan, EngineScratch};
+pub use fix::{FixPass, MAX_FIX_PASSES, apply_fixes, fix, try_fix};
 pub use io::{DirEntry, EntryKind, Host, IoError};
 pub use morphology::{DictId, MorphologyRegistry};
-pub use net::{UrlPolicyError, validate_dictionary_url};
+pub use net::{UrlPolicyError, is_blocked_ip, validate_dictionary_url};
 pub use parse::{ParseError, parse};
 pub use position::LineIndex;
 pub use prh::{PrhDictionary, PrhError, PrhPattern, PrhRule, parse_prh};
