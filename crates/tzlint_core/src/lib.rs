@@ -24,6 +24,7 @@ pub mod config;
 pub mod coords;
 pub mod dict;
 pub mod engine;
+pub mod filter;
 pub mod fix;
 pub mod io;
 pub mod morphology;
@@ -40,8 +41,8 @@ pub use cache::{
 };
 pub use config::{
     CONFIG_SCHEMA, ColumnConfig, Config, ConfigError, ConfigFormat, DictSource, DiscoveredConfig,
-    FormatConfig, MorphologyConfig, PluginConfig, Preset, RuleSetting, ShadowedCandidate, discover,
-    resolve,
+    FilterConfig, FilterNodeType, FormatConfig, MorphologyConfig, PluginConfig, Preset,
+    RuleSetting, ShadowedCandidate, discover, resolve,
 };
 pub use coords::{FileOffset, LocalSpan};
 pub use dict::container::{ContainerError, DictContainer, Member};
@@ -49,6 +50,7 @@ pub use dict::{
     DictError, decompress_dictionary, provision_dictionary, provision_dictionary_from_url,
 };
 pub use engine::{Engine, EnginePlan, EngineScratch};
+pub use filter::apply_filters;
 pub use fix::{FixPass, MAX_FIX_PASSES, apply_fixes, fix, try_fix};
 pub use io::{DirEntry, EntryKind, Host, IoError};
 pub use morphology::{DictId, MorphologyRegistry};

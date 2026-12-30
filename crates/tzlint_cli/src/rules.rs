@@ -123,7 +123,8 @@ fn scope_to_language(rules: Vec<Box<dyn Rule>>, lang: Option<Lang>) -> Vec<Box<d
 #[must_use]
 pub fn region_rules_for(config: &Config, ext: Option<&str>) -> RegionRules {
     let lang = config.document_lang();
-    let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang));
+    let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang))
+        .with_filters(config.filters.clone());
     if let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) {
         for col in &fmt.columns {
             // base ⊕ column overlay (column wins, aliases canonicalized per layer).
@@ -163,7 +164,8 @@ pub fn region_rules_for_with_plugins(
     let lang = config.document_lang();
     let base_plugins = plugins.rules_for_settings(&config.rules, lang)?;
     let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang))
-        .with_plugins(base_plugins);
+        .with_plugins(base_plugins)
+        .with_filters(config.filters.clone());
     if let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) {
         for col in &fmt.columns {
             let merged = merge_rule_settings(&config.rules, &col.rules);

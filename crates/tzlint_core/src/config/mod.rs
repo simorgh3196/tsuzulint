@@ -27,6 +27,7 @@ mod schema;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use tzlint_ast::NodeKind;
 use tzlint_ast::morphology::Lang;
 use tzlint_pdk::RuleId;
 
@@ -69,6 +70,10 @@ pub struct Config {
     /// Configured WebAssembly lint plugins (`.wasm` modules). Empty by default, keeping the
     /// document cache key byte-identical to a plugin-free run.
     pub plugins: Vec<PluginConfig>,
+    /// Diagnostic filtering: inline comment directives, AST node-kind suppression, and an
+    /// allowlist of literal or `/source/flags` regex spans. Defaults keep comment filtering on
+    /// with no node-type or allowlist suppressions.
+    pub filters: FilterConfig,
 }
 
 impl Default for Config {
@@ -81,7 +86,57 @@ impl Default for Config {
             formats: BTreeMap::new(),
             morphology: None,
             plugins: Vec::new(),
+            filters: FilterConfig::default(),
         }
+    }
+}
+
+/// The AST node kind alias accepted by [`FilterConfig::node_types`].
+pub type FilterNodeType = NodeKind;
+
+/// Diagnostic filtering settings (the config `filters` section).
+///
+/// ```jsonc
+/// {
+///   "filters": {
+///     "comments": true,
+///     "node-types": ["blockquote", "code", "link"],
+///     "allowlist": ["固有表現", "/https?:\\/\\/\\S+/"]
+///   }
+/// }
+/// ```
+///
+/// `comments` controls inline HTML comment directives (`tzlint-disable` / `textlint-disable`
+/// and their `-line` / `-next-line` variants). `node_types` suppresses diagnostics contained in
+/// an AST node of the given kind. `allowlist` suppresses diagnostics overlapping a literal
+/// substring or a `/source/flags` regular expression match in the document text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterConfig {
+    /// Whether inline HTML comment directives suppress diagnostics. Default: `true`.
+    pub comments: bool,
+    /// AST node kinds whose spans suppress diagnostics (e.g. `blockquote`, `code`, `link`).
+    pub node_types: Vec<NodeKind>,
+    /// Literal strings or `/source/flags` regexes whose matched spans suppress diagnostics.
+    pub allowlist: Vec<String>,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        Self {
+            comments: true,
+            node_types: Vec::new(),
+            allowlist: Vec::new(),
+        }
+    }
+}
+
+impl FilterConfig {
+    /// Whether this is the default filter configuration (comments enabled, no node-type or
+    /// allowlist entries). Used to keep the cache fingerprint byte-identical when no filters are
+    /// configured.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.comments && self.node_types.is_empty() && self.allowlist.is_empty()
     }
 }
 
@@ -202,6 +257,8 @@ pub enum ConfigError {
     EmptyPluginPath,
     /// A `plugins` entry's `pin` is not 64 hexadecimal characters.
     InvalidPluginPin(String),
+    /// A `filters.node-types` entry is not a recognized AST node kind name.
+    UnknownFilterNodeType(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -261,6 +318,9 @@ impl fmt::Display for ConfigError {
                     f,
                     "`plugins.pin` must be 64 hexadecimal characters: `{pin}`"
                 )
+            }
+            ConfigError::UnknownFilterNodeType(name) => {
+                write!(f, "unknown `filters.node-types` entry `{name}`")
             }
         }
     }

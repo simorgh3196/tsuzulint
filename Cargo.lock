@@ -2339,9 +2339,11 @@ name = "tzlint_core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "fancy-regex",
  "jsonschema",
  "markdown",
  "proptest",
+ "regex",
  "ruzstd",
  "serde",
  "serde_json",

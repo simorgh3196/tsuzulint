@@ -173,6 +173,8 @@ pub fn resolve(preset: Option<Preset>, user: Config) -> Config {
         morphology: user.morphology,
         // Plugins are likewise the user's own setting; presets never supply them.
         plugins: user.plugins,
+        // Diagnostic filters are likewise the user's own setting; presets never supply them.
+        filters: user.filters,
     }
 }
 
@@ -455,5 +457,26 @@ mod tests {
         };
         assert!(!resolve(Some(Preset::JaSpacing), user).default_rules);
         assert!(resolve(Some(Preset::JaBasic), Config::default()).default_rules);
+    }
+}
+
+#[cfg(test)]
+mod filter_preset_tests {
+    use super::*;
+    use crate::config::FilterConfig;
+    use tzlint_ast::NodeKind;
+
+    #[test]
+    fn resolve_preserves_user_filters() {
+        let filters = FilterConfig {
+            comments: false,
+            node_types: vec![NodeKind::CODE],
+            allowlist: vec!["foo".into()],
+        };
+        let user = Config {
+            filters: filters.clone(),
+            ..Default::default()
+        };
+        assert_eq!(resolve(Some(Preset::JaBasic), user).filters, filters);
     }
 }

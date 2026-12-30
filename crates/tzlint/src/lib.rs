@@ -319,7 +319,9 @@ impl Linter {
             .filter(|rule| rule.meta().applies_to(lang))
             .collect();
         let plugins = resolve_plugins(&self.config.rules, lang, &self.plugins);
-        RegionRules::base_only(rules).with_plugins(plugins)
+        RegionRules::base_only(rules)
+            .with_plugins(plugins)
+            .with_filters(self.config.filters.clone())
     }
 
     #[cfg(feature = "morphology")]
@@ -1019,5 +1021,62 @@ mod tests {
             .register_dictionary("ja", b"not a real dictionary", &"0".repeat(64))
             .unwrap_err();
         assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn facade_applies_filters_to_lint_and_fix() {
+        let config_json = r#"{
+            "default-rules": false,
+            "language": "ja",
+            "rules": { "ja-no-space-between-full-width": true },
+            "filters": {
+                "comments": true,
+                "node-types": ["blockquote"],
+                "allowlist": ["SKIPこれは "]
+            }
+        }"#;
+        let linter = Linter::from_config_json(config_json).unwrap();
+        let line = "これは ダメです。";
+        let source = format!(
+            "# 見出し\n\n{line}\n\n> {line}\n\n<!-- tzlint-disable-next-line ja-no-space-between-full-width -->\n{line}\n\nSKIP{line}\n\n{line}\n"
+        );
+        let diagnostics = linter.lint_text(&source).unwrap();
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.rule_id.as_str() == "ja-no-space-between-full-width")
+        );
+
+        let fixed = linter.fix_text(&source).unwrap();
+        let expected = format!(
+            "# 見出し\n\nこれはダメです。\n\n> {line}\n\n<!-- tzlint-disable-next-line ja-no-space-between-full-width -->\n{line}\n\nSKIP{line}\n\nこれはダメです。\n"
+        );
+        assert_eq!(fixed, expected);
+
+        // Disabling comment filtering lets the disable-next-line diagnostic and fix through.
+        let unfiltered = Linter::from_config_json(
+            &config_json.replace("\"comments\": true", "\"comments\": false"),
+        )
+        .unwrap();
+        assert_eq!(unfiltered.lint_text(&source).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn facade_filtered_document_does_not_fix_suppressed_span() {
+        let linter = Linter::from_config_json(
+            r#"{
+                "default-rules": false,
+                "language": "ja",
+                "rules": { "ja-no-space-between-full-width": true },
+                "filters": { "comments": false, "allowlist": ["これは "] }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(linter.lint_text("これは ダメです。\n").unwrap(), vec![]);
+        assert_eq!(
+            linter.fix_text("これは ダメです。\n").unwrap(),
+            "これは ダメです。\n"
+        );
     }
 }

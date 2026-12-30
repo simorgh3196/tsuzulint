@@ -12,9 +12,10 @@ use std::fmt;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
+use tzlint_ast::NodeKind;
 use tzlint_pdk::{RuleId, Severity};
 
-use super::{Config, ConfigError, DictSource, MorphologyConfig, PluginConfig};
+use super::{Config, ConfigError, DictSource, FilterConfig, MorphologyConfig, PluginConfig};
 
 /// The on-disk config shape. Kebab-case keys, no unknown keys.
 #[derive(Debug, Deserialize)]
@@ -51,6 +52,89 @@ pub(super) struct RawConfig {
     /// `{ path, pin? }`. Resolved + validated into [`Config::plugins`](super::Config::plugins).
     #[serde(default)]
     plugins: Vec<RawPlugin>,
+    /// Diagnostic filtering settings. Absent (the default) enables comment directives with no
+    /// node-type or allowlist suppression. Resolved + validated into
+    /// [`Config::filters`](super::Config::filters).
+    #[serde(default)]
+    filters: RawFilters,
+}
+
+/// The on-disk shape of the `filters` section.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawFilters {
+    /// Whether inline HTML comment directives suppress diagnostics. Defaults to `true`.
+    #[serde(default = "default_comments_filter")]
+    comments: bool,
+    /// AST node kinds (canonical kebab-case or common textlint PascalCase aliases) whose spans
+    /// suppress diagnostics.
+    #[serde(default)]
+    node_types: Vec<String>,
+    /// Literal strings or `/source/flags` regexes whose matched spans suppress diagnostics.
+    #[serde(default)]
+    allowlist: Vec<String>,
+}
+
+impl Default for RawFilters {
+    fn default() -> Self {
+        Self {
+            comments: true,
+            node_types: Vec::new(),
+            allowlist: Vec::new(),
+        }
+    }
+}
+
+fn default_comments_filter() -> bool {
+    true
+}
+
+impl RawFilters {
+    /// Resolve and validate the raw filter settings into a [`FilterConfig`].
+    fn resolve(self) -> Result<FilterConfig, ConfigError> {
+        let node_types = self
+            .node_types
+            .iter()
+            .map(|name| {
+                resolve_filter_node_type(name)
+                    .ok_or_else(|| ConfigError::UnknownFilterNodeType(name.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(FilterConfig {
+            comments: self.comments,
+            node_types,
+            allowlist: self.allowlist,
+        })
+    }
+}
+
+/// Resolve one `filters.node-types` spelling to its frozen AST node kind.
+///
+/// Accepts the canonical kebab-case names plus the standard textlint PascalCase aliases listed in
+/// the published schema. An unrecognized spelling is rejected at config parse time.
+fn resolve_filter_node_type(name: &str) -> Option<NodeKind> {
+    Some(match name {
+        "blockquote" | "BlockQuote" => NodeKind::BLOCKQUOTE,
+        "code" | "code-block" | "CodeBlock" => NodeKind::CODE,
+        "inline-code" | "Code" => NodeKind::INLINE_CODE,
+        "link" | "Link" => NodeKind::LINK,
+        "link-reference" => NodeKind::LINK_REFERENCE,
+        "heading" | "Header" => NodeKind::HEADING,
+        "html" | "Html" => NodeKind::HTML,
+        "table" => NodeKind::TABLE,
+        "emphasis" | "Emphasis" => NodeKind::EMPHASIS,
+        "strong" | "Strong" => NodeKind::STRONG,
+        "list" | "List" => NodeKind::LIST,
+        "list-item" | "ListItem" => NodeKind::LIST_ITEM,
+        "image" | "Image" => NodeKind::IMAGE,
+        "yaml" => NodeKind::YAML,
+        "toml" => NodeKind::TOML,
+        "math" => NodeKind::MATH,
+        "inline-math" => NodeKind::INLINE_MATH,
+        "footnote-definition" => NodeKind::FOOTNOTE_DEFINITION,
+        "delete" => NodeKind::DELETE,
+        _ => return None,
+    })
 }
 
 /// The on-disk shape of the `morphology` section. Exactly one of `path`/`url` must be set, and
@@ -215,12 +299,14 @@ impl RawConfig {
             .into_iter()
             .map(RawPlugin::resolve)
             .collect::<Result<Vec<_>, _>>()?;
+        let filters = self.filters.resolve()?;
         let user = Config {
             language: self.language,
             message_language: self.message_language,
             default_rules: self.default_rules.unwrap_or(true),
             rules,
             plugins,
+            filters,
             ..Default::default()
         };
 
@@ -933,5 +1019,118 @@ mod formats_parsing {
         )
         .unwrap();
         assert_eq!(c.formats.get("csv").unwrap().delimiter, Some(';'));
+    }
+}
+
+#[cfg(test)]
+mod filters_parsing {
+    use crate::config::{Config, ConfigError, ConfigFormat, FilterConfig};
+    use tzlint_ast::NodeKind;
+
+    fn parse(json: &str) -> Result<Config, ConfigError> {
+        Config::parse(json, ConfigFormat::Json)
+    }
+
+    #[test]
+    fn filters_default_to_comments_on_and_empty_lists() {
+        let config = parse("{}").unwrap();
+        assert_eq!(config.filters, FilterConfig::default());
+        assert!(config.filters.comments);
+        assert!(config.filters.node_types.is_empty());
+        assert!(config.filters.allowlist.is_empty());
+        assert!(config.filters.is_default());
+
+        let explicit = parse(r#"{"filters":{}}"#).unwrap();
+        assert_eq!(explicit.filters, FilterConfig::default());
+        assert_eq!(config, explicit);
+    }
+
+    #[test]
+    fn parses_all_filter_sections_and_aliases() {
+        let config = parse(
+            r#"{
+                "filters": {
+                    "comments": false,
+                    "node-types": ["blockquote", "BlockQuote", "code", "code-block", "CodeBlock", "inline-code", "Code", "link", "Link", "link-reference", "heading", "Header", "html", "Html", "table", "emphasis", "Emphasis", "strong", "Strong", "list", "List", "list-item", "ListItem", "image", "Image", "yaml", "toml", "math", "inline-math", "footnote-definition", "delete"],
+                    "allowlist": ["固有表現", "/https?:\\/\\/\\S+/"]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(!config.filters.comments);
+        assert!(!config.filters.is_default());
+        assert_eq!(
+            config.filters.node_types,
+            vec![
+                NodeKind::BLOCKQUOTE,
+                NodeKind::BLOCKQUOTE,
+                NodeKind::CODE,
+                NodeKind::CODE,
+                NodeKind::CODE,
+                NodeKind::INLINE_CODE,
+                NodeKind::INLINE_CODE,
+                NodeKind::LINK,
+                NodeKind::LINK,
+                NodeKind::LINK_REFERENCE,
+                NodeKind::HEADING,
+                NodeKind::HEADING,
+                NodeKind::HTML,
+                NodeKind::HTML,
+                NodeKind::TABLE,
+                NodeKind::EMPHASIS,
+                NodeKind::EMPHASIS,
+                NodeKind::STRONG,
+                NodeKind::STRONG,
+                NodeKind::LIST,
+                NodeKind::LIST,
+                NodeKind::LIST_ITEM,
+                NodeKind::LIST_ITEM,
+                NodeKind::IMAGE,
+                NodeKind::IMAGE,
+                NodeKind::YAML,
+                NodeKind::TOML,
+                NodeKind::MATH,
+                NodeKind::INLINE_MATH,
+                NodeKind::FOOTNOTE_DEFINITION,
+                NodeKind::DELETE,
+            ]
+        );
+        assert_eq!(config.filters.allowlist.len(), 2);
+    }
+
+    #[test]
+    fn unknown_filter_node_type_is_rejected() {
+        let err = parse(r#"{"filters":{"node-types":["bogus"]}}"#).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::UnknownFilterNodeType(ref name) if name == "bogus"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("bogus"));
+    }
+
+    #[test]
+    fn filters_reject_unknown_keys_and_wrong_types() {
+        for json in [
+            r#"{"filters":{"comment":true}}"#,
+            r#"{"filters":{"comments":"true"}}"#,
+            r#"{"filters":{"comments":null}}"#,
+            r#"{"filters":{"node-types":"blockquote"}}"#,
+            r#"{"filters":{"node-types":[5]}}"#,
+            r#"{"filters":{"allowlist":[5]}}"#,
+            r#"{"filters":5}"#,
+        ] {
+            assert!(parse(json).is_err(), "{json} should be rejected");
+        }
+    }
+
+    #[test]
+    fn filters_are_preserved_when_resolving_a_preset() {
+        let user = parse(
+            r#"{"extends":"ja-basic","filters":{"comments":false,"node-types":["link"],"allowlist":["foo"]}}"#,
+        )
+        .unwrap();
+        assert!(!user.filters.comments);
+        assert_eq!(user.filters.node_types, vec![NodeKind::LINK]);
+        assert_eq!(user.filters.allowlist, vec!["foo"]);
     }
 }

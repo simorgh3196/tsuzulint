@@ -8,11 +8,17 @@
   "properties": {
     "language": {
       "description": "Document language tag (e.g. \"ja\"). null or absent leaves it unset.",
-      "type": ["string", "null"]
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "message-language": {
       "description": "Diagnostic-message locale, independent of the document language.",
-      "type": ["string", "null"]
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "default-rules": {
       "type": "boolean",
@@ -24,9 +30,18 @@
     "extends": {
       "description": "Preset(s) whose rule settings form a base layer under this file's own `rules` (this file wins on overlap; later array entries win over earlier). A preset id, an array of ids, or null/absent for none.",
       "oneOf": [
-        { "type": "null" },
-        { "$ref": "#/$defs/presetId" },
-        { "type": "array", "items": { "$ref": "#/$defs/presetId" } }
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/presetId"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/presetId"
+          }
+        }
       ]
     },
     "formats": {
@@ -37,20 +52,40 @@
     },
     "plugins": {
       "$ref": "#/$defs/plugins"
+    },
+    "filters": {
+      "$ref": "#/$defs/filters"
     }
   },
   "$defs": {
     "presetId": {
       "description": "A built-in preset id.",
       "type": "string",
-      "enum": ["ja-basic", "ja-technical-writing", "ja-spacing"]
+      "enum": [
+        "ja-basic",
+        "ja-technical-writing",
+        "ja-spacing"
+      ]
     },
     "morphology": {
       "description": "Optional morphology-dictionary source for morphology-dependent rules (e.g. no-doubled-joshi). The compressed container is provisioned at runtime, verified against `pin`, and decompressed in memory. Exactly one of `path`/`url` must be set.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["pin"],
-      "oneOf": [{ "required": ["path"] }, { "required": ["url"] }],
+      "required": [
+        "pin"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "path"
+          ]
+        },
+        {
+          "required": [
+            "url"
+          ]
+        }
+      ],
       "properties": {
         "path": {
           "description": "Local path to the compressed `.dict.zst` container (resolved relative to the working directory).",
@@ -68,7 +103,9 @@
         "lang": {
           "description": "The language the dictionary serves. Only \"ja\" is supported today.",
           "type": "string",
-          "enum": ["ja"]
+          "enum": [
+            "ja"
+          ]
         }
       }
     },
@@ -96,7 +133,9 @@
       "description": "A plugin entry with an optional BLAKE3 pin over the module bytes.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["path"],
+      "required": [
+        "path"
+      ],
       "properties": {
         "path": {
           "description": "A non-empty path to the plugin `.wasm` file (relative to the config directory or absolute).",
@@ -122,8 +161,12 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "csv": { "$ref": "#/$defs/format" },
-        "tsv": { "$ref": "#/$defs/format" }
+        "csv": {
+          "$ref": "#/$defs/format"
+        },
+        "tsv": {
+          "$ref": "#/$defs/format"
+        }
       }
     },
     "format": {
@@ -160,7 +203,10 @@
       "properties": {
         "parse-mode": {
           "description": "How each cell is parsed before linting. Defaults to markdown.",
-          "enum": ["markdown", "plain"]
+          "enum": [
+            "markdown",
+            "plain"
+          ]
         },
         "rules": {
           "$ref": "#/$defs/rules"
@@ -192,10 +238,77 @@
     },
     "severity": {
       "description": "Overrides the rule's default severity.",
-      "enum": ["error", "warning", "info", "hint"]
+      "enum": [
+        "error",
+        "warning",
+        "info",
+        "hint"
+      ]
     },
     "options": {
       "description": "Rule-specific options, passed through verbatim. Any JSON value is accepted."
+    },
+    "filters": {
+      "description": "Diagnostic filtering: inline HTML comment directives, AST node-kind suppression, and a literal/regex allowlist.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "comments": {
+          "description": "Whether inline HTML comment directives (tzlint-disable / textlint-disable and their -line / -next-line variants) suppress diagnostics. Defaults to true.",
+          "type": "boolean"
+        },
+        "node-types": {
+          "description": "AST node kinds whose spans suppress diagnostics contained within them.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/filterNodeType"
+          }
+        },
+        "allowlist": {
+          "description": "Literal strings or /source/flags regular expressions whose matched spans suppress overlapping diagnostics.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "filterNodeType": {
+      "description": "An AST node kind name: canonical kebab-case or a standard textlint PascalCase alias.",
+      "type": "string",
+      "enum": [
+        "blockquote",
+        "BlockQuote",
+        "code",
+        "code-block",
+        "CodeBlock",
+        "inline-code",
+        "Code",
+        "link",
+        "Link",
+        "link-reference",
+        "heading",
+        "Header",
+        "html",
+        "Html",
+        "table",
+        "emphasis",
+        "Emphasis",
+        "strong",
+        "Strong",
+        "list",
+        "List",
+        "list-item",
+        "ListItem",
+        "image",
+        "Image",
+        "yaml",
+        "toml",
+        "math",
+        "inline-math",
+        "footnote-definition",
+        "delete"
+      ]
     }
   }
 }

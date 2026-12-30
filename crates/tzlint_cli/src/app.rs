@@ -4001,4 +4001,85 @@ mod tests {
         assert!(out.contains("textDocument/publishDiagnostics"), "{out}");
         assert!(out.contains("no-hankaku-kana"), "{out}");
     }
+
+    #[test]
+    fn cli_and_lsp_match_with_diagnostic_filters() {
+        let config_json = r#"{
+            "default-rules": false,
+            "language": "ja",
+            "rules": { "ja-no-space-between-full-width": true },
+            "filters": {
+                "comments": true,
+                "node-types": ["blockquote"],
+                "allowlist": ["SKIPこれは "]
+            }
+        }"#;
+        let line = "これは ダメです。";
+        let text = format!(
+            "# 見出し\n\n{line}\n\n> {line}\n\n<!-- tzlint-disable-next-line ja-no-space-between-full-width -->\n{line}\n\nSKIP{line}\n\n{line}\n"
+        );
+        let host = MockHost::new();
+        host.put("a.md", &text);
+        host.put("c.json", config_json);
+        let mut cli = lint_cli("a.md", OutputFormat::Json);
+        cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&cli, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let cli_diags = cli_diagnostics_for_parity(&out);
+        assert_eq!(
+            cli_diags.len(),
+            2,
+            "filters should suppress 3 diagnostics: {out}"
+        );
+        assert!(
+            cli_diags
+                .iter()
+                .all(|(id, ..)| id == "ja-no-space-between-full-width")
+        );
+
+        let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
+        let mut server = tzlint_lsp::LspServer::new(config.clone(), None);
+        lsp_message(
+            &mut server,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {
+                        "textDocument": {
+                            "codeAction": {
+                                "codeActionLiteralSupport": {
+                                    "codeActionKind": {
+                                        "valueSet": ["quickfix", "source.fixAll"]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        let published = lsp_open_and_publish(&mut server, "file:///tmp/a.md", &text);
+        let lsp_diags = lsp_diagnostics_for_parity(&published);
+        assert_eq!(
+            lsp_diags, cli_diags,
+            "CLI/LSP filtered diagnostics diverged"
+        );
+
+        let fixed_by_lsp = fix_all_result(&mut server, "file:///tmp/a.md", &text);
+        let expected = tzlint_core::fix(
+            Some("md"),
+            &text,
+            &Registry::with_builtins(),
+            &processor_config_for(&config, Some("md")),
+            &region_rules_for(&config, Some("md")),
+            None,
+        );
+        assert_eq!(fixed_by_lsp, expected);
+        let expected_fixed = format!(
+            "# 見出し\n\nこれはダメです。\n\n> {line}\n\n<!-- tzlint-disable-next-line ja-no-space-between-full-width -->\n{line}\n\nSKIP{line}\n\nこれはダメです。\n"
+        );
+        assert_eq!(fixed_by_lsp, expected_fixed);
+    }
 }
