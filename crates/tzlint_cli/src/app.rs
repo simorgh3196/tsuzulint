@@ -42,6 +42,10 @@ use crate::rules::{
 /// The path label used for diagnostics linted from standard input.
 const STDIN_LABEL: &str = "<stdin>";
 
+/// Version folded into cache keys for every built-in rule, so a release that changes built-in
+/// rule behavior invalidates persisted `.tzlintcache` entries.
+const BUILTIN_RULE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Precomputed per-extension lint plan (processor config, resolved rules, and the morphology
 /// cache fingerprint for those rules computed without provisioning a dictionary).
 struct Plan {
@@ -346,7 +350,7 @@ fn lint(
                 .region_rules
                 .rule_ids()
                 .into_iter()
-                .map(|id| (id, ""))
+                .map(|id| (id, BUILTIN_RULE_VERSION))
                 .collect();
             let key = cache_key_with_fingerprint(
                 &source,
@@ -2163,8 +2167,11 @@ mod tests {
         let config = Config::parse(&config_json, ConfigFormat::Json).unwrap();
         let rr = crate::rules::region_rules_for(&config, Some("md"));
         let fp = config_fingerprint(&config).unwrap();
-        let rule_versions: Vec<(&str, &str)> =
-            rr.rule_ids().into_iter().map(|id| (id, "")).collect();
+        let rule_versions: Vec<(&str, &str)> = rr
+            .rule_ids()
+            .into_iter()
+            .map(|id| (id, BUILTIN_RULE_VERSION))
+            .collect();
         let mut reg = MorphologyRegistry::new();
         reg.insert(
             Box::new(WhitespaceProvider::new(Lang::JA)),
@@ -2180,6 +2187,16 @@ mod tests {
         c.config = Some(PathBuf::from("c.json"));
         let (status, _out, err) = run_capture(&c, &host);
         assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+    }
+
+    #[test]
+    fn cache_key_changes_when_builtin_rule_version_changes() {
+        assert!(!BUILTIN_RULE_VERSION.is_empty());
+        let config = Config::default();
+        let fp = config_fingerprint(&config).unwrap();
+        let a = cache_key_with_fingerprint("doc", "md", &fp, &[("r", "1.0.0")], &[]);
+        let b = cache_key_with_fingerprint("doc", "md", &fp, &[("r", "1.0.1")], &[]);
+        assert_ne!(a, b);
     }
 
     #[test]
