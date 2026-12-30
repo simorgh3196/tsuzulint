@@ -1,6 +1,7 @@
 # TsuzuLint workspace (binary/command name: `tzlint`; brand: TsuzuLint).
 [workspace]
 resolver = "2"
+exclude = ["crates/tzlint_plugin_host/fixtures/conformance-plugin"]
 members = [
     "crates/tzlint",
     "crates/tzlint_ast",

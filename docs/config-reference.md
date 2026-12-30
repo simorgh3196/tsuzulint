@@ -17,8 +17,8 @@
   configuration and enable alias-expansion ("billion laughs") memory-exhaustion that the
   config size cap cannot bound.
 - **Validation:** serde `deny_unknown_fields` — an unknown top-level key is an error. Accepted
-  top-level keys are: `language`, `message-language`, `rules`, `extends`, `formats`, and
-  `morphology` (see below). Keys in the dynamic `rules` map that are not built-in rule ids are not an error but
+  top-level keys are: `language`, `message-language`, `rules`, `extends`, `formats`,
+  `morphology`, and `plugins` (see below). Keys in the dynamic `rules` map that are not built-in rule ids are not an error but
   are **warned** by the CLI (`note: config references unknown rule '…'`), so a typo is surfaced
   rather than silently ignored.
 - **Activation model (opt-out):** every built-in rule is **on by default**, except the
@@ -293,6 +293,40 @@ The verified, decompressed dictionary is cached under `.tzlint/dict/` (native CL
 browser the wasm build receives the bytes via `registerDictionary(...)` and the JS host owns the
 cache. Absent a `morphology` key, morphology rules are inert and the cache key is byte-identical
 to a pre-morphology run.
+
+## `plugins` — WebAssembly lint plugins
+
+`plugins` is a list of compiled `.wasm` lint plugins loaded by the native CLI and LSP. Each
+entry is either a bare path string or an object with an optional BLAKE3 pin:
+
+```jsonc
+{
+  "plugins": [
+    "./rules/no-forbidden-word.wasm",
+    { "path": "./rules/style.wasm", "pin": "<64-hex blake3>" }
+  ],
+  "rules": {
+    "conformance/no-forbidden-word": { "severity": "error" }
+  }
+}
+```
+
+- **Paths & pin:** a relative path resolves against the config file's directory (absolute
+  paths are used as written). `pin` is an optional 64-hex-character BLAKE3 digest over the
+  `.wasm` bytes; a mismatch is an error. Module reads are capped at `MAX_PLUGIN_BYTES`
+  (32 MiB).
+- **Rule control:** a plugin's rule id (from its metadata, e.g. `example/my-rule`) is
+  configured through the top-level `rules` map: `false` disables it, `true` or an object
+  enables it, and `severity` overrides the plugin default. The native host also forwards
+  `options` as the `rule-options` JSON interface in the request directory, though the current
+  Rust PDK (`tzlint_pdk::guest`) only extracts `ast-core` and `morphology`, so plugins built
+  with `export_plugin!` do not read `options` yet. Plugin rule ids must be unique and must
+  not collide with built-in rule ids.
+- **Cache & parity:** the plugin's BLAKE3 content hash is folded into the cache key, so
+  swapping a `.wasm` module invalidates cached diagnostics. Plugins run through the same
+  shared `lint_document` / `fix` dispatch in both the CLI and LSP.
+- **Scope:** only local `.wasm` paths are supported today; remote registry fetch and trust
+  live in M6.
 
 ## Planned
 
