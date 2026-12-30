@@ -216,17 +216,9 @@ pub fn extract_components(
         .map_err(|e| MorphologyError::Backend(format!("packaging unk.bin: {e}")))?
         .to_vec();
 
-    let mut out: [Vec<u8>; container::MEMBER_COUNT] = std::array::from_fn(|_| Vec::new());
-    out[container::Member::Metadata as usize] = metadata;
-    out[container::Member::PrefixTrie as usize] = trie;
-    out[container::Member::PrefixValsIdx as usize] = vals_idx;
-    out[container::Member::PrefixVals as usize] = vals;
-    out[container::Member::PrefixWordsIdx as usize] = words_idx;
-    out[container::Member::PrefixWords as usize] = words;
-    out[container::Member::ConnectionMatrix as usize] = matrix;
-    out[container::Member::CharDef as usize] = char_def;
-    out[container::Member::Unknown as usize] = unk;
-    Ok(out)
+    Ok([
+        metadata, trie, vals_idx, vals, words_idx, words, matrix, char_def, unk,
+    ])
 }
 
 /// Re-encode lindera's parsed connection-cost grid into a "new"-format `matrix.mtx` byte blob:

@@ -42,7 +42,9 @@ impl Default for NoMultipleSpaceBlockquote {
 
 /// Whether the text at `start` begins a list item marker.
 fn is_list_marker(line: &str, start: usize) -> bool {
-    let rest = &line[start..];
+    let Some(rest) = line.get(start..) else {
+        return false;
+    };
     let mut chars = rest.chars();
     let Some(c) = chars.next() else {
         return false;
@@ -57,7 +59,9 @@ fn is_list_marker(line: &str, start: usize) -> bool {
                 count += c.len_utf8();
             } else if matches!(c, '.' | ')') {
                 // `count` points at the delimiter; the marker separator is the char after it.
-                let after = &rest[count + c.len_utf8()..];
+                let Some(after) = rest.get(count + c.len_utf8()..) else {
+                    return false;
+                };
                 return after.is_empty() || after.starts_with([' ', '\t']);
             } else {
                 return false;
@@ -92,18 +96,18 @@ impl Rule for NoMultipleSpaceBlockquote {
             let bytes = content.as_bytes();
             let mut i = 0usize;
             let mut indent = 0usize;
-            while i < bytes.len() && bytes[i] == b' ' && indent < 3 {
+            while bytes.get(i) == Some(&b' ') && indent < 3 {
                 i += 1;
                 indent += 1;
             }
-            while i < bytes.len() && bytes[i] == b'>' {
+            while bytes.get(i) == Some(&b'>') {
                 i += 1;
-                if i < bytes.len() && bytes[i] == b' ' {
+                if bytes.get(i) == Some(&b' ') {
                     i += 1;
                 }
                 // Count any extra whitespace directly after the marker.
                 let mut j = i;
-                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                while bytes.get(j).is_some_and(|&b| matches!(b, b' ' | b'\t')) {
                     j += 1;
                 }
                 if j > i && j < bytes.len() && (self.list_items || !is_list_marker(content, j)) {

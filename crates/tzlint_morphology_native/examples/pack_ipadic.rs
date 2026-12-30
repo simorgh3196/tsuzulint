@@ -34,7 +34,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // the packaging path gets them from the embedded dictionary's build-time component files.
     let (trie, vals_idx) = embedded_ipadic_prefix_blobs();
     let components = extract_components(&dictionary, trie, vals_idx).map_err(|e| e.to_string())?;
-    let refs: [&[u8]; container::MEMBER_COUNT] = std::array::from_fn(|i| components[i].as_slice());
+    let refs: [&[u8]; container::MEMBER_COUNT] =
+        std::array::from_fn(|i| components.get(i).map(Vec::as_slice).unwrap_or_default());
     let blob = container::encode(&refs).map_err(|e| e.to_string())?;
 
     // Write through the centralized Host boundary (atomic temp-then-rename), the same way the

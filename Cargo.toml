@@ -110,6 +110,10 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

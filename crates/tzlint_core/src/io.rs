@@ -188,6 +188,7 @@ mod native {
     pub struct NativeHost;
 
     impl Host for NativeHost {
+        #[allow(clippy::disallowed_methods)]
         fn read_to_string(&self, path: &Path, limit: usize) -> Result<String, IoError> {
             let file = File::open(path)?;
             // Read raw bytes capped one past the limit, so we can distinguish "exactly at
@@ -203,6 +204,7 @@ mod native {
             String::from_utf8(bytes).map_err(|e| IoError::Other(format!("invalid UTF-8: {e}")))
         }
 
+        #[allow(clippy::disallowed_methods)]
         fn read_bytes(&self, path: &Path, limit: usize) -> Result<Vec<u8>, IoError> {
             let file = File::open(path)?;
             // Same capped-read shape as `read_to_string` (one past `limit` so "exactly at the
@@ -225,6 +227,7 @@ mod native {
             Ok(())
         }
 
+        #[allow(clippy::disallowed_methods)]
         fn write_atomic(&self, path: &Path, contents: &[u8]) -> Result<(), IoError> {
             // If `path` is a symlink, the final `rename` replaces the link with a regular
             // file (standard atomic-write semantics); it does not write through to the link
@@ -275,6 +278,7 @@ mod native {
     }
 
     /// fsync the containing directory so a completed `rename` survives a crash (Unix only).
+    #[allow(clippy::disallowed_methods)]
     fn fsync_parent(path: &Path) {
         #[cfg(unix)]
         {
@@ -301,6 +305,7 @@ mod native {
         /// Number of fresh temp names to try before giving up.
         const ATTEMPTS: usize = 16;
 
+        #[allow(clippy::disallowed_methods)]
         fn create(target: &Path) -> Result<Self, IoError> {
             for _ in 0..Self::ATTEMPTS {
                 let path = tmp_sibling(target);
@@ -350,6 +355,7 @@ mod native {
 
         /// Close the temp file and rename it over `target`. On success the guard disarms (no
         /// cleanup); on failure the guard removes the temp on drop.
+        #[allow(clippy::disallowed_methods)]
         fn commit(mut self, target: &Path) -> Result<(), IoError> {
             drop(self.file.take()); // close the handle before renaming
             std::fs::rename(&self.path, target)?;
@@ -660,6 +666,7 @@ mod native {
 
         #[cfg(unix)]
         #[test]
+        #[allow(clippy::disallowed_methods)]
         fn write_atomic_preserves_existing_file_permissions() {
             use std::os::unix::fs::PermissionsExt;
             let dir = temp_dir();
@@ -677,6 +684,7 @@ mod native {
 
         #[cfg(unix)]
         #[test]
+        #[allow(clippy::disallowed_methods)]
         fn write_atomic_replaces_symlink_without_following_it() {
             // Writing through a symlink replaces the LINK with a regular file; the link
             // target is left untouched (the symlink-TOCTOU hardening claim).

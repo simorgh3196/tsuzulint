@@ -93,11 +93,9 @@ impl Rule for NoDoubleNegativeJa {
             // A 「は」 immediately followed by a negative, with ≥1 earlier negative this sentence.
             if negatives_before >= 1
                 && is_wa(tok, table, ast)
-                && tokens
-                    .get(i + 1)
-                    .is_some_and(|next| is_negative(next, table))
+                && let Some(&closing) = tokens.get(i + 1)
+                && is_negative(closing, table)
             {
-                let closing = tokens[i + 1];
                 cx.report(
                     Span::new(tok.surface().start, closing.surface().end),
                     MESSAGE,

@@ -303,8 +303,10 @@ pub fn lint_document(
             // diagnostics (and fixes) back into original-source coordinates.
             let bom_len =
                 (source.len() - source.strip_prefix('\u{feff}').unwrap_or(source).len()) as u32;
-            if bom_len > 0 {
-                shift_diagnostics(&mut diagnostics[before..], bom_len);
+            if bom_len > 0
+                && let Some(slice) = diagnostics.get_mut(before..)
+            {
+                shift_diagnostics(slice, bom_len);
             }
         }
         Parsed::Regions(regions) => {
@@ -329,8 +331,10 @@ pub fn lint_document(
                     let before = diagnostics.len();
                     lint_ast_into(&ast, &region_rules, morphology, &mut diagnostics)?;
                     let shift = slice.start.saturating_add(bom_len);
-                    if shift > 0 {
-                        shift_diagnostics(&mut diagnostics[before..], shift);
+                    if shift > 0
+                        && let Some(slice) = diagnostics.get_mut(before..)
+                    {
+                        shift_diagnostics(slice, shift);
                     }
                 }
             }

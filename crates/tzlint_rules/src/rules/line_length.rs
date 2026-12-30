@@ -101,7 +101,7 @@ impl Rule for LineLength {
             // Lengths are character counts (like markdownlint); spans stay byte-based.
             let len = line.chars().count();
             let in_code = code_lines.get(line_idx).copied().unwrap_or(false);
-            let is_heading = heading_lines[line_idx];
+            let is_heading = heading_lines.get(line_idx).copied().unwrap_or(false);
             let max_length = if in_code {
                 self.code_block_line_length
             } else if is_heading {
@@ -115,16 +115,16 @@ impl Rule for LineLength {
             if !self.code_blocks && in_code {
                 continue;
             }
-            if !self.tables && table_lines[line_idx] {
+            if !self.tables && table_lines.get(line_idx).copied().unwrap_or(false) {
                 continue;
             }
             if !self.headings && is_heading {
                 continue;
             }
-            if definition_lines[line_idx] {
+            if definition_lines.get(line_idx).copied().unwrap_or(false) {
                 continue;
             }
-            let link_only = link_only_lines[line_idx];
+            let link_only = link_only_lines.get(line_idx).copied().unwrap_or(false);
             if self.strict {
                 // No exceptions other than definitions.
             } else if (self.stern && is_not_wrappable(line)) || link_only {
@@ -162,7 +162,9 @@ fn mark_lines(map: &LineMap<'_>, node: NodeRef<'_>, set: &mut [bool]) {
     let start = map.line_of(node.span().start);
     let end = map.line_of(node.span().end.saturating_sub(1));
     for line in start..=end.min(set.len().saturating_sub(1)) {
-        set[line] = true;
+        if let Some(slot) = set.get_mut(line) {
+            *slot = true;
+        }
     }
 }
 

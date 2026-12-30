@@ -57,7 +57,7 @@ fn trailing_pipe_is_escaped(trimmed: &str) -> bool {
     }
     let mut count = 0usize;
     let mut i = trimmed.len() - 1;
-    while i > 0 && bytes[i - 1] == b'\\' {
+    while i > 0 && bytes.get(i - 1) == Some(&b'\\') {
         count += 1;
         i -= 1;
     }

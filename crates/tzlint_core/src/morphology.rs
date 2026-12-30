@@ -96,7 +96,11 @@ impl MorphologyRegistry {
             .entries
             .binary_search_by_key(&lang.as_u32(), |(l, _)| l.as_u32())
         {
-            Ok(pos) => self.entries[pos] = (lang, entry),
+            Ok(pos) => {
+                if let Some(slot) = self.entries.get_mut(pos) {
+                    *slot = (lang, entry);
+                }
+            }
             Err(pos) => self.entries.insert(pos, (lang, entry)),
         }
     }
@@ -239,8 +243,9 @@ impl MorphologyRegistry {
             if providers.len() == 1 {
                 // Fast path: only one provider active (the common case). Tokenize directly into the
                 // shared builder — no intermediate table, no per-token feature Vec.
-                let (_lang, provider) = &providers[0];
-                provider.analyze_into(text, base, node.id(), &mut builder)?;
+                if let Some((_lang, provider)) = providers.first() {
+                    provider.analyze_into(text, base, node.id(), &mut builder)?;
+                }
             } else {
                 // Slow path: multiple providers are active (e.g. multi-lingual region).
                 // Collect all tokens, sort them by surface.start to preserve the documented
@@ -258,7 +263,10 @@ impl MorphologyRegistry {
                         let end = start
                             .saturating_add(token.features_len as usize)
                             .min(table.features.len());
-                        let features: Vec<(FeatureKey, &str)> = table.features[start..end]
+                        let features: Vec<(FeatureKey, &str)> = table
+                            .features
+                            .get(start..end)
+                            .unwrap_or_default()
                             .iter()
                             .filter_map(|feature| {
                                 feature.value.get(pool).map(|value| (feature.key, value))

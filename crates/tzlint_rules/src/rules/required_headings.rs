@@ -95,7 +95,9 @@ impl Rule for RequiredHeadings {
 
         let mut heading_idx = 0usize;
         while heading_idx < headings.len() && !has_error {
-            let (level, text) = &headings[heading_idx];
+            let Some((level, text)) = headings.get(heading_idx) else {
+                break;
+            };
             let actual = format!("{} {}", "#".repeat(*level as usize), text);
             let expected = take(&mut i);
             if expected == "*" {
@@ -139,7 +141,10 @@ impl Rule for RequiredHeadings {
         let all_star = self.required.iter().all(|h| h == "*");
         // Any number of trailing `*`s match zero headings, so a remainder of only `*`s is
         // satisfied; a leftover literal, `+`, or `?` is still missing.
-        let remaining_all_star = self.required[i.min(self.required.len())..]
+        let remaining_all_star = self
+            .required
+            .get(i.min(self.required.len())..)
+            .unwrap_or_default()
             .iter()
             .all(|h| h == "*");
         if extra > 0 && !remaining_all_star && (!headings.is_empty() || !all_star) {

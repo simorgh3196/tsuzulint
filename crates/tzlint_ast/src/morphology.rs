@@ -610,7 +610,8 @@ impl ArchivedToken {
             .saturating_add(self.features_len.to_native() as usize)
             .min(all.len());
         let pool = table.strings();
-        all[start..end]
+        all.get(start..end)
+            .unwrap_or_default()
             .iter()
             .map(move |f| (f.key(), f.value(pool)))
     }
@@ -654,7 +655,11 @@ impl ArchivedMorphologyV1 {
     pub fn tokens_of(&self, node: NodeId) -> impl Iterator<Item = &ArchivedToken> {
         let tokens = self.tokens();
         let start = tokens.partition_point(|t| t.node().0 < node.0);
-        tokens[start..].iter().take_while(move |t| t.node() == node)
+        tokens
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(move |t| t.node() == node)
     }
 }
 

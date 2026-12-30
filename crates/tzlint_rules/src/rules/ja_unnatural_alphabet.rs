@@ -74,13 +74,19 @@ impl Rule for JaUnnaturalAlphabet {
         let n = chars.len();
 
         for i in 1..n.saturating_sub(1) {
-            let (off, ch) = chars[i];
+            let Some(&(off, ch)) = chars.get(i) else {
+                continue;
+            };
             if !is_alphabet(ch) {
                 continue;
             }
             // Neighbour must both be Japanese characters.
-            let prev_ch = chars[i - 1].1;
-            let next_ch = chars[i + 1].1;
+            let Some(&(_, prev_ch)) = chars.get(i - 1) else {
+                continue;
+            };
+            let Some(&(_, next_ch)) = chars.get(i + 1) else {
+                continue;
+            };
             if !is_japanese(prev_ch) || !is_japanese(next_ch) {
                 continue;
             }

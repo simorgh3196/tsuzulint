@@ -56,9 +56,13 @@ impl Rule for OlPrefix {
         if items.is_empty() {
             return;
         }
-        let first_number = items[0].1;
+        let Some(&(_, first_number)) = items.first() else {
+            return;
+        };
         let incrementing = if items.len() > 1 {
-            items[1].1 != 1 || first_number == 0
+            items
+                .get(1)
+                .is_some_and(|&(_, number)| number != 1 || first_number == 0)
         } else {
             false
         };

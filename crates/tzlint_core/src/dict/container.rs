@@ -155,8 +155,11 @@ impl<'a> DictContainer<'a> {
     #[must_use]
     pub fn member(&self, member: Member) -> &'a [u8] {
         // `member as usize` is always in `0..MEMBER_COUNT` (the enum has exactly that many
-        // variants), so this index never panics.
-        self.members[member as usize]
+        // variants), so this lookup always succeeds.
+        self.members
+            .get(member as usize)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// `metadata.json` bytes.
@@ -208,14 +211,14 @@ impl<'a> DictContainer<'a> {
 
 /// Read a little-endian `u16` at `off`, or `None` if it runs past `data`.
 fn read_u16(data: &[u8], off: usize) -> Option<u16> {
-    let bytes = data.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+    let bytes: [u8; 2] = data.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(bytes))
 }
 
 /// Read a little-endian `u32` at `off`, or `None` if it runs past `data`.
 fn read_u32(data: &[u8], off: usize) -> Option<u32> {
-    let bytes = data.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    let bytes: [u8; 4] = data.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 
 /// Parse `data` as a [`DictContainer`], borrowing its member ranges.

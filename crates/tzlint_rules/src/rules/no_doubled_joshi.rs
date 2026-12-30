@@ -150,7 +150,8 @@ impl Rule for NoDoubledJoshi {
             }
             let prev_word = idx
                 .checked_sub(1)
-                .and_then(|i| ast.text_of(tokens[i].surface()))
+                .and_then(|i| tokens.get(i))
+                .and_then(|tok| ast.text_of(tok.surface()))
                 .unwrap_or("");
             let key = match subtype {
                 Some(st) => format!("{surface}:助詞.{st}"),
@@ -215,15 +216,27 @@ impl Rule for NoDoubledJoshi {
             }
             // Non-strict: a group made up only of 並立助詞 (parallel particles) is idiomatic.
             if !self.strict
-                && members
-                    .iter()
-                    .all(|&i| merged[i].subtype == Some("並立助詞"))
+                && members.iter().all(|&i| {
+                    merged
+                        .get(i)
+                        .is_some_and(|particle| particle.subtype == Some("並立助詞"))
+                })
             {
                 continue;
             }
             for pair in members.windows(2) {
-                let prev = &merged[pair[0]];
-                let curr = &merged[pair[1]];
+                let Some(&prev_idx) = pair.first() else {
+                    continue;
+                };
+                let Some(&curr_idx) = pair.get(1) else {
+                    continue;
+                };
+                let Some(prev) = merged.get(prev_idx) else {
+                    continue;
+                };
+                let Some(curr) = merged.get(curr_idx) else {
+                    continue;
+                };
                 if !self.strict && is_ka_douka(prev, curr, &tokens, ast) {
                     continue;
                 }

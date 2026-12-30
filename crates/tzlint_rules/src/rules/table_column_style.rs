@@ -36,10 +36,10 @@ struct Error {
 /// Whether a backtick run of length `len` occurs in `bytes[from..]`.
 fn has_closing_run(bytes: &[u8], from: usize, len: usize) -> bool {
     let mut i = from;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'`' {
             let mut j = i;
-            while j < bytes.len() && bytes[j] == b'`' {
+            while bytes.get(j) == Some(&b'`') {
                 j += 1;
             }
             if j - i == len {
@@ -62,12 +62,12 @@ fn divider_offsets(line: &str) -> Vec<usize> {
     let mut i = 0usize;
     let mut in_code = false;
     let mut open_len = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
             b'\\' => i += 2, // an escaped char (e.g. `\|` or `\\`) is literal content
             b'`' => {
                 let mut j = i;
-                while j < bytes.len() && bytes[j] == b'`' {
+                while bytes.get(j) == Some(&b'`') {
                     j += 1;
                 }
                 if in_code {
@@ -112,25 +112,25 @@ fn tokenize(line: &str, dividers: &[usize]) -> Vec<Tok> {
     let mut toks = Vec::new();
     let mut i = 0usize;
     let mut di = 0usize;
-    while i < bytes.len() {
-        if di < dividers.len() && dividers[di] == i {
+    while let Some(&byte) = bytes.get(i) {
+        if dividers.get(di) == Some(&i) {
             toks.push(Tok::Divider(i));
             di += 1;
             i += 1;
             continue;
         }
-        if matches!(bytes[i], b' ' | b'\t') {
+        if matches!(byte, b' ' | b'\t') {
             let start = i;
-            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            while bytes.get(i).is_some_and(|&b| matches!(b, b' ' | b'\t')) {
                 i += 1;
             }
             toks.push(Tok::Ws(start, i));
         } else {
-            while i < bytes.len() {
-                if matches!(bytes[i], b' ' | b'\t') {
+            while let Some(&inner) = bytes.get(i) {
+                if matches!(inner, b' ' | b'\t') {
                     break;
                 }
-                if di < dividers.len() && dividers[di] == i {
+                if dividers.get(di) == Some(&i) {
                     break;
                 }
                 i += 1;
@@ -185,7 +185,10 @@ impl Default for TableColumnStyle {
 /// columns are matched, extra dividers are ignored.
 fn check_aligned(rows: &[(usize, Vec<Divider>)], detail: &str) -> Vec<Error> {
     let mut errs = Vec::new();
-    let reference: Vec<usize> = rows[0].1.iter().map(|d| d.effective).collect();
+    let Some(first) = rows.first() else {
+        return errs;
+    };
+    let reference: Vec<usize> = first.1.iter().map(|d| d.effective).collect();
     for (line, row) in rows.iter().skip(1) {
         let mut remaining = reference.clone();
         for div in row {
@@ -222,8 +225,10 @@ fn scan_row(
             continue;
         };
         // Space to the left of the pipe.
-        if i > 0 {
-            match &toks[i - 1] {
+        if i > 0
+            && let Some(prev) = i.checked_sub(1).and_then(|idx| toks.get(idx))
+        {
+            match prev {
                 Tok::Ws(start, end) => {
                     if end - start != 1 {
                         compact.push(Error {
@@ -329,11 +334,14 @@ impl Rule for TableColumnStyle {
         let row_infos: Vec<(usize, Vec<Divider>)> = indices
             .iter()
             .map(|&line| {
-                let dividers = divider_offsets(lines[line])
+                let Some(line_text) = lines.get(line).copied() else {
+                    return (line, Vec::new());
+                };
+                let dividers = divider_offsets(line_text)
                     .into_iter()
                     .map(|off| Divider {
                         offset: off,
-                        effective: display_width(&lines[line][..off]),
+                        effective: display_width(line_text.get(..off).unwrap_or("")),
                     })
                     .collect();
                 (line, dividers)
@@ -361,7 +369,7 @@ impl Rule for TableColumnStyle {
         {
             if self.aligned_delimiter && row_infos.len() >= 2 {
                 let delim_errs = check_aligned(
-                    &row_infos[..2],
+                    row_infos.get(..2).unwrap_or_default(),
                     "Table pipe does not align with header for option \"aligned_delimiter\"",
                 );
                 compact_errs.extend(delim_errs.clone());
@@ -370,7 +378,7 @@ impl Rule for TableColumnStyle {
             for (line, dividers) in &row_infos {
                 scan_row(
                     *line,
-                    lines[*line],
+                    lines.get(*line).copied().unwrap_or(""),
                     dividers,
                     &mut compact_errs,
                     &mut tight_errs,
@@ -390,7 +398,9 @@ impl Rule for TableColumnStyle {
         }
 
         for e in errs {
-            let abs = table_start + line_offsets[e.line] + prefix_lens[e.line] + e.offset;
+            let line_offset = line_offsets.get(e.line).copied().unwrap_or(0);
+            let prefix_len = prefix_lens.get(e.line).copied().unwrap_or(0);
+            let abs = table_start + line_offset + prefix_len + e.offset;
             cx.report(
                 tzlint_ast::Span::new(abs as u32, (abs + 1) as u32),
                 e.detail,

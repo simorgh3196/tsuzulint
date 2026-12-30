@@ -135,7 +135,9 @@ fn check_kanji_to_arabic(
 ) {
     let mut i = 0;
     while i < n {
-        let (off, c) = chars[i];
+        let Some(&(off, c)) = chars.get(i) else {
+            break;
+        };
 
         // --- `第{kanji}章` / `第{kanji}節` ---
         if c == '第'
@@ -159,13 +161,20 @@ fn check_kanji_to_arabic(
         // Collect the run.
         let run_start_off = off;
         let mut run_end_i = i;
-        while run_end_i + 1 < n && is_kanji_numeral(chars[run_end_i + 1].1) {
+        while run_end_i + 1 < n
+            && chars
+                .get(run_end_i + 1)
+                .is_some_and(|(_, ch)| is_kanji_numeral(*ch))
+        {
             run_end_i += 1;
         }
         let suffix_i = run_end_i + 1;
 
         // Check `数/何` prefix — these are approximations, skip them.
-        let has_approx_prefix = i > 0 && matches!(chars[i - 1].1, '数' | '何');
+        let has_approx_prefix = i > 0
+            && chars
+                .get(i - 1)
+                .is_some_and(|(_, ch)| matches!(*ch, '数' | '何'));
 
         if let Some((suff_off, suff_ch)) = chars.get(suffix_i) {
             match suff_ch {
@@ -209,7 +218,9 @@ fn check_kanji_to_arabic(
 
                 // `{kanji}か月`
                 'か' if chars.get(suffix_i + 1).map(|(_, c)| *c) == Some('月') => {
-                    let (eo, ec) = chars[suffix_i + 1];
+                    let Some(&(eo, ec)) = chars.get(suffix_i + 1) else {
+                        continue;
+                    };
                     let end = eo + ec.len_utf8();
                     let snippet = text.get(run_start_off..end).unwrap_or("");
                     cx.report(
@@ -222,7 +233,9 @@ fn check_kanji_to_arabic(
 
                 // `{kanji}番目`
                 '番' if chars.get(suffix_i + 1).map(|(_, c)| *c) == Some('目') => {
-                    let (eo, ec) = chars[suffix_i + 1];
+                    let Some(&(eo, ec)) = chars.get(suffix_i + 1) else {
+                        continue;
+                    };
                     let end = eo + ec.len_utf8();
                     let snippet = text.get(run_start_off..end).unwrap_or("");
                     cx.report(
@@ -235,7 +248,9 @@ fn check_kanji_to_arabic(
 
                 // `{kanji}進法`
                 '進' if chars.get(suffix_i + 1).map(|(_, c)| *c) == Some('法') => {
-                    let (eo, ec) = chars[suffix_i + 1];
+                    let Some(&(eo, ec)) = chars.get(suffix_i + 1) else {
+                        continue;
+                    };
                     let end = eo + ec.len_utf8();
                     let snippet = text.get(run_start_off..end).unwrap_or("");
                     cx.report(
@@ -248,7 +263,9 @@ fn check_kanji_to_arabic(
 
                 // `{kanji}次元`
                 '次' if chars.get(suffix_i + 1).map(|(_, c)| *c) == Some('元') => {
-                    let (eo, ec) = chars[suffix_i + 1];
+                    let Some(&(eo, ec)) = chars.get(suffix_i + 1) else {
+                        continue;
+                    };
                     let end = eo + ec.len_utf8();
                     let snippet = text.get(run_start_off..end).unwrap_or("");
                     cx.report(
@@ -314,12 +331,19 @@ fn is_koto_exception(chars: &[(usize, char)], suffix_i: usize, n: usize) -> bool
     // The prefix chars are those before the start of the kanji run.
     // To find the run start: walk back from suffix_i - 1 while is_kanji_numeral.
     let mut run_start = suffix_i.saturating_sub(1);
-    while run_start > 0 && is_kanji_numeral(chars[run_start].1) {
+    while run_start > 0
+        && chars
+            .get(run_start)
+            .is_some_and(|(_, ch)| is_kanji_numeral(*ch))
+    {
         run_start -= 1;
     }
     // run_start now points at the char BEFORE the run (or at the first char of the run if idx=0).
     // Adjust: if chars[run_start] is not kanji, the run starts at run_start+1.
-    let run_start = if is_kanji_numeral(chars[run_start].1) {
+    let run_start = if chars
+        .get(run_start)
+        .is_some_and(|(_, ch)| is_kanji_numeral(*ch))
+    {
         run_start
     } else {
         run_start + 1
@@ -367,14 +391,23 @@ fn is_koto_exception(chars: &[(usize, char)], suffix_i: usize, n: usize) -> bool
 /// Returns `(first_idx_after_run, _)` for a kanji numeral run starting right at `from_i`.
 /// Returns `None` if `chars[from_i]` is not a kanji numeral.
 fn kanji_run_after(chars: &[(usize, char)], from_i: usize, n: usize) -> Option<(usize, usize)> {
-    if from_i >= n || !is_kanji_numeral(chars[from_i].1) {
+    if from_i >= n
+        || !chars
+            .get(from_i)
+            .is_some_and(|(_, ch)| is_kanji_numeral(*ch))
+    {
         return None;
     }
     let mut end_i = from_i;
-    while end_i + 1 < n && is_kanji_numeral(chars[end_i + 1].1) {
+    while end_i + 1 < n
+        && chars
+            .get(end_i + 1)
+            .is_some_and(|(_, ch)| is_kanji_numeral(*ch))
+    {
         end_i += 1;
     }
-    let end_off = chars[end_i].0 + chars[end_i].1.len_utf8();
+    let (off, ch) = chars.get(end_i)?;
+    let end_off = *off + ch.len_utf8();
     Some((end_i + 1, end_off)) // first index AFTER the run
 }
 
@@ -392,7 +425,9 @@ fn check_arabic_to_kanji(
 ) {
     let mut i = 0;
     while i < n {
-        let (off, c) = chars[i];
+        let Some(&(off, c)) = chars.get(i) else {
+            break;
+        };
 
         // `世界{1}`
         if c == '世'
@@ -409,9 +444,9 @@ fn check_arabic_to_kanji(
         // `第{3}者`
         if c == '第'
             && let Some((_, '3')) = chars.get(i + 1)
-            && let Some((_, '者')) = chars.get(i + 2)
+            && let Some(&(tail_off, '者')) = chars.get(i + 2)
         {
-            let end = chars[i + 2].0 + '者'.len_utf8();
+            let end = tail_off + '者'.len_utf8();
             let snippet = text.get(off..end).unwrap_or("");
             cx.report(abs_span(base, off, end), arabic_to_kanji_msg(snippet));
             i += 3;
@@ -424,15 +459,15 @@ fn check_arabic_to_kanji(
         {
             // Collect the digit run starting at i+1 (must be '1' + at least one '0').
             let mut run_end = i + 1;
-            while run_end + 1 < n && chars[run_end + 1].1 == '0' {
+            while run_end + 1 < n && chars.get(run_end + 1).is_some_and(|(_, ch)| *ch == '0') {
                 run_end += 1;
             }
             // Must be at least "10" (two chars: '1' + at least one '0').
             if run_end > i + 1 {
                 let next_i = run_end + 1;
-                let suff = chars.get(next_i).map(|(_, c)| *c);
-                if matches!(suff, Some('倍' | '兆' | '億' | '万' | '年')) {
-                    let (so, sc) = chars[next_i];
+                if let Some(&(so, sc)) = chars.get(next_i)
+                    && matches!(sc, '倍' | '兆' | '億' | '万' | '年')
+                {
                     let end = so + sc.len_utf8();
                     let snippet = text.get(off..end).unwrap_or("");
                     cx.report(abs_span(base, off, end), arabic_to_kanji_msg(snippet));
@@ -447,9 +482,9 @@ fn check_arabic_to_kanji(
             // `{1}時的`
             if c == '1'
                 && let Some((_, '時')) = chars.get(i + 1)
-                && let Some((_, '的')) = chars.get(i + 2)
+                && let Some(&(tail_off, '的')) = chars.get(i + 2)
             {
-                let end = chars[i + 2].0 + '的'.len_utf8();
+                let end = tail_off + '的'.len_utf8();
                 let snippet = text.get(off..end).unwrap_or("");
                 cx.report(abs_span(base, off, end), arabic_to_kanji_msg(snippet));
                 i += 3;
@@ -459,9 +494,9 @@ fn check_arabic_to_kanji(
             // `{1}部分`
             if c == '1'
                 && let Some((_, '部')) = chars.get(i + 1)
-                && let Some((_, '分')) = chars.get(i + 2)
+                && let Some(&(tail_off, '分')) = chars.get(i + 2)
             {
-                let end = chars[i + 2].0 + '分'.len_utf8();
+                let end = tail_off + '分'.len_utf8();
                 let snippet = text.get(off..end).unwrap_or("");
                 cx.report(abs_span(base, off, end), arabic_to_kanji_msg(snippet));
                 i += 3;
@@ -471,9 +506,9 @@ fn check_arabic_to_kanji(
             // `{1}部の`
             if c == '1'
                 && let Some((_, '部')) = chars.get(i + 1)
-                && let Some((_, 'の')) = chars.get(i + 2)
+                && let Some(&(tail_off, 'の')) = chars.get(i + 2)
             {
-                let end = chars[i + 2].0 + 'の'.len_utf8();
+                let end = tail_off + 'の'.len_utf8();
                 let snippet = text.get(off..end).unwrap_or("");
                 cx.report(abs_span(base, off, end), arabic_to_kanji_msg(snippet));
                 i += 3;
@@ -483,9 +518,9 @@ fn check_arabic_to_kanji(
             // `{1}番に`
             if c == '1'
                 && let Some((_, '番')) = chars.get(i + 1)
-                && let Some((_, 'に')) = chars.get(i + 2)
+                && let Some(&(tail_off, 'に')) = chars.get(i + 2)
             {
-                let end = chars[i + 2].0 + 'に'.len_utf8();
+                let end = tail_off + 'に'.len_utf8();
                 let snippet = text.get(off..end).unwrap_or("");
                 cx.report(abs_span(base, off, end), arabic_to_kanji_msg(snippet));
                 i += 3;
@@ -494,11 +529,12 @@ fn check_arabic_to_kanji(
 
             // `{1}種` — not preceded by another digit, not followed by 類
             if c == '1' {
-                let prev_is_digit = i > 0 && chars[i - 1].1.is_ascii_digit();
-                if !prev_is_digit && let Some((_, '種')) = chars.get(i + 1) {
+                let prev_is_digit =
+                    i > 0 && chars.get(i - 1).is_some_and(|(_, ch)| ch.is_ascii_digit());
+                if !prev_is_digit && let Some(&(next_off, '種')) = chars.get(i + 1) {
                     let followed_by_rui = chars.get(i + 2).map(|(_, c)| *c) == Some('類');
                     if !followed_by_rui {
-                        let end = chars[i + 1].0 + '種'.len_utf8();
+                        let end = next_off + '種'.len_utf8();
                         let snippet = text.get(off..end).unwrap_or("");
                         cx.report(abs_span(base, off, end), arabic_to_kanji_msg(snippet));
                         i += 2;
@@ -510,9 +546,9 @@ fn check_arabic_to_kanji(
             // `{5}大陸`
             if c == '5'
                 && let Some((_, '大')) = chars.get(i + 1)
-                && let Some((_, '陸')) = chars.get(i + 2)
+                && let Some(&(tail_off, '陸')) = chars.get(i + 2)
             {
-                let end = chars[i + 2].0 + '陸'.len_utf8();
+                let end = tail_off + '陸'.len_utf8();
                 let snippet = text.get(off..end).unwrap_or("");
                 cx.report(abs_span(base, off, end), arabic_to_kanji_msg(snippet));
                 i += 3;
@@ -523,15 +559,19 @@ fn check_arabic_to_kanji(
             {
                 // Collect consecutive digit run starting at i.
                 let mut run_end = i;
-                while run_end + 1 < n && chars[run_end + 1].1.is_ascii_digit() {
+                while run_end + 1 < n
+                    && chars
+                        .get(run_end + 1)
+                        .is_some_and(|(_, ch)| ch.is_ascii_digit())
+                {
                     run_end += 1;
                 }
                 let next_i = run_end + 1;
                 if let Some((_, '次')) = chars.get(next_i)
                     && let Some((_, '関')) = chars.get(next_i + 1)
-                    && let Some((_, '数')) = chars.get(next_i + 2)
+                    && let Some(&(num_off, '数')) = chars.get(next_i + 2)
                 {
-                    let end = chars[next_i + 2].0 + '数'.len_utf8();
+                    let end = num_off + '数'.len_utf8();
                     let snippet = text.get(off..end).unwrap_or("");
                     cx.report(abs_span(base, off, end), arabic_to_kanji_msg(snippet));
                     i = next_i + 3;

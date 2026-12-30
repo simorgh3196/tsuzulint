@@ -97,12 +97,12 @@ impl Rule for NoDoubledConjunction {
             }
             // Skip if the immediately preceding token (in source order) is a whitespace token.
             // IPADIC tags whitespace as 記号/空白 (POS_SUB_1 = "空白").
-            if tok_idx > 0 {
-                let prev = tokens[tok_idx - 1];
-                if !prev.is_unknown() && feature(prev, table, FeatureKey::POS_SUB_1) == Some("空白")
-                {
-                    continue;
-                }
+            if tok_idx > 0
+                && let Some(&prev) = tokens.get(tok_idx - 1)
+                && !prev.is_unknown()
+                && feature(prev, table, FeatureKey::POS_SUB_1) == Some("空白")
+            {
+                continue;
             }
             let sidx = sentence_idx(tok.surface().start);
             // Only record the first 接続詞 per sentence.
@@ -116,8 +116,12 @@ impl Rule for NoDoubledConjunction {
         // Report the opening 接続詞 of the current sentence whenever it matches the previous one
         // and the two sentences are actually adjacent (a conjunction-free sentence breaks the run).
         for pair in first_per_sentence.windows(2) {
-            let (prev_sidx, prev_surface, _) = pair[0];
-            let (curr_sidx, curr_surface, curr_span) = pair[1];
+            let Some(&(prev_sidx, prev_surface, _)) = pair.first() else {
+                continue;
+            };
+            let Some(&(curr_sidx, curr_surface, curr_span)) = pair.get(1) else {
+                continue;
+            };
             if prev_sidx + 1 == curr_sidx
                 && prev_surface == curr_surface
                 && !curr_surface.is_empty()
