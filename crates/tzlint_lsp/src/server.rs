@@ -9,15 +9,16 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map};
 use tzlint_ast::Span;
 use tzlint_core::{
-    ColumnSelector, Config, MorphologyRegistry, ProcessorConfig, RegionRules, Registry,
-    lint_document,
+    ColumnSelector, Config, MorphologyRegistry, PluginRule, ProcessorConfig, RegionRules, Registry,
+    RuleSetting, lint_document,
 };
-use tzlint_pdk::{Diagnostic, Rule, Severity};
+use tzlint_pdk::{Diagnostic, Rule, RuleMeta, Severity};
 
 use crate::framing::{encode_frame, parse_next_frame};
 use crate::position::{LspLineIndex, Position, PositionEncoding, severity_to_lsp};
@@ -30,12 +31,76 @@ struct FormatPlan {
 }
 
 impl FormatPlan {
-    fn build(config: &Config, ext: Option<&str>) -> Self {
+    fn build(config: &Config, ext: Option<&str>, plugins: &[Arc<dyn PluginRule>]) -> Self {
         FormatPlan {
             processor_config: processor_config_for(config, ext),
-            region_rules: region_rules_for(config, ext),
+            region_rules: region_rules_for(config, ext).with_plugins(plugins.to_vec()),
         }
     }
+}
+
+/// A plugin wrapper that applies a configured severity override to the plugin's diagnostics (and
+/// reports the overridden default in its metadata). The CLI pre-applies this when loading plugins;
+/// keeping it in the server too means direct embedders of [`LspServer::new_with_plugins`] get the
+/// same config semantics without relying on the caller.
+struct SeverityOverridePlugin {
+    inner: Arc<dyn PluginRule>,
+    meta: RuleMeta,
+    severity: Severity,
+}
+
+impl PluginRule for SeverityOverridePlugin {
+    fn meta(&self) -> &RuleMeta {
+        &self.meta
+    }
+
+    fn lint_archive(
+        &self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+    ) -> Result<Vec<Diagnostic>, String> {
+        let mut diagnostics = self.inner.lint_archive(ast_archive, morphology_archive)?;
+        for diagnostic in &mut diagnostics {
+            diagnostic.severity = self.severity;
+        }
+        Ok(diagnostics)
+    }
+
+    fn fingerprint(&self) -> &[u8] {
+        self.inner.fingerprint()
+    }
+}
+
+/// Filter plugins to those active under `config` (not disabled by `rules`, applicable to the
+/// document language) and wrap any that carry a config severity override.
+fn active_plugins(config: &Config, plugins: &[Arc<dyn PluginRule>]) -> Vec<Arc<dyn PluginRule>> {
+    let lang = config.document_lang();
+    let mut active: Vec<Arc<dyn PluginRule>> = Vec::new();
+    for plugin in plugins {
+        let meta = plugin.meta();
+        let setting = config.rules.get(&meta.id);
+        if matches!(setting, Some(RuleSetting::Off)) || !meta.applies_to(lang) {
+            continue;
+        }
+        let severity = match setting {
+            Some(RuleSetting::On { severity, .. }) => *severity,
+            _ => None,
+        };
+        let active_plugin: Arc<dyn PluginRule> = match severity {
+            Some(severity) => {
+                let mut overridden = meta.clone();
+                overridden.default_severity = severity;
+                Arc::new(SeverityOverridePlugin {
+                    inner: Arc::clone(plugin),
+                    meta: overridden,
+                    severity,
+                })
+            }
+            None => Arc::clone(plugin),
+        };
+        active.push(active_plugin);
+    }
+    active
 }
 
 /// Drop rules that do not apply to the document language (mirrors the CLI resolver).
@@ -204,12 +269,25 @@ pub struct LspServer {
 
 impl LspServer {
     /// Construct the server with the resolved config and (optional) provisioned morphology
-    /// registry, pre-building the per-format lint plans.
+    /// registry, pre-building the per-format lint plans (no plugins).
     #[must_use]
     pub fn new(config: Config, morphology: Option<MorphologyRegistry>) -> Self {
-        let md_plan = FormatPlan::build(&config, None);
-        let csv_plan = FormatPlan::build(&config, Some("csv"));
-        let tsv_plan = FormatPlan::build(&config, Some("tsv"));
+        Self::new_with_plugins(config, morphology, Vec::new())
+    }
+
+    /// Construct the server with pre-loaded plugins, attaching each active plugin to every
+    /// per-format plan's [`RegionRules`] so linting and autofix dispatch through the same
+    /// `lint_document`/`fix` path as the CLI.
+    #[must_use]
+    pub fn new_with_plugins(
+        config: Config,
+        morphology: Option<MorphologyRegistry>,
+        plugins: Vec<Arc<dyn PluginRule>>,
+    ) -> Self {
+        let active = active_plugins(&config, &plugins);
+        let md_plan = FormatPlan::build(&config, None, &active);
+        let csv_plan = FormatPlan::build(&config, Some("csv"), &active);
+        let tsv_plan = FormatPlan::build(&config, Some("tsv"), &active);
         LspServer {
             config,
             registry: Registry::with_builtins(),

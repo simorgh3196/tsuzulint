@@ -60,6 +60,23 @@ pub struct Config {
     /// pre-morphology run. `Some` makes the CLI provision a hash-pinned dictionary and register a
     /// provider (see [`MorphologyConfig`]).
     pub morphology: Option<MorphologyConfig>,
+    /// Configured WebAssembly lint plugins (`.wasm` modules). Empty by default, keeping the
+    /// document cache key byte-identical to a plugin-free run.
+    pub plugins: Vec<PluginConfig>,
+}
+
+/// One configured plugin entry: a path to a compiled `.wasm` module and an optional BLAKE3 pin
+/// over its bytes.
+///
+/// Relative paths resolve against the config file's directory (or the working directory when no
+/// config file is used), matching the other config-relative resource paths. A present `pin` is
+/// validated as 64 hex characters and enforced against the module's BLAKE3 digest before loading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginConfig {
+    /// Path to the plugin `.wasm` file (relative to the config's base directory, or absolute).
+    pub path: String,
+    /// Optional 32-byte BLAKE3 pin over the `.wasm` bytes.
+    pub pin: Option<[u8; 32]>,
 }
 
 /// A resolved morphology-dictionary source (the validated form of the config `morphology` block).
@@ -161,6 +178,10 @@ pub enum ConfigError {
     InvalidDictPin(String),
     /// The `morphology.lang` names a language with no supported backend (only `ja` today).
     UnsupportedMorphologyLang(String),
+    /// A `plugins` entry has an empty or whitespace-only `path`.
+    EmptyPluginPath,
+    /// A `plugins` entry's `pin` is not 64 hexadecimal characters.
+    InvalidPluginPin(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -210,6 +231,15 @@ impl fmt::Display for ConfigError {
                 write!(
                     f,
                     "unsupported `morphology.lang` `{lang}` (only `ja` is supported)"
+                )
+            }
+            ConfigError::EmptyPluginPath => {
+                write!(f, "`plugins` path must not be empty")
+            }
+            ConfigError::InvalidPluginPin(pin) => {
+                write!(
+                    f,
+                    "`plugins.pin` must be 64 hexadecimal characters: `{pin}`"
                 )
             }
         }

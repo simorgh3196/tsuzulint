@@ -25,7 +25,7 @@ use tzlint_ast::morphology::{
     FeatureKey, Lang, MORPHOLOGY_INTERFACE_VERSION, MorphologyBuilder, MorphologyV1, TokenAttrs,
 };
 use tzlint_ast::{ArchivedAst, NodeKind};
-use tzlint_pdk::{MorphologyError, MorphologyProvider, NodeRef, Rule};
+use tzlint_pdk::{MorphologyError, MorphologyProvider, NodeRef, Rule, RuleMeta};
 
 use crate::RegionRules;
 
@@ -146,13 +146,26 @@ impl MorphologyRegistry {
     /// the already-`for_tag`-resolved rule slice the engine will run (not a whole `RegionRules`).
     /// Empty when no enabled rule needs a registered language — the analysis pass then builds no
     /// table (`Engine::lint` runs with `None`, exactly as before morphology).
+    #[cfg(test)]
     pub(crate) fn active_providers<'a>(
         &'a self,
         rules: &[&dyn Rule],
     ) -> Vec<(Lang, &'a dyn MorphologyProvider)> {
-        let mut required: Vec<Lang> = rules
+        let metas: Vec<&RuleMeta> = rules.iter().map(|rule| rule.meta()).collect();
+        self.active_providers_for_metas(&metas)
+    }
+
+    /// The providers active for a slice of rule metadata: the registered languages that some meta
+    /// requires (`required_lang()`), each with its provider, in `Lang::as_u32()` order. Shared by
+    /// native rules and plugin metadata so a plugin's morphology requirement gates tokenization
+    /// exactly like a native rule's.
+    fn active_providers_for_metas<'a>(
+        &'a self,
+        metas: &[&RuleMeta],
+    ) -> Vec<(Lang, &'a dyn MorphologyProvider)> {
+        let mut required: Vec<Lang> = metas
             .iter()
-            .filter_map(|r| r.meta().required_lang())
+            .filter_map(|meta| meta.required_lang())
             .collect();
         required.sort_by_key(|l| l.as_u32());
         required.dedup();
@@ -182,7 +195,19 @@ impl MorphologyRegistry {
         archived: &ArchivedAst,
         rules: &[&dyn Rule],
     ) -> Result<Option<MorphologyV1>, MorphologyError> {
-        let providers = self.active_providers(rules);
+        let metas: Vec<&RuleMeta> = rules.iter().map(|rule| rule.meta()).collect();
+        self.build_table_for_metas(archived, &metas)
+    }
+
+    /// Build the morphology table from metadata slices instead of trait objects, so plugin
+    /// metadata can contribute active languages and node kinds without a `Rule` shim. Existing
+    /// callers use [`build_table`](Self::build_table), which delegates here.
+    pub(crate) fn build_table_for_metas(
+        &self,
+        archived: &ArchivedAst,
+        metas: &[&RuleMeta],
+    ) -> Result<Option<MorphologyV1>, MorphologyError> {
+        let providers = self.active_providers_for_metas(metas);
         if providers.is_empty() {
             return Ok(None);
         }
@@ -191,8 +216,8 @@ impl MorphologyRegistry {
         // kinds >= 64 so future node kinds still match.
         let mut active_kind_mask: u64 = 0;
         let mut active_kinds_overflow: Vec<NodeKind> = Vec::new();
-        for rule in rules.iter().filter(|rule| rule.meta().needs_morphology()) {
-            for &kind in &rule.meta().node_kinds {
+        for meta in metas.iter().filter(|meta| meta.needs_morphology()) {
+            for &kind in &meta.node_kinds {
                 let raw = kind.as_u32();
                 if raw < 64 {
                     active_kind_mask |= 1u64 << raw;

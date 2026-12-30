@@ -148,6 +148,8 @@ pub fn resolve(preset: Option<Preset>, user: Config) -> Config {
         formats: user.formats,
         // Morphology is likewise the user's own setting; presets never supply one.
         morphology: user.morphology,
+        // Plugins are likewise the user's own setting; presets never supply them.
+        plugins: user.plugins,
     }
 }
 

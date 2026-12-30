@@ -19,13 +19,15 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tzlint_ast::morphology::Lang;
 use tzlint_core::io::{MAX_CONFIG, MAX_FILE};
 use tzlint_core::{
     CacheKey, Config, ConfigFormat, DictId, DictSource, DocumentCache, Host, MorphologyRegistry,
-    ProcessorConfig, RegionRules, Registry, cache_key_with_fingerprint, config_fingerprint,
-    discover, lint_document, provision_dictionary, provision_dictionary_from_url,
+    PluginRule, ProcessorConfig, RegionRules, Registry, cache_key_with_fingerprint,
+    config_fingerprint, discover, lint_document, provision_dictionary,
+    provision_dictionary_from_url,
 };
 use tzlint_morphology_native::LinderaProvider;
 use tzlint_pdk::{Diagnostic, WhitespaceProvider};
@@ -35,8 +37,8 @@ use crate::expand;
 use crate::output::{self, FileReport};
 use crate::prh_dict;
 use crate::rules::{
-    any_effective_rules, processor_config_for, region_rules_for, rule_info, rule_infos,
-    unknown_rule_ids,
+    any_effective_rules_with_plugins, processor_config_for, region_rules_for, rule_info,
+    rule_infos, unknown_rule_ids_excluding,
 };
 
 /// The path label used for diagnostics linted from standard input.
@@ -52,6 +54,8 @@ struct Plan {
     processor_config: ProcessorConfig,
     region_rules: RegionRules,
     morphology_fingerprint: Vec<u8>,
+    /// `(plugin rule id, blake3 hex)` pairs for the cache key's rule versions.
+    plugin_versions: Vec<(String, String)>,
 }
 
 type PlanMap = BTreeMap<Option<String>, Plan>;
@@ -89,19 +93,33 @@ fn morphology_fingerprint_for(config: &Config, rules: &RegionRules) -> Vec<u8> {
 }
 
 /// Build the lint plan for one normalized extension (`None` = stdin/Markdown).
-fn plan_for(config: &Config, ext: Option<&str>) -> Plan {
+fn plan_for(config: &Config, ext: Option<&str>, plugins: &[Arc<dyn PluginRule>]) -> Plan {
     let pcfg = processor_config_for(config, ext);
-    let rr = region_rules_for(config, ext);
+    let rr = region_rules_for(config, ext).with_plugins(plugins.to_vec());
     let morphology_fingerprint = morphology_fingerprint_for(config, &rr);
+    let plugin_versions = plugins
+        .iter()
+        .map(|plugin| {
+            (
+                plugin.meta().id.as_str().to_string(),
+                crate::plugins::hex_digest(plugin.fingerprint()),
+            )
+        })
+        .collect();
     Plan {
         processor_config: pcfg,
         region_rules: rr,
         morphology_fingerprint,
+        plugin_versions,
     }
 }
 
 /// Precompute one [`Plan`] per distinct normalized extension in the run (plus `None` for stdin).
-fn build_plans(config: &Config, inputs: &expand::Inputs) -> PlanMap {
+fn build_plans(
+    config: &Config,
+    inputs: &expand::Inputs,
+    plugins: &[Arc<dyn PluginRule>],
+) -> PlanMap {
     let mut plans = PlanMap::new();
     let mut exts: Vec<Option<String>> = Vec::new();
     if inputs.stdin {
@@ -114,7 +132,7 @@ fn build_plans(config: &Config, inputs: &expand::Inputs) -> PlanMap {
         if plans.contains_key(&ext) {
             continue;
         }
-        let plan = plan_for(config, ext.as_deref());
+        let plan = plan_for(config, ext.as_deref(), plugins);
         plans.insert(ext, plan);
     }
     plans
@@ -288,8 +306,10 @@ fn lint(
     let stderr: &mut dyn Write = &mut *streams.stderr;
     let (mut config, base_dir) = load_config(cli, host, cwd, stderr)?;
     prh_dict::apply_prh_dictionaries(&mut config, host, &base_dir, stderr);
-    note_if_no_rules(&config, stderr);
-    note_unknown_rules(&config, stderr);
+    let loaded_plugins = crate::plugins::load_plugins_detailed(host, &base_dir, &config)?;
+    let plugin_rules = loaded_plugins.active_rules();
+    note_if_no_rules(&config, loaded_plugins.active.len(), stderr);
+    note_unknown_rules(&config, &loaded_plugins.known_ids, stderr);
     // One processor registry for the whole run, shared by every file and the stdin source.
     let registry = Registry::with_builtins();
 
@@ -301,7 +321,7 @@ fn lint(
 
     // Precompute one plan per distinct extension (plus `None` for stdin) and fingerprint the
     // config once for the whole run.
-    let plans = build_plans(&config, &inputs);
+    let plans = build_plans(&config, &inputs, &plugin_rules);
     let config_fp = config_fingerprint(&config).ok();
 
     // Persistent cache: load the on-disk file (best-effort) so a repeat run on unchanged content
@@ -347,12 +367,17 @@ fn lint(
                 .first()
                 .copied()
                 .unwrap_or("");
-            let rule_versions: Vec<(&str, &str)> = plan
+            let mut rule_versions: Vec<(&str, &str)> = plan
                 .region_rules
                 .rule_ids()
                 .into_iter()
                 .map(|id| (id, BUILTIN_RULE_VERSION))
                 .collect();
+            rule_versions.extend(
+                plan.plugin_versions
+                    .iter()
+                    .map(|(id, version)| (id.as_str(), version.as_str())),
+            );
             let key = cache_key_with_fingerprint(
                 &source,
                 processor,
@@ -605,8 +630,10 @@ fn fix(
     let stderr: &mut dyn Write = &mut *streams.stderr;
     let (mut config, base_dir) = load_config(cli, host, cwd, stderr)?;
     prh_dict::apply_prh_dictionaries(&mut config, host, &base_dir, stderr);
-    note_if_no_rules(&config, stderr);
-    note_unknown_rules(&config, stderr);
+    let loaded_plugins = crate::plugins::load_plugins_detailed(host, &base_dir, &config)?;
+    let plugin_rules = loaded_plugins.active_rules();
+    note_if_no_rules(&config, loaded_plugins.active.len(), stderr);
+    note_unknown_rules(&config, &loaded_plugins.known_ids, stderr);
     let registry = Registry::with_builtins();
 
     let dir_exts = discovery_extensions(&config);
@@ -614,7 +641,7 @@ fn fix(
     note_expansion(&inputs.notes, stderr);
 
     // Precompute one plan per distinct extension (plus `None` for stdin).
-    let plans = build_plans(&config, &inputs);
+    let plans = build_plans(&config, &inputs, &plugin_rules);
 
     // One morphology registry for the whole fix run, provisioned once — but only when configured AND
     // a JA rule is active for the run's actual inputs (above); a provisioning failure aborts before
@@ -834,7 +861,7 @@ fn rules_cmd(
     // `rules` reports the configured rule set; ja-prh dictionaries affect lint/fix output, not the
     // listing, so they are not loaded here (avoids I/O for a query command).
     let (config, _base_dir) = load_config(cli, host, cwd, stderr)?;
-    note_unknown_rules(&config, stderr);
+    note_unknown_rules(&config, &[], stderr);
     match command {
         RulesCommand::List { format } => {
             let infos = rule_infos(&config);
@@ -957,16 +984,24 @@ fn lsp(
     let stderr: &mut dyn Write = &mut *streams.stderr;
     let (mut config, base_dir) = load_config(cli, host, cwd, stderr)?;
     prh_dict::apply_prh_dictionaries(&mut config, host, &base_dir, stderr);
-    note_if_no_rules(&config, stderr);
-    note_unknown_rules(&config, stderr);
+    let loaded_plugins = crate::plugins::load_plugins_detailed(host, &base_dir, &config)?;
+    let plugin_rules = loaded_plugins.active_rules();
+    note_if_no_rules(&config, loaded_plugins.active.len(), stderr);
+    note_unknown_rules(&config, &loaded_plugins.known_ids, stderr);
     // The server may receive Markdown, CSV, or TSV documents, so build a plan for each format
     // and provision morphology if any of them needs a dictionary (same gate as lint/fix).
     let mut plans = PlanMap::new();
-    plans.insert(None, plan_for(&config, None));
-    plans.insert(Some("csv".to_string()), plan_for(&config, Some("csv")));
-    plans.insert(Some("tsv".to_string()), plan_for(&config, Some("tsv")));
+    plans.insert(None, plan_for(&config, None, &plugin_rules));
+    plans.insert(
+        Some("csv".to_string()),
+        plan_for(&config, Some("csv"), &plugin_rules),
+    );
+    plans.insert(
+        Some("tsv".to_string()),
+        plan_for(&config, Some("tsv"), &plugin_rules),
+    );
     let morphology = build_morphology_registry(host, cwd, &config, &plans)?;
-    let server = tzlint_lsp::LspServer::new(config, morphology);
+    let server = tzlint_lsp::LspServer::new_with_plugins(config, morphology, plugin_rules);
     let code = tzlint_lsp::run_streams(server, stdin, stdout);
     Ok(if code == 0 {
         ExitStatus::Clean
@@ -1038,10 +1073,10 @@ fn config_base_dir(config_path: &Path, cwd: &Path) -> PathBuf {
 
 /// Print a one-line note to stderr when the resolved rule set is empty (every built-in rule was
 /// turned off by config), so an empty result is not mistaken for "your text is clean".
-fn note_if_no_rules(config: &Config, stderr: &mut dyn Write) {
+fn note_if_no_rules(config: &Config, active_plugins: usize, stderr: &mut dyn Write) {
     // A column overlay (`formats.*.columns.*.rules`) can re-enable a rule the base disabled, so
     // check the effective set across base AND overlays — not just the base.
-    if !any_effective_rules(config) {
+    if !any_effective_rules_with_plugins(config, active_plugins) {
         let _ = writeln!(
             stderr,
             "note: every built-in rule is disabled by config; the pipeline runs but reports nothing"
@@ -1049,10 +1084,11 @@ fn note_if_no_rules(config: &Config, stderr: &mut dyn Write) {
     }
 }
 
-/// Print a stderr note for each `config.rules` id that is not a built-in rule (likely a typo),
-/// so a misspelled setting is not silently ignored. Shared by `lint` and `fix`.
-fn note_unknown_rules(config: &Config, stderr: &mut dyn Write) {
-    for id in unknown_rule_ids(config) {
+/// Print a stderr note for each `config.rules` id that is not a built-in rule or a configured
+/// plugin rule id (likely a typo), so a misspelled setting is not silently ignored. Shared by
+/// `lint`, `fix`, and `lsp`.
+fn note_unknown_rules(config: &Config, known_plugin_ids: &[String], stderr: &mut dyn Write) {
+    for id in unknown_rule_ids_excluding(config, known_plugin_ids) {
         let _ = writeln!(
             stderr,
             "note: config references unknown rule '{id}' (ignored)"
@@ -1096,6 +1132,7 @@ mod tests {
     /// of the file, so `list_dir` (and thus glob / directory expansion) works hermetically.
     struct MockHost {
         files: RefCell<HashMap<PathBuf, String>>,
+        bytes: RefCell<HashMap<PathBuf, Vec<u8>>>,
         dirs: RefCell<HashMap<PathBuf, Vec<DirEntry>>>,
         writes: RefCell<usize>,
     }
@@ -1104,6 +1141,7 @@ mod tests {
         fn new() -> Self {
             MockHost {
                 files: RefCell::new(HashMap::new()),
+                bytes: RefCell::new(HashMap::new()),
                 dirs: RefCell::new(HashMap::new()),
                 writes: RefCell::new(0),
             }
@@ -1118,6 +1156,21 @@ mod tests {
             self.files
                 .borrow_mut()
                 .insert(leaf.clone(), contents.to_string());
+            self.bytes
+                .borrow_mut()
+                .insert(leaf.clone(), contents.as_bytes().to_vec());
+            self.register_dir_entries(&leaf);
+        }
+        fn put_bytes(&self, path: &str, contents: &[u8]) {
+            let leaf = PathBuf::from(path);
+            self.bytes
+                .borrow_mut()
+                .insert(leaf.clone(), contents.to_vec());
+            if let Ok(text) = std::str::from_utf8(contents) {
+                self.files
+                    .borrow_mut()
+                    .insert(leaf.clone(), text.to_string());
+            }
             self.register_dir_entries(&leaf);
         }
         /// Register each (parent -> child) hop of `leaf` in the `dirs` index so the file is
@@ -1164,13 +1217,23 @@ mod tests {
             let text =
                 String::from_utf8(contents.to_vec()).map_err(|e| IoError::Other(e.to_string()))?;
             self.files.borrow_mut().insert(path.to_path_buf(), text);
+            self.bytes
+                .borrow_mut()
+                .insert(path.to_path_buf(), contents.to_vec());
             // Keep the `dirs` index consistent with a write, so a written file is discoverable by
             // a later `list_dir` — as it would be under `NativeHost`.
             self.register_dir_entries(path);
             Ok(())
         }
+        fn read_bytes(&self, path: &Path, limit: usize) -> Result<Vec<u8>, IoError> {
+            match self.bytes.borrow().get(path) {
+                Some(content) if content.len() > limit => Err(IoError::TooLarge { limit }),
+                Some(content) => Ok(content.clone()),
+                None => Err(IoError::NotFound),
+            }
+        }
         fn exists(&self, path: &Path) -> bool {
-            self.files.borrow().contains_key(path)
+            self.files.borrow().contains_key(path) || self.bytes.borrow().contains_key(path)
         }
         fn list_dir(&self, dir: &Path) -> Result<Vec<DirEntry>, IoError> {
             self.dirs
@@ -2620,6 +2683,300 @@ mod tests {
             .expect("source.fixAll.tzlint action");
         let edits = fix_all["edit"]["changes"][uri].as_array().unwrap();
         apply_code_action_edits(text, edits)
+    }
+
+    fn wat_data(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let mut escaped = String::with_capacity(bytes.len() * 3);
+        for byte in bytes {
+            let _ = write!(&mut escaped, "\\{byte:02x}");
+        }
+        escaped
+    }
+
+    /// Author a minimal real `.wasm` plugin that emits one diagnostic on bytes 0..3 with a fix.
+    fn make_plugin_wasm(rule_id: &str, message: &str, replacement: &str) -> Vec<u8> {
+        use tzlint_abi::{
+            ABI_VERSION, AST_CORE_MAJOR, IFACE_AST_CORE, InterfaceRequirement, LintResponseV1,
+            PluginMetaV1, WireApplicability, WireDiagnostic, WireFix, WireSeverity, pack_ptr_len,
+            to_archive_meta, to_archive_response,
+        };
+        let meta = PluginMetaV1 {
+            rule_id: rule_id.to_string(),
+            description: "Test plugin".to_string(),
+            default_severity: WireSeverity::Warning,
+            requires_interfaces: vec![InterfaceRequirement {
+                name: IFACE_AST_CORE.to_string(),
+                major: AST_CORE_MAJOR,
+                minor: 0,
+            }],
+            node_kinds: vec![tzlint_ast::NodeKind::TEXT],
+            applicability: WireApplicability::Universal,
+            plugin_version: "1.0.0".to_string(),
+        };
+        let response = LintResponseV1 {
+            diagnostics: vec![WireDiagnostic {
+                rule_id: rule_id.to_string(),
+                severity: WireSeverity::Warning,
+                span: tzlint_ast::Span::new(0, 3),
+                message: message.to_string(),
+                fixes: vec![WireFix {
+                    span: tzlint_ast::Span::new(0, 3),
+                    replacement: replacement.to_string(),
+                }],
+            }],
+            error: None,
+        };
+        let meta_bytes = to_archive_meta(&meta).expect("archive meta");
+        let response_bytes = to_archive_response(&response).expect("archive response");
+        let meta_packed = pack_ptr_len(1024, meta_bytes.len() as u32);
+        let response_packed = pack_ptr_len(8192, response_bytes.len() as u32);
+        let wat = format!(
+            r#"(module
+  (memory (export "memory") 1)
+  (global $heap (mut i32) (i32.const 16384))
+  (data (i32.const 1024) "{meta}")
+  (data (i32.const 8192) "{response}")
+  (func (export "tzlint_abi_version") (result i32)
+    i32.const {abi})
+  (func (export "tzlint_meta") (result i64)
+    i64.const 0x{meta_packed:016x})
+  (func (export "tzlint_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (if (result i32)
+      (i32.eqz (local.get $len))
+      (then (i32.const 0))
+      (else
+        (local.set $ptr (global.get $heap))
+        (global.set $heap
+          (i32.add (local.get $ptr)
+            (i32.and (i32.add (local.get $len) (i32.const 15)) (i32.const -16))))
+        (local.get $ptr))))
+  (func (export "tzlint_free") (param i32 i32))
+  (func (export "tzlint_lint") (param $dir_ptr i32) (param $dir_len i32) (result i64)
+    i64.const 0x{response_packed:016x}))
+"#,
+            meta = wat_data(meta_bytes.as_slice()),
+            response = wat_data(response_bytes.as_slice()),
+            abi = ABI_VERSION,
+        );
+        wat::parse_str(&wat).expect("compile WAT fixture")
+    }
+
+    fn all_builtins_off_rules() -> String {
+        tzlint_rules::RULE_IDS
+            .iter()
+            .map(|id| format!("\"{id}\": false"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn plugin_config(pin: Option<&str>, extra_rules: &str) -> String {
+        let plugin = match pin {
+            Some(pin) => format!(r#"{{"path":"rule.wasm","pin":"{pin}"}}"#),
+            None => "\"rule.wasm\"".to_string(),
+        };
+        let mut rules = all_builtins_off_rules();
+        if !extra_rules.is_empty() {
+            rules.push_str(", ");
+            rules.push_str(extra_rules);
+        }
+        format!(r#"{{"plugins":[{plugin}],"rules":{{{rules}}}}}"#)
+    }
+
+    fn lsp_frames(output: &[u8]) -> Vec<serde_json::Value> {
+        let mut frames = Vec::new();
+        let mut pos = 0usize;
+        while let Some((body, next)) = tzlint_lsp::parse_next_frame(output, pos).expect("frame") {
+            frames.push(serde_json::from_str(&body).expect("json frame"));
+            pos = next;
+        }
+        frames
+    }
+
+    fn lsp_parity_input() -> Vec<u8> {
+        let mut input = Vec::new();
+        for message in [
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "capabilities": {
+                        "textDocument": {
+                            "codeAction": {
+                                "codeActionLiteralSupport": {
+                                    "codeActionKind": {"valueSet": ["quickfix", "source.fixAll"]}
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": "file:///tmp/a.md", "text": "foo\n"}}
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": "file:///tmp/a.md"},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 9, "character": 0}
+                    }
+                }
+            }),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+        ] {
+            input.extend_from_slice(&tzlint_lsp::encode_frame(&message.to_string()));
+        }
+        input
+    }
+
+    #[test]
+    fn plugin_lint_fix_lsp_dispatch_parity() {
+        let wasm = make_plugin_wasm("acme/test", "no foo", "bar");
+        let pin = crate::plugins::hex_digest(blake3::hash(&wasm).as_bytes());
+        let source = "foo\n";
+        let host = MockHost::new();
+        host.put("a.md", source);
+        host.put("c.json", &plugin_config(Some(&pin), ""));
+        host.put_bytes("/work/rule.wasm", &wasm);
+
+        // CLI lint: plugin runs through the shared dispatch with built-ins disabled.
+        let mut lint_cli = lint_cli("a.md", OutputFormat::Json);
+        lint_cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&lint_cli, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        assert!(!err.contains("unknown rule"), "{err}");
+        let cli_diags = cli_diagnostics_for_parity(&out);
+        assert!(
+            cli_diags
+                .iter()
+                .any(|(id, _, _, message)| id == "acme/test" && message == "no foo"),
+            "{cli_diags:?}"
+        );
+
+        // CLI fix applies the plugin's fix.
+        let mut fix_cli = cli(Command::Fix {
+            paths: vec![PathBuf::from("a.md")],
+            dry_run: false,
+        });
+        fix_cli.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&fix_cli, &host);
+        assert_eq!(status, ExitStatus::Clean, "err={err}");
+        assert_eq!(host.read("a.md").as_deref(), Some("bar\n"));
+
+        // CLI lsp: publishDiagnostics and source.fixAll.tzlint match the CLI exactly.
+        let mut lsp_cli = cli(Command::Lsp);
+        lsp_cli.config = Some(PathBuf::from("c.json"));
+        let (status, lsp_out, err) = run_capture_stdin(&lsp_cli, &host, &lsp_parity_input());
+        assert_eq!(status, ExitStatus::Clean, "err={err}");
+        let frames = lsp_frames(lsp_out.as_bytes());
+        let published = frames
+            .iter()
+            .find(|frame| frame["method"] == "textDocument/publishDiagnostics")
+            .expect("publishDiagnostics");
+        let lsp_diags = lsp_diagnostics_for_parity(published);
+        assert_eq!(lsp_diags, cli_diags, "CLI/LSP plugin diagnostics diverged");
+        let action_response = frames
+            .iter()
+            .find(|frame| frame["id"] == serde_json::json!(42))
+            .expect("codeAction response");
+        let actions = action_response["result"].as_array().expect("actions array");
+        let fix_all = actions
+            .iter()
+            .find(|action| action["kind"] == "source.fixAll.tzlint")
+            .expect("source.fixAll.tzlint action");
+        let edits = fix_all["edit"]["changes"]["file:///tmp/a.md"]
+            .as_array()
+            .expect("edits array");
+        assert_eq!(apply_code_action_edits(source, edits), "bar\n");
+    }
+
+    #[test]
+    fn plugin_rules_off_disables_plugin_without_unknown_note() {
+        let wasm = make_plugin_wasm("acme/test", "no foo", "bar");
+        let host = MockHost::new();
+        host.put("a.md", "foo\n");
+        host.put("c.json", &plugin_config(None, r#""acme/test": false"#));
+        host.put_bytes("/work/rule.wasm", &wasm);
+
+        let mut lint_cli = lint_cli("a.md", OutputFormat::Text);
+        lint_cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&lint_cli, &host);
+        assert_eq!(status, ExitStatus::Clean, "out={out} err={err}");
+        assert!(out.contains("0 issue(s) found"), "{out}");
+        assert!(!err.contains("unknown rule"), "{err}");
+    }
+
+    #[test]
+    fn plugin_severity_override_applies_to_diagnostics() {
+        let wasm = make_plugin_wasm("acme/test", "no foo", "bar");
+        let host = MockHost::new();
+        host.put("a.md", "foo\n");
+        host.put(
+            "c.json",
+            &plugin_config(None, r#""acme/test": { "severity": "error" }"#),
+        );
+        host.put_bytes("/work/rule.wasm", &wasm);
+
+        let mut lint_cli = lint_cli("a.md", OutputFormat::Json);
+        lint_cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&lint_cli, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let diagnostics = cli_diagnostics_for_parity(&out);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].0, "acme/test");
+        assert_eq!(diagnostics[0].1, 1, "severity should be error (1)");
+    }
+
+    #[test]
+    fn plugin_pin_mismatch_fails_loudly() {
+        let wasm = make_plugin_wasm("acme/test", "no foo", "bar");
+        let host = MockHost::new();
+        host.put("a.md", "foo\n");
+        host.put(
+            "c.json",
+            &plugin_config(
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                "",
+            ),
+        );
+        host.put_bytes("/work/rule.wasm", &wasm);
+
+        let mut lint_cli = lint_cli("a.md", OutputFormat::Text);
+        lint_cli.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&lint_cli, &host);
+        assert_eq!(status, ExitStatus::Error);
+        assert!(err.contains("pin mismatch"), "{err}");
+    }
+
+    #[test]
+    fn plugin_cache_invalidates_when_wasm_changes_at_same_path() {
+        let wasm_v1 = make_plugin_wasm("acme/test", "first", "bar");
+        let wasm_v2 = make_plugin_wasm("acme/test", "second", "baz");
+        let host = MockHost::new();
+        host.put("a.md", "foo\n");
+        host.put("c.json", &plugin_config(None, ""));
+        host.put_bytes("/work/rule.wasm", &wasm_v1);
+
+        let mut lint_cli = lint_cli("a.md", OutputFormat::Text);
+        lint_cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, _err) = run_capture(&lint_cli, &host);
+        assert_eq!(status, ExitStatus::Findings);
+        assert!(out.contains("first"), "{out}");
+
+        host.put_bytes("/work/rule.wasm", &wasm_v2);
+        let (status, out, _err) = run_capture(&lint_cli, &host);
+        assert_eq!(status, ExitStatus::Findings);
+        assert!(out.contains("second"), "stale plugin cache hit: {out}");
+        assert!(!out.contains("first"), "{out}");
     }
 
     fn assert_markdown_lsp_matches_cli() {

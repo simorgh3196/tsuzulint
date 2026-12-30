@@ -230,6 +230,24 @@ pub fn config_fingerprint(config: &Config) -> Result<[u8; 32], serde_json::Error
         }
     }
 
+    // Plugin configuration (path + optional pin). Folded only when non-empty so a plugin-free
+    // config keeps the exact pre-M3g byte image and cache key.
+    if !config.plugins.is_empty() {
+        hasher.update(&(config.plugins.len() as u64).to_le_bytes());
+        for plugin in &config.plugins {
+            put(&mut hasher, plugin.path.as_bytes());
+            match plugin.pin {
+                None => {
+                    hasher.update(&[0x00]);
+                }
+                Some(pin) => {
+                    hasher.update(&[0x01]);
+                    hasher.update(&pin);
+                }
+            }
+        }
+    }
+
     // Format settings: which columns are linted, with what parse mode and rule overlay.
     hasher.update(&(config.formats.len() as u64).to_le_bytes());
     for (fmt_id, fmt) in &config.formats {
@@ -561,8 +579,23 @@ pub fn lint_cached(
     // the real rule set. (Keying off a separately-supplied list would let it drift from `rules`
     // — the staleness this avoids: e.g. an empty-rules result must not be reused for a non-empty
     // rule set.) The `config` fold already covers the `formats` settings (Task 3.3).
-    let rule_versions: Vec<(&str, &str)> =
-        rules.rule_ids().into_iter().map(|id| (id, "")).collect();
+    // Plugins contribute their rule id paired with their content fingerprint (hex-encoded), so an
+    // updated plugin module invalidates cached diagnostics even at the same config path.
+    let mut rule_versions_owned: Vec<(String, String)> = rules
+        .rule_ids()
+        .into_iter()
+        .map(|id| (id.to_string(), String::new()))
+        .collect();
+    for plugin in rules.plugins() {
+        rule_versions_owned.push((
+            plugin.meta().id.as_str().to_string(),
+            hex_digest(plugin.fingerprint()),
+        ));
+    }
+    let rule_versions: Vec<(&str, &str)> = rule_versions_owned
+        .iter()
+        .map(|(id, version)| (id.as_str(), version.as_str()))
+        .collect();
     // The selected processor's primary extension identifies it in the key, so byte-identical
     // content linted under two processors (e.g. `.md` vs an un-configured `.csv`) never collides
     // even when `rule_ids()` coincide.
@@ -596,6 +629,16 @@ pub fn lint_cached(
             .map_err(CacheError::Parse)?;
     cache.insert(key, diagnostics.clone());
     Ok(diagnostics)
+}
+
+/// Lowercase hex encoding of a byte slice (used to fold plugin fingerprints into rule versions).
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// The on-disk wire name for a severity (round-trips with [`severity_from_name`]).
@@ -1652,6 +1695,131 @@ mod tests {
         assert!(!loaded.is_dirty());
         loaded.insert(key, vec![]);
         assert!(loaded.is_dirty());
+    }
+
+    struct CachePlugin {
+        meta: tzlint_pdk::RuleMeta,
+        fingerprint: Vec<u8>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::plugin::PluginRule for CachePlugin {
+        fn meta(&self) -> &tzlint_pdk::RuleMeta {
+            &self.meta
+        }
+
+        fn lint_archive(
+            &self,
+            _ast_archive: &[u8],
+            _morphology_archive: Option<&[u8]>,
+        ) -> Result<Vec<Diagnostic>, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let marker = self.fingerprint.first().copied().unwrap_or(0);
+            Ok(vec![Diagnostic::new(
+                "acme/cache",
+                Severity::Warning,
+                Span::new(0, 1),
+                format!("fp-{marker}"),
+            )])
+        }
+
+        fn fingerprint(&self) -> &[u8] {
+            &self.fingerprint
+        }
+    }
+
+    #[test]
+    fn lint_cached_invalidates_when_plugin_fingerprint_changes() {
+        let config = Config::default();
+        let registry = crate::Registry::with_builtins();
+        let pcfg = crate::ProcessorConfig::default();
+        let mut cache = DocumentCache::new();
+
+        let calls_a = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rules_a =
+            crate::RegionRules::base_only(vec![]).with_plugins(vec![std::sync::Arc::new(
+                CachePlugin {
+                    meta: tzlint_pdk::RuleMeta::new(
+                        "acme/cache",
+                        Severity::Warning,
+                        vec![tzlint_ast::NodeKind::TEXT],
+                    ),
+                    fingerprint: vec![1],
+                    calls: std::sync::Arc::clone(&calls_a),
+                },
+            )]);
+        let first = lint_cached(
+            &mut cache,
+            Some("md"),
+            "hi",
+            &config,
+            &registry,
+            &pcfg,
+            &rules_a,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first[0].message, "fp-1");
+        assert_eq!(calls_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Same plugin fingerprint hits the cache (no second plugin call).
+        let hit = lint_cached(
+            &mut cache,
+            Some("md"),
+            "hi",
+            &config,
+            &registry,
+            &pcfg,
+            &rules_a,
+            None,
+        )
+        .unwrap();
+        assert_eq!(hit[0].message, "fp-1");
+        assert_eq!(calls_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Different fingerprint under the same rule id misses and recomputes.
+        let calls_b = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rules_b =
+            crate::RegionRules::base_only(vec![]).with_plugins(vec![std::sync::Arc::new(
+                CachePlugin {
+                    meta: tzlint_pdk::RuleMeta::new(
+                        "acme/cache",
+                        Severity::Warning,
+                        vec![tzlint_ast::NodeKind::TEXT],
+                    ),
+                    fingerprint: vec![2],
+                    calls: std::sync::Arc::clone(&calls_b),
+                },
+            )]);
+        let second = lint_cached(
+            &mut cache,
+            Some("md"),
+            "hi",
+            &config,
+            &registry,
+            &pcfg,
+            &rules_b,
+            None,
+        )
+        .unwrap();
+        assert_eq!(second[0].message, "fp-2");
+        assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn plugin_config_when_present_changes_the_cache_key() {
+        let base = Config::default();
+        let with_path = cfg(r#"{"plugins":["./a.wasm"]}"#);
+        let with_other_path = cfg(r#"{"plugins":["./b.wasm"]}"#);
+        let with_pin = cfg(
+            r#"{"plugins":[{"path":"./a.wasm","pin":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
+        );
+        assert_ne!(key_of("x", &base), key_of("x", &with_path));
+        assert_ne!(key_of("x", &with_path), key_of("x", &with_other_path));
+        assert_ne!(key_of("x", &with_path), key_of("x", &with_pin));
+        // An explicit empty plugin list is indistinguishable from the absent default, preserving
+        // the pre-plugin byte image.
+        assert_eq!(key_of("x", &base), key_of("x", &cfg(r#"{"plugins":[]}"#)));
     }
 
     #[test]
