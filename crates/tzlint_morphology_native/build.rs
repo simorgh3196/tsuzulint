@@ -53,17 +53,73 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out_dir = PathBuf::from(
         std::env::var_os("OUT_DIR").ok_or("OUT_DIR environment variable is not set")?,
     );
-    // `OUT_DIR` is `<target>/<profile>/build/<this-package>[-]<hash>/out` (the presence of a
-    // package directory component depends on the Cargo version); dependency build-script outputs
-    // live under that same `build` directory.
+    // `OUT_DIR` is `<target>/<profile>/build/<this-package>[-]<hash>/out` for native builds, or
+    // `<target>/<triple>/<profile>/build/<this-package>[-]<hash>/out` when `--target` is passed.
+    // Because `lindera-ipadic` is a build-dependency, Cargo places its build-script output under
+    // the host `<target>/<profile>/build` directory even during cross-target builds, so search
+    // both the target `build` dir and the host `build` dir when `--target` is active.
+    let build_dirs = candidate_build_dirs(&out_dir)?;
+
+    let host = NativeHost;
+    let mut candidates = Vec::new();
+    for build_dir in &build_dirs {
+        collect_export_candidates(&host, build_dir, expected_version, &mut candidates)?;
+    }
+    candidates.sort();
+    candidates.dedup();
+    let dict_dir = candidates
+        .first()
+        .ok_or("embed-ipadic is enabled but lindera-ipadic's exported dictionary was not found")?;
+    let dict_dir = dict_dir
+        .to_str()
+        .ok_or("lindera-ipadic output path is not valid UTF-8")?;
+
+    println!("cargo:rustc-env=TZLINT_IPADIC_RAW_DIR={dict_dir}");
+    for file in COMPONENT_FILES {
+        println!(
+            "cargo:rerun-if-changed={}",
+            Path::new(dict_dir).join(file).display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "embed-ipadic")]
+fn candidate_build_dirs(out_dir: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let build_dir = out_dir
         .ancestors()
         .skip(1)
         .find(|path| path.file_name().is_some_and(|name| name == "build"))
-        .ok_or("could not determine Cargo's build-script output directory")?;
+        .ok_or("could not determine Cargo's build-script output directory")?
+        .to_path_buf();
 
-    let host = NativeHost;
-    let mut candidates = Vec::new();
+    let mut dirs = vec![build_dir.clone()];
+    // Cross-target layout: `<target>/<triple>/<profile>/build`.
+    if let (Some(target_triple), Some(profile_dir)) =
+        (std::env::var_os("TARGET"), build_dir.parent())
+        && let Some(triple_dir) = profile_dir.parent()
+        && triple_dir.file_name() == Some(target_triple.as_os_str())
+        && let (Some(target_root), Some(profile_name)) =
+            (triple_dir.parent(), profile_dir.file_name())
+    {
+        let host_build_dir = target_root.join(profile_name).join("build");
+        if host_build_dir != build_dir {
+            dirs.push(host_build_dir);
+        }
+    }
+    Ok(dirs)
+}
+
+#[cfg(feature = "embed-ipadic")]
+fn collect_export_candidates(
+    host: &NativeHost,
+    build_dir: &Path,
+    expected_version: &str,
+    candidates: &mut Vec<PathBuf>,
+) -> Result<(), Box<dyn Error>> {
+    if !host.exists(build_dir) {
+        return Ok(());
+    }
     for entry in host.list_dir(build_dir).map_err(|e| e.to_string())? {
         if entry.kind != EntryKind::Dir {
             continue;
@@ -79,7 +135,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .join(&hash_entry.name)
                     .join("out")
                     .join("lindera-ipadic");
-                if is_matching_export(&host, &dict_dir, expected_version) {
+                if is_matching_export(host, &dict_dir, expected_version) {
                     candidates.push(dict_dir);
                 }
             }
@@ -89,25 +145,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .join(&entry.name)
                 .join("out")
                 .join("lindera-ipadic");
-            if is_matching_export(&host, &dict_dir, expected_version) {
+            if is_matching_export(host, &dict_dir, expected_version) {
                 candidates.push(dict_dir);
             }
         }
-    }
-    candidates.sort();
-    let dict_dir = candidates
-        .first()
-        .ok_or("embed-ipadic is enabled but lindera-ipadic's exported dictionary was not found")?;
-    let dict_dir = dict_dir
-        .to_str()
-        .ok_or("lindera-ipadic output path is not valid UTF-8")?;
-
-    println!("cargo:rustc-env=TZLINT_IPADIC_RAW_DIR={dict_dir}");
-    for file in COMPONENT_FILES {
-        println!(
-            "cargo:rerun-if-changed={}",
-            Path::new(dict_dir).join(file).display()
-        );
     }
     Ok(())
 }
