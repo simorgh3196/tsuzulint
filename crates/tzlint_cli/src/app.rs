@@ -16,17 +16,19 @@
 //! document to **stdout** (a pass-through filter), so its progress/summary move to stderr to keep
 //! stdout a pure artifact; file fixes keep their progress on stdout as before.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use tzlint_ast::morphology::Lang;
 use tzlint_core::io::{MAX_CONFIG, MAX_FILE};
 use tzlint_core::{
-    Config, ConfigFormat, DictId, DictSource, DocumentCache, Host, MorphologyRegistry, Registry,
-    discover, lint_cached, lint_document, provision_dictionary, provision_dictionary_from_url,
+    CacheKey, Config, ConfigFormat, DictId, DictSource, DocumentCache, Host, MorphologyRegistry,
+    ProcessorConfig, RegionRules, Registry, cache_key_with_fingerprint, config_fingerprint,
+    discover, lint_document, provision_dictionary, provision_dictionary_from_url,
 };
 use tzlint_morphology_native::LinderaProvider;
-use tzlint_pdk::Diagnostic;
+use tzlint_pdk::{Diagnostic, WhitespaceProvider};
 
 use crate::cli::{Cli, Command, OutputFormat, RuleListFormat, RulesCommand};
 use crate::expand;
@@ -39,6 +41,96 @@ use crate::rules::{
 
 /// The path label used for diagnostics linted from standard input.
 const STDIN_LABEL: &str = "<stdin>";
+
+/// Precomputed per-extension lint plan (processor config, resolved rules, and the morphology
+/// cache fingerprint for those rules computed without provisioning a dictionary).
+struct Plan {
+    processor_config: ProcessorConfig,
+    region_rules: RegionRules,
+    morphology_fingerprint: Vec<u8>,
+}
+
+type PlanMap = BTreeMap<Option<String>, Plan>;
+
+/// A cache-missed file read and ready for linting.
+struct Miss {
+    idx: usize,
+    path: PathBuf,
+    ext: Option<String>,
+    source: String,
+    key: Option<CacheKey>,
+}
+
+fn normalized_ext(ext: Option<&str>) -> Option<String> {
+    ext.map(|e| e.to_ascii_lowercase())
+}
+
+/// Compute the cache key's morphology fingerprint for `rules` from the configured pin, without
+/// loading/provisioning the dictionary. A dummy provider with the same language and pin produces
+/// the exact same fingerprint `MorphologyRegistry::fingerprint` computes for a real registry.
+fn morphology_fingerprint_for(config: &Config, rules: &RegionRules) -> Vec<u8> {
+    let Some(morphology) = &config.morphology else {
+        return Vec::new();
+    };
+    let lang = match morphology.lang.as_str() {
+        "ja" => Lang::JA,
+        _ => return Vec::new(),
+    };
+    let mut registry = MorphologyRegistry::new();
+    registry.insert(
+        Box::new(WhitespaceProvider::new(lang)),
+        DictId::from_pin(morphology.pin),
+    );
+    registry.fingerprint(rules)
+}
+
+/// Precompute one [`Plan`] per distinct normalized extension in the run (plus `None` for stdin).
+fn build_plans(config: &Config, inputs: &expand::Inputs) -> PlanMap {
+    let mut plans = PlanMap::new();
+    let mut exts: Vec<Option<String>> = Vec::new();
+    if inputs.stdin {
+        exts.push(None);
+    }
+    for path in &inputs.files {
+        exts.push(normalized_ext(extension_of(path)));
+    }
+    for ext in exts {
+        if plans.contains_key(&ext) {
+            continue;
+        }
+        let pcfg = processor_config_for(config, ext.as_deref());
+        let rr = region_rules_for(config, ext.as_deref());
+        let morphology_fingerprint = morphology_fingerprint_for(config, &rr);
+        plans.insert(
+            ext,
+            Plan {
+                processor_config: pcfg,
+                region_rules: rr,
+                morphology_fingerprint,
+            },
+        );
+    }
+    plans
+}
+
+/// Lint one source using a precomputed plan.
+fn lint_with_plan(
+    registry: &Registry,
+    plan: &Plan,
+    morphology: Option<&MorphologyRegistry>,
+    ext: Option<&str>,
+    source: &str,
+) -> Result<Vec<Diagnostic>, String> {
+    lint_document(
+        ext,
+        source,
+        registry,
+        &plan.processor_config,
+        &plan.region_rules,
+        morphology,
+    )
+    .map_err(|e| e.to_string())
+}
 
 /// The three standard streams, bundled so the orchestration threads I/O as one value (and stays
 /// under the argument-count lint). `stdin` feeds the `-` source; `stdout` carries results, so its
@@ -123,7 +215,7 @@ fn build_morphology_registry(
     host: &dyn Host,
     cwd: &Path,
     config: &Config,
-    inputs: &expand::Inputs,
+    plans: &PlanMap,
 ) -> Result<Option<MorphologyRegistry>, String> {
     let Some(morphology) = &config.morphology else {
         return Ok(None);
@@ -145,16 +237,9 @@ fn build_morphology_registry(
     // overlays (a column may re-enable a base-disabled rule). Keying on the run's inputs rather than
     // `config.formats` avoids provisioning — and a fatal provision failure — for a morphology rule
     // scoped to a format not present in the run.
-    let needs_dict = inputs
-        .stdin
-        .then_some(None)
-        .into_iter()
-        .chain(inputs.files.iter().map(|p| extension_of(p)))
-        .any(|ext| {
-            region_rules_for(config, ext)
-                .required_langs()
-                .contains(&dict_lang)
-        });
+    let needs_dict = plans
+        .values()
+        .any(|plan| plan.region_rules.required_langs().contains(&dict_lang));
     if !needs_dict {
         return Ok(None);
     }
@@ -205,55 +290,237 @@ fn lint(
     let inputs = expand::expand(host, cwd, paths, &dir_exts);
     note_expansion(&inputs.notes, stderr);
 
-    // One morphology registry for the whole run, provisioned once — but only when configured AND a
-    // JA rule is active for the run's actual inputs (above). A provisioning failure aborts the run
-    // before any file is linted.
-    let morphology = build_morphology_registry(host, cwd, &config, &inputs)?;
+    // Precompute one plan per distinct extension (plus `None` for stdin) and fingerprint the
+    // config once for the whole run.
+    let plans = build_plans(&config, &inputs);
+    let config_fp = config_fingerprint(&config).ok();
 
     // Persistent cache: load the on-disk file (best-effort) so a repeat run on unchanged content
     // skips parse+lint, and write it back afterwards. `--no-cache` skips both ends. (stdin is
     // never cached — it has no stable path key — so it always takes the direct path below.)
     let cache_path = cwd.join(".tzlintcache");
     let mut cache = (!cli.no_cache).then(|| DocumentCache::load(host, &cache_path));
+    let mut outcomes: Vec<Option<Result<FileReport, (PathBuf, String)>>> =
+        (0..inputs.files.len()).map(|_| None).collect();
+
+    // Read stdin up front (preserving error ordering) but defer linting until morphology has been
+    // provisioned lazily below.
+    let stdin_source: Option<Result<String, String>> = if inputs.stdin {
+        Some(read_stdin(stdin))
+    } else {
+        None
+    };
+
+    // Read each file and check the persistent cache; only misses need parsing/linting.
+    let mut misses: Vec<Miss> = Vec::new();
+    for (idx, path) in inputs.files.iter().enumerate() {
+        note_unconfigured_format(&config, path, stderr);
+        let source = match host.read_to_string(path, MAX_FILE) {
+            Ok(source) => source,
+            Err(e) => {
+                outcomes[idx] = Some(Err((path.clone(), e.to_string())));
+                continue;
+            }
+        };
+        let ext = normalized_ext(extension_of(path));
+        let Some(plan) = plans.get(&ext) else {
+            outcomes[idx] = Some(Err((path.clone(), "missing lint plan".to_string())));
+            continue;
+        };
+        let key = if let (Some(cache), Some(fp)) = (cache.as_mut(), config_fp.as_ref()) {
+            let processor = registry
+                .for_ext(ext.as_deref())
+                .extensions()
+                .first()
+                .copied()
+                .unwrap_or("");
+            let rule_versions: Vec<(&str, &str)> = plan
+                .region_rules
+                .rule_ids()
+                .into_iter()
+                .map(|id| (id, ""))
+                .collect();
+            let key = cache_key_with_fingerprint(
+                &source,
+                processor,
+                fp,
+                &rule_versions,
+                &plan.morphology_fingerprint,
+            );
+            if let Some(diagnostics) = cache.get(&key) {
+                outcomes[idx] = Some(Ok(FileReport {
+                    path: path.clone(),
+                    source,
+                    diagnostics,
+                }));
+                continue;
+            }
+            Some(key)
+        } else {
+            None
+        };
+        misses.push(Miss {
+            idx,
+            path: path.clone(),
+            ext,
+            source,
+            key,
+        });
+    }
+
+    // Provision morphology lazily: only when there is actual lint work (stdin or a cache miss).
+    // A fully warm cache skips decompressing and loading the dictionary entirely.
+    let morphology = if inputs.stdin || !misses.is_empty() {
+        build_morphology_registry(host, cwd, &config, &plans)?
+    } else {
+        None
+    };
+
+    let stdin_result = stdin_source.map(|result| match result {
+        Ok(source) => match plans.get(&None) {
+            Some(plan) => lint_with_plan(&registry, plan, morphology.as_ref(), None, &source)
+                .map(|diagnostics| FileReport {
+                    path: PathBuf::from(STDIN_LABEL),
+                    source,
+                    diagnostics,
+                })
+                .map_err(|message| (PathBuf::from(STDIN_LABEL), message)),
+            None => Err((
+                PathBuf::from(STDIN_LABEL),
+                "missing lint plan for stdin".to_string(),
+            )),
+        },
+        Err(message) => Err((PathBuf::from(STDIN_LABEL), message)),
+    });
+
+    // Lint cache misses: sequentially or across worker threads when there are multiple files.
+    let jobs = cli
+        .jobs
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+        .max(1);
+    if !misses.is_empty() {
+        let results: Vec<(usize, Result<Vec<Diagnostic>, String>)> =
+            if jobs == 1 || misses.len() <= 1 {
+                misses
+                    .iter()
+                    .enumerate()
+                    .map(|(i, miss)| {
+                        let result = match plans.get(&miss.ext) {
+                            Some(plan) => lint_with_plan(
+                                &registry,
+                                plan,
+                                morphology.as_ref(),
+                                miss.ext.as_deref(),
+                                &miss.source,
+                            ),
+                            None => Err("missing lint plan".to_string()),
+                        };
+                        (i, result)
+                    })
+                    .collect()
+            } else {
+                let workers = jobs.min(misses.len());
+                let chunk_size = misses.len().div_ceil(workers);
+                let plans_ref = &plans;
+                let registry_ref = &registry;
+                let morphology_ref = morphology.as_ref();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for (chunk_idx, chunk) in misses.chunks(chunk_size).enumerate() {
+                        let base = chunk_idx * chunk_size;
+                        handles.push(scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .enumerate()
+                                .map(|(offset, miss)| {
+                                    let result = match plans_ref.get(&miss.ext) {
+                                        Some(plan) => lint_document(
+                                            miss.ext.as_deref(),
+                                            &miss.source,
+                                            registry_ref,
+                                            &plan.processor_config,
+                                            &plan.region_rules,
+                                            morphology_ref,
+                                        )
+                                        .map_err(|e| e.to_string()),
+                                        None => Err("missing lint plan".to_string()),
+                                    };
+                                    (base + offset, result)
+                                })
+                                .collect::<Vec<_>>()
+                        }));
+                    }
+                    let mut collected = Vec::new();
+                    let mut join_failed = false;
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(part) => collected.extend(part),
+                            Err(_) => join_failed = true,
+                        }
+                    }
+                    if join_failed {
+                        for i in 0..misses.len() {
+                            if !collected.iter().any(|(idx, _)| *idx == i) {
+                                collected.push((i, Err("lint worker thread failed".to_string())));
+                            }
+                        }
+                    }
+                    collected
+                })
+            };
+        for (miss_i, result) in results {
+            let Some(miss) = misses.get(miss_i) else {
+                continue;
+            };
+            match result {
+                Ok(diagnostics) => {
+                    if let (Some(cache), Some(key)) = (cache.as_mut(), miss.key) {
+                        cache.insert(key, diagnostics.clone());
+                    }
+                    outcomes[miss.idx] = Some(Ok(FileReport {
+                        path: miss.path.clone(),
+                        source: miss.source.clone(),
+                        diagnostics,
+                    }));
+                }
+                Err(message) => {
+                    outcomes[miss.idx] = Some(Err((miss.path.clone(), message)));
+                }
+            }
+        }
+    }
+
     let mut reports = Vec::with_capacity(inputs.files.len() + usize::from(inputs.stdin));
     let mut had_error = false;
     // stdin is reported first so the work order is fixed and the summary count is stable.
-    if inputs.stdin {
-        match read_stdin(stdin).and_then(|source| {
-            let diagnostics = lint_source(&registry, &config, morphology.as_ref(), None, &source)?;
-            Ok(FileReport {
-                path: PathBuf::from(STDIN_LABEL),
-                source,
-                diagnostics,
-            })
-        }) {
+    if let Some(result) = stdin_result {
+        match result {
             Ok(report) => reports.push(report),
-            Err(message) => {
-                let _ = writeln!(stderr, "error: {STDIN_LABEL}: {message}");
+            Err((path, message)) => {
+                let _ = writeln!(stderr, "error: {}: {message}", path.display());
                 had_error = true;
             }
         }
     }
-    for path in &inputs.files {
-        note_unconfigured_format(&config, path, stderr);
-        match read_and_lint(
-            &registry,
-            host,
-            cache.as_mut(),
-            morphology.as_ref(),
-            path,
-            &config,
-        ) {
+    for result in outcomes.into_iter().flatten() {
+        match result {
             Ok(report) => reports.push(report),
-            Err(message) => {
+            Err((path, message)) => {
                 let _ = writeln!(stderr, "error: {}: {message}", path.display());
                 had_error = true;
             }
         }
     }
 
-    // A cache write failure must not fail the run; the results are already correct.
-    if let Some(cache) = &cache
+    // Only persist when files produced new cache entries: stdin-only runs and warm-cache runs must
+    // not create or rewrite `.tzlintcache`.
+    if !inputs.files.is_empty()
+        && let Some(cache) = &cache
+        && cache.is_dirty()
         && let Err(e) = cache.save(host, &cache_path)
     {
         let _ = writeln!(
@@ -287,43 +554,6 @@ fn lint_exit_status(had_error: bool, has_findings: bool) -> ExitStatus {
     }
 }
 
-/// Read `path` through the host and lint it, via the cache when enabled or the processor seam
-/// ([`lint_document`]) otherwise. Both paths build the file's [`ProcessorConfig`] and
-/// [`RegionRules`] from its extension (so CSV/TSV columns are extracted and per-column rules
-/// applied; Markdown gets the base set and the Markdown processor).
-fn read_and_lint(
-    registry: &Registry,
-    host: &dyn Host,
-    cache: Option<&mut DocumentCache>,
-    morphology: Option<&MorphologyRegistry>,
-    path: &Path,
-    config: &Config,
-) -> Result<FileReport, String> {
-    let source = host
-        .read_to_string(path, MAX_FILE)
-        .map_err(|e| e.to_string())?;
-    let ext = extension_of(path);
-    let diagnostics = match cache {
-        Some(cache) => {
-            let pcfg = processor_config_for(config, ext);
-            let rr = region_rules_for(config, ext);
-            // The morphology registry is `Some` only when a dictionary is configured AND an enabled
-            // rule needs it; otherwise it is `None` and the cache key stays byte-identical to the
-            // pre-morphology key (the registry folds an empty fingerprint).
-            lint_cached(
-                cache, ext, &source, config, registry, &pcfg, &rr, morphology,
-            )
-            .map_err(|e| e.to_string())?
-        }
-        None => lint_source(registry, config, morphology, ext, &source)?,
-    };
-    Ok(FileReport {
-        path: path.to_path_buf(),
-        source,
-        diagnostics,
-    })
-}
-
 /// The extension of `path` (dot-less, as-is), or `None`. Case is preserved here; [`Registry::for_ext`]
 /// lowercases when matching.
 fn extension_of(path: &Path) -> Option<&str> {
@@ -338,19 +568,6 @@ fn discovery_extensions(config: &Config) -> Vec<String> {
         exts.push(fmt.clone()); // "csv" / "tsv"
     }
     exts
-}
-
-/// Lint one already-read source with the processor seam, given the file's extension.
-fn lint_source(
-    registry: &Registry,
-    config: &Config,
-    morphology: Option<&MorphologyRegistry>,
-    ext: Option<&str>,
-    source: &str,
-) -> Result<Vec<Diagnostic>, String> {
-    let pcfg = processor_config_for(config, ext);
-    let rr = region_rules_for(config, ext);
-    lint_document(ext, source, registry, &pcfg, &rr, morphology).map_err(|e| e.to_string())
 }
 
 /// `fix`: lint-and-fix each file to a fixpoint; write changed files in place (or just report
@@ -377,10 +594,13 @@ fn fix(
     let inputs = expand::expand(host, cwd, paths, &dir_exts);
     note_expansion(&inputs.notes, stderr);
 
+    // Precompute one plan per distinct extension (plus `None` for stdin).
+    let plans = build_plans(&config, &inputs);
+
     // One morphology registry for the whole fix run, provisioned once — but only when configured AND
     // a JA rule is active for the run's actual inputs (above); a provisioning failure aborts before
     // any file is touched.
-    let morphology = build_morphology_registry(host, cwd, &config, &inputs)?;
+    let morphology = build_morphology_registry(host, cwd, &config, &plans)?;
 
     // When stdin is a target, stdout carries the fixed stdin document (a pass-through filter), so
     // ALL progress/summary moves to stderr to keep stdout pure data. Without stdin, progress and
@@ -394,29 +614,43 @@ fn fix(
     if inputs.stdin {
         match read_stdin(stdin) {
             Ok(source) => {
-                let pcfg = processor_config_for(&config, None);
-                let rr = region_rules_for(&config, None);
-                let fixed =
-                    tzlint_core::fix(None, &source, &registry, &pcfg, &rr, morphology.as_ref());
-                let did_change = fixed != source;
-                if dry_run {
-                    if did_change {
-                        let _ = writeln!(stderr, "would fix {STDIN_LABEL}");
-                    }
-                } else {
-                    write!(stdout, "{fixed}").map_err(|e| e.to_string())?;
-                    let _ = writeln!(
-                        stderr,
-                        "{} {STDIN_LABEL}",
-                        if did_change {
-                            "fixed"
+                let plan = plans
+                    .get(&None)
+                    .ok_or_else(|| "missing lint plan for stdin".to_string())?;
+                match tzlint_core::try_fix(
+                    None,
+                    &source,
+                    &registry,
+                    &plan.processor_config,
+                    &plan.region_rules,
+                    morphology.as_ref(),
+                ) {
+                    Ok(fixed) => {
+                        let did_change = fixed != source;
+                        if dry_run {
+                            if did_change {
+                                let _ = writeln!(stderr, "would fix {STDIN_LABEL}");
+                            }
                         } else {
-                            "no changes for"
+                            write!(stdout, "{fixed}").map_err(|e| e.to_string())?;
+                            let _ = writeln!(
+                                stderr,
+                                "{} {STDIN_LABEL}",
+                                if did_change {
+                                    "fixed"
+                                } else {
+                                    "no changes for"
+                                }
+                            );
                         }
-                    );
-                }
-                if did_change {
-                    changed += 1;
+                        if did_change {
+                            changed += 1;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = writeln!(stderr, "error: {STDIN_LABEL}: {e}");
+                        had_error = true;
+                    }
                 }
             }
             Err(message) => {
@@ -438,12 +672,25 @@ fn fix(
                 continue;
             }
         };
-        // `fix` parses internally and returns the source unchanged on a parse failure, so the
-        // only failure to handle here is the write below.
-        let ext = extension_of(path);
-        let pcfg = processor_config_for(&config, ext);
-        let rr = region_rules_for(&config, ext);
-        let fixed = tzlint_core::fix(ext, &source, &registry, &pcfg, &rr, morphology.as_ref());
+        let ext = normalized_ext(extension_of(path));
+        let plan = plans
+            .get(&ext)
+            .ok_or_else(|| format!("missing lint plan for {}", path.display()))?;
+        let fixed = match tzlint_core::try_fix(
+            ext.as_deref(),
+            &source,
+            &registry,
+            &plan.processor_config,
+            &plan.region_rules,
+            morphology.as_ref(),
+        ) {
+            Ok(fixed) => fixed,
+            Err(e) => {
+                let _ = writeln!(stderr, "error: {}: {e}", path.display());
+                had_error = true;
+                continue;
+            }
+        };
         if fixed == source {
             continue;
         }
@@ -719,6 +966,7 @@ mod tests {
     struct MockHost {
         files: RefCell<HashMap<PathBuf, String>>,
         dirs: RefCell<HashMap<PathBuf, Vec<DirEntry>>>,
+        writes: RefCell<usize>,
     }
 
     impl MockHost {
@@ -726,6 +974,7 @@ mod tests {
             MockHost {
                 files: RefCell::new(HashMap::new()),
                 dirs: RefCell::new(HashMap::new()),
+                writes: RefCell::new(0),
             }
         }
         fn with(path: &str, contents: &str) -> Self {
@@ -780,6 +1029,7 @@ mod tests {
             }
         }
         fn write_atomic(&self, path: &Path, contents: &[u8]) -> Result<(), IoError> {
+            *self.writes.borrow_mut() += 1;
             let text =
                 String::from_utf8(contents.to_vec()).map_err(|e| IoError::Other(e.to_string()))?;
             self.files.borrow_mut().insert(path.to_path_buf(), text);
@@ -806,6 +1056,7 @@ mod tests {
             config: None,
             verbose: false,
             no_cache: false,
+            jobs: None,
         }
     }
 
@@ -1826,6 +2077,121 @@ mod tests {
         c.config = Some(PathBuf::from("c.json"));
         let (status, _out, _err) = run_capture(&c, &host);
         assert_eq!(status, ExitStatus::Clean);
+    }
+
+    #[test]
+    fn lint_stdin_only_does_not_create_cache_file() {
+        let host = MockHost::new();
+        let c = lint_cli("-", OutputFormat::Text);
+        let (status, _out, _err) = run_capture_stdin(&c, &host, "# 見出し\n\n本文。\n".as_bytes());
+        assert_eq!(status, ExitStatus::Clean);
+        assert!(host.read("/work/.tzlintcache").is_none());
+    }
+
+    #[test]
+    fn warm_cache_run_does_not_rewrite_cache_file() {
+        let host = MockHost::with("a.md", "ﾊﾛｰ\n");
+        let (s1, _out1, _e1) = run_capture(&lint_cli("a.md", OutputFormat::Text), &host);
+        assert!(host.read("/work/.tzlintcache").is_some());
+        let writes_after_first = *host.writes.borrow();
+        let (s2, _out2, _e2) = run_capture(&lint_cli("a.md", OutputFormat::Text), &host);
+        assert_eq!(s1, s2);
+        assert_eq!(
+            *host.writes.borrow(),
+            writes_after_first,
+            "a warm-cache run must not rewrite .tzlintcache"
+        );
+    }
+
+    #[test]
+    fn warm_cache_hit_skips_morphology_provisioning() {
+        // Seed a valid cache entry for a morphology-configured run whose dictionary cannot be
+        // provisioned. The warm hit must skip the dictionary entirely (lazy provisioning).
+        let host = MockHost::new();
+        let source = "私は彼は来た。\n";
+        host.put("a.md", source);
+        let config_json = format!(
+            r#"{{ "language": "ja", "morphology": {{ "path": "ja.dict.zst", "pin": "{PIN64}" }} }}"#
+        );
+        host.put("c.json", &config_json);
+
+        let config = Config::parse(&config_json, ConfigFormat::Json).unwrap();
+        let rr = crate::rules::region_rules_for(&config, Some("md"));
+        let fp = config_fingerprint(&config).unwrap();
+        let rule_versions: Vec<(&str, &str)> =
+            rr.rule_ids().into_iter().map(|id| (id, "")).collect();
+        let mut reg = MorphologyRegistry::new();
+        reg.insert(
+            Box::new(WhitespaceProvider::new(Lang::JA)),
+            DictId::from_pin([0u8; 32]),
+        );
+        let morph_fp = reg.fingerprint(&rr);
+        let key = cache_key_with_fingerprint(source, "md", &fp, &rule_versions, &morph_fp);
+        let mut cache = DocumentCache::new();
+        cache.insert(key, Vec::new());
+        cache.save(&host, Path::new("/work/.tzlintcache")).unwrap();
+
+        let mut c = lint_cli("a.md", OutputFormat::Text);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+    }
+
+    #[test]
+    fn fix_surfaces_parse_error_for_a_file() {
+        let deep = format!("{}x\n", "> ".repeat(1001));
+        let host = MockHost::with("a.md", &deep);
+        let (status, _out, err) = run_capture(
+            &cli(Command::Fix {
+                paths: vec![PathBuf::from("a.md")],
+                dry_run: false,
+            }),
+            &host,
+        );
+        assert_eq!(status, ExitStatus::Error);
+        assert!(err.contains("parse error"), "{err}");
+    }
+
+    #[test]
+    fn fix_surfaces_parse_error_for_stdin() {
+        let deep = format!("{}x\n", "> ".repeat(1001));
+        let host = MockHost::new();
+        let c = cli(Command::Fix {
+            paths: vec![PathBuf::from("-")],
+            dry_run: false,
+        });
+        let (status, out, err) = run_capture_stdin(&c, &host, deep.as_bytes());
+        assert_eq!(status, ExitStatus::Error);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("parse error"), "{err}");
+    }
+
+    #[test]
+    fn parallel_lint_matches_single_threaded_results() {
+        let host = ja_host("b.md", "ﾊﾛｰ\n");
+        host.put("a.md", "# 見出し\n\n本文。\n");
+        host.put("c.md", "# 見出し\n\nﾊﾛｰ\n");
+        let paths = vec![
+            PathBuf::from("a.md"),
+            PathBuf::from("b.md"),
+            PathBuf::from("c.md"),
+        ];
+        let mut sequential = cli(Command::Lint {
+            paths: paths.clone(),
+            format: OutputFormat::Json,
+        });
+        sequential.no_cache = true;
+        sequential.jobs = Some(1);
+        let (s1, out1, _e1) = run_capture(&sequential, &host);
+        let mut parallel = cli(Command::Lint {
+            paths,
+            format: OutputFormat::Json,
+        });
+        parallel.no_cache = true;
+        parallel.jobs = Some(4);
+        let (s2, out2, _e2) = run_capture(&parallel, &host);
+        assert_eq!(s1, s2);
+        assert_eq!(out1, out2);
     }
 
     #[test]

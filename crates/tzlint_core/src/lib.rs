@@ -33,7 +33,8 @@ pub mod prh;
 pub mod processor;
 
 pub use cache::{
-    CacheError, CacheKey, CacheKeyInput, DocumentCache, document_cache_key, lint_cached,
+    CacheError, CacheKey, CacheKeyInput, DocumentCache, cache_key_with_fingerprint,
+    config_fingerprint, document_cache_key, lint_cached,
 };
 pub use config::{
     CONFIG_SCHEMA, ColumnConfig, Config, ConfigError, ConfigFormat, DictSource, DiscoveredConfig,
