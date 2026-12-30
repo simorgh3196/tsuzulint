@@ -532,11 +532,18 @@ unsafe fn lint_pack(
                                     Some(opts) => {
                                         let expected_id = String::from(rule_id);
                                         drop(probe);
-                                        factory(Some(opts)).map_err(|message| {
+                                        let rebuilt = factory(Some(opts)).map_err(|message| {
                                             format!(
                                                 "failed to construct rule '{expected_id}': {message}"
                                             )
-                                        })?
+                                        })?;
+                                        if rebuilt.meta().id.as_str() != expected_id {
+                                            return Err(format!(
+                                                "rule factory probed id '{expected_id}' but returned '{}' with options",
+                                                rebuilt.meta().id.as_str()
+                                            ));
+                                        }
+                                        rebuilt
                                     }
                                 };
                                 selected.push((RuleSlot::Owned(rule), severity, options_json));
@@ -2164,6 +2171,45 @@ mod tests {
                 .diagnostics
                 .iter()
                 .all(|d| d.rule_id.as_str() == "macro/overridden-on")
+        );
+    }
+
+    #[test]
+    fn unnamed_factory_changing_rule_id_with_options_is_rejected() {
+        let ast_bytes = to_archive(&sample_ast()).unwrap();
+        let run_config = RunConfigV1 {
+            active_rules: vec![ActiveRuleConfig {
+                rule_id: String::from("pack/a"),
+                severity: WireSeverity::Warning,
+                options_json: Some(String::from("{}")),
+            }],
+        };
+        let rc_bytes = to_archive_run_config(&run_config).unwrap();
+        let mut builder = InterfaceDirectoryBuilder::new();
+        builder
+            .add(IFACE_AST_CORE, AST_CORE_MAJOR, 0, ast_bytes.as_slice())
+            .unwrap();
+        builder
+            .add(IFACE_RUN_CONFIG, RUN_CONFIG_MAJOR, 0, rc_bytes.as_slice())
+            .unwrap();
+        let dir = builder.finish_aligned().unwrap();
+
+        let descriptors = [RuleDescriptor::from_factory(
+            |options| match options {
+                None => Ok(box_rule(OptionsRule::new("pack/a"))),
+                Some(_) => Ok(box_rule(OptionsRule::new("pack/b"))),
+            },
+            true,
+        )];
+        let encoded = unsafe { handle_lint_dir_pack(&descriptors, dir.as_slice()) };
+        let decoded = decode_diagnostics(encoded.as_slice());
+        let error = decoded
+            .error
+            .as_deref()
+            .expect("factory returning a different rule id with options must error");
+        assert!(
+            error.contains("pack/a") && error.contains("pack/b"),
+            "unexpected error: {error}"
         );
     }
 }

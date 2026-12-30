@@ -33,7 +33,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -637,7 +637,8 @@ impl CompiledPlugin {
             return Ok(Vec::new());
         }
         let inner = &self.inner;
-        let mut seen_active = HashSet::with_capacity(active_rules.len());
+        let mut active_by_id: HashMap<&str, &ActiveRuleConfig> =
+            HashMap::with_capacity(active_rules.len());
         for config in active_rules {
             if inner.metadata.rule(config.rule_id.as_str()).is_none() {
                 return Err(PluginHostError::InvalidDiagnostic(format!(
@@ -645,7 +646,10 @@ impl CompiledPlugin {
                     config.rule_id
                 )));
             }
-            if !seen_active.insert(config.rule_id.as_str()) {
+            if active_by_id
+                .insert(config.rule_id.as_str(), config)
+                .is_some()
+            {
                 return Err(PluginHostError::InvalidDiagnostic(format!(
                     "duplicate active rule '{}' in run configuration",
                     config.rule_id
@@ -755,14 +759,11 @@ impl CompiledPlugin {
             let text = ast.text();
             for diagnostic in response.diagnostics.iter() {
                 let rule_id = diagnostic.rule_id.as_str();
-                let config = active_rules
-                    .iter()
-                    .find(|config| config.rule_id.as_str() == rule_id)
-                    .ok_or_else(|| {
-                        PluginHostError::InvalidDiagnostic(format!(
-                            "diagnostic rule_id '{rule_id}' is not active for this call"
-                        ))
-                    })?;
+                let config = active_by_id.get(rule_id).copied().ok_or_else(|| {
+                    PluginHostError::InvalidDiagnostic(format!(
+                        "diagnostic rule_id '{rule_id}' is not active for this call"
+                    ))
+                })?;
                 validate_diagnostic(diagnostic, rule_id, text)?;
                 let mut decoded = decode_diagnostic(diagnostic);
                 decoded.severity = decode_wire_severity(config.severity);

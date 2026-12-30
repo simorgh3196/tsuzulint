@@ -16,6 +16,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use serde_json::Value;
 use tzlint_ast::morphology::Lang;
@@ -197,8 +198,8 @@ pub struct RuleInfo {
     pub is_plugin: bool,
     /// The plugin rule description, when `is_plugin`.
     pub description: Option<String>,
-    /// The plugin version string, when `is_plugin`.
-    pub plugin_version: Option<String>,
+    /// The plugin version string, when `is_plugin` (shared across every rule in a pack).
+    pub plugin_version: Option<Arc<str>>,
     /// Whether the rule runs when configuration does not explicitly mention it.
     pub default_enabled: bool,
     /// Whether the rule is disabled by an explicit `rules.<id>: false` entry.
@@ -271,7 +272,7 @@ fn plugin_rule_info_for(config: &Config, entry: &PluginRuleEntrySource) -> RuleI
         options,
         is_plugin: true,
         description: Some(entry.description.clone()),
-        plugin_version: Some(entry.plugin_version.clone()),
+        plugin_version: Some(Arc::clone(&entry.plugin_version)),
         default_enabled: entry.default_enabled,
         disabled_by_config,
     }

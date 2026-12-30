@@ -7,7 +7,7 @@
 //! AST (and optional morphology archive) **once per document or cell**, so plugins never force a
 //! re-serialization and never cross the host/guest boundary per node.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use tzlint_ast::morphology::Lang;
@@ -96,20 +96,18 @@ pub trait PluginRule: Send + Sync {
         if active.is_empty() {
             return Ok(Vec::new());
         }
+        let active_by_id: HashMap<&RuleId, Severity> = active
+            .iter()
+            .map(|config| (&config.rule_id, config.severity))
+            .collect();
         let mut diagnostics = self.lint_archive(ast_archive, morphology_archive)?;
-        diagnostics.retain(|diagnostic| {
-            active
-                .iter()
-                .any(|config| config.rule_id == diagnostic.rule_id)
+        diagnostics.retain_mut(|diagnostic| {
+            let Some(&severity) = active_by_id.get(&diagnostic.rule_id) else {
+                return false;
+            };
+            diagnostic.severity = severity;
+            true
         });
-        for diagnostic in &mut diagnostics {
-            if let Some(config) = active
-                .iter()
-                .find(|config| config.rule_id == diagnostic.rule_id)
-            {
-                diagnostic.severity = config.severity;
-            }
-        }
         Ok(diagnostics)
     }
 
@@ -182,9 +180,11 @@ pub fn resolve_plugins(
         if active_metas.is_empty() {
             continue;
         }
+        let active_ids: HashSet<RuleId> = active_metas.iter().map(|meta| meta.id.clone()).collect();
         resolved.push(Arc::new(ConfiguredPlugin {
             inner: Arc::clone(plugin),
             active_metas,
+            active_ids,
             active_configs,
         }));
     }
@@ -194,6 +194,7 @@ pub fn resolve_plugins(
 struct ConfiguredPlugin {
     inner: Arc<dyn PluginRule>,
     active_metas: Vec<RuleMeta>,
+    active_ids: HashSet<RuleId>,
     active_configs: Vec<PluginRuleConfig>,
 }
 
@@ -219,7 +220,7 @@ impl PluginRule for ConfiguredPlugin {
     ) -> Result<Vec<Diagnostic>, String> {
         let narrowed: Vec<PluginRuleConfig> = active
             .iter()
-            .filter(|cfg| self.active_metas.iter().any(|meta| meta.id == cfg.rule_id))
+            .filter(|cfg| self.active_ids.contains(&cfg.rule_id))
             .cloned()
             .collect();
         if narrowed.is_empty() {

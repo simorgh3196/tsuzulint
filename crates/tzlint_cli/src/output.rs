@@ -254,13 +254,24 @@ pub fn render_sarif(writer: &mut dyn Write, reports: &[FileReport]) -> io::Resul
 
 use crate::rules::RuleInfo;
 
+/// Maximum padding width for the rule ID column in `rules list` text output.
+///
+/// Caps the `{:<width$}` format width well below Rust's `u16::MAX` formatting-width ceiling so a
+/// huge untrusted plugin rule ID cannot panic `writeln!`, while still rendering the full ID.
+const MAX_RULE_ID_COLUMN_WIDTH: usize = 120;
+
 /// Render the rule list as aligned `id  on|off  severity` columns, then a summary line.
 pub fn render_rule_list_text(writer: &mut dyn Write, infos: &[RuleInfo]) -> io::Result<()> {
     let rendered_ids: Vec<Cow<'_, str>> = infos
         .iter()
         .map(|info| sanitize_terminal_text(info.id.as_ref()))
         .collect();
-    let id_width = rendered_ids.iter().map(|id| id.len()).max().unwrap_or(0);
+    let id_width = rendered_ids
+        .iter()
+        .map(|id| id.len())
+        .max()
+        .unwrap_or(0)
+        .min(MAX_RULE_ID_COLUMN_WIDTH);
     let enabled = infos.iter().filter(|info| info.enabled).count();
     let plugin_count = infos.iter().filter(|info| info.is_plugin).count();
     let builtin_count = infos.len().saturating_sub(plugin_count);
@@ -739,10 +750,30 @@ mod tests {
             options: None,
             is_plugin: true,
             description: Some(String::from("Plugin rule description")),
-            plugin_version: Some(String::from("1.2.3")),
+            plugin_version: Some(std::sync::Arc::from("1.2.3")),
             default_enabled: true,
             disabled_by_config: false,
         }
+    }
+
+    #[test]
+    fn rule_list_text_handles_oversized_plugin_id_without_panicking() {
+        let long_id = format!("acme/{}", "a".repeat(65_536));
+        let info = RuleInfo {
+            id: Cow::Owned(long_id.clone()),
+            enabled: true,
+            severity: Severity::Warning,
+            severity_overridden: false,
+            options: None,
+            is_plugin: true,
+            description: Some(String::from("Long id")),
+            plugin_version: Some(std::sync::Arc::from("0.1.0")),
+            default_enabled: true,
+            disabled_by_config: false,
+        };
+        let out = render_to_string(|w| render_rule_list_text(w, &[info]));
+        assert!(out.contains(&long_id));
+        assert!(out.contains("0 built-in rule(s), 1 plugin rule(s), 1 enabled"));
     }
 
     #[test]
@@ -782,7 +813,7 @@ mod tests {
             options: None,
             is_plugin: true,
             description: Some(String::from("desc \u{1b}[31mred\r\n")),
-            plugin_version: Some(String::from("1.0.0\u{9b}2J")),
+            plugin_version: Some(std::sync::Arc::from("1.0.0\u{9b}2J")),
             default_enabled: false,
             disabled_by_config: false,
         };
@@ -810,7 +841,7 @@ mod tests {
             options: Some(json!({ "word": "TODO" })),
             is_plugin: true,
             description: Some(String::from("Checks TODO")),
-            plugin_version: Some(String::from("0.1.0")),
+            plugin_version: Some(std::sync::Arc::from("0.1.0")),
             default_enabled: false,
             disabled_by_config: false,
         };

@@ -103,8 +103,9 @@ pub(crate) struct PluginRuleEntrySource {
     pub(crate) default_enabled: bool,
     /// Human-readable description from plugin metadata (untrusted).
     pub(crate) description: String,
-    /// Plugin version string from plugin metadata (untrusted).
-    pub(crate) plugin_version: String,
+    /// Plugin version string from plugin metadata (untrusted), shared across every rule in
+    /// the pack via `Arc<str>` so large packs cannot amplify version-string allocations.
+    pub(crate) plugin_version: Arc<str>,
 }
 
 /// A compiled plugin source shared by the base and per-column adapters.
@@ -299,7 +300,7 @@ pub(crate) fn load_plugins_detailed(
         let compiled = CompiledPlugin::from_bytes(&wasm_bytes)
             .map_err(|error| format!("plugin '{}': {error}", entry.path))?;
         let metadata = compiled.metadata();
-        let plugin_version = metadata.plugin_version.clone();
+        let plugin_version: Arc<str> = Arc::from(metadata.plugin_version.as_str());
         let mut rules = Vec::with_capacity(metadata.rules.len());
         for rule_metadata in &metadata.rules {
             let rule_id = &rule_metadata.rule_id;
@@ -324,7 +325,7 @@ pub(crate) fn load_plugins_detailed(
                 rule_meta: rule_metadata.to_rule_meta(),
                 default_enabled: rule_metadata.default_enabled,
                 description: rule_metadata.description.clone(),
-                plugin_version: plugin_version.clone(),
+                plugin_version: Arc::clone(&plugin_version),
             });
         }
         sources.push(PluginSource {

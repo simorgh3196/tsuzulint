@@ -77,10 +77,12 @@ tzlint_pdk::export_plugin!(
 
 For a rule that takes configuration, use `rule_with_options = MyRule::from_options` instead
 of `rule = ...`. `from_options` receives the rule's optional `options` JSON as
-`Option<&str>` and returns `Result<Self, String>` (`Ok(rule)` on success or `Err(message)` to
-report invalid options back to the host); `Context::rule_options_json()` also returns that
-same JSON inside `check`/`finish`. Add `default_enabled = false` to make the rule opt-in (off
-by default until enabled in configuration):
+`Option<&str>` and returns `Result<Self, String>`. Because `tzlint_meta` always invokes
+`from_options(None)` to inspect metadata regardless of user configuration, `from_options(None)`
+must succeed with `Ok(default_rule)`; return `Err(message)` when `Some(json)` contains invalid
+options. `Context::rule_options_json()` also returns that same JSON inside `check`/`finish`.
+Add `default_enabled = false` to make the rule opt-in (off by default until enabled in
+configuration):
 
 ```rust
 tzlint_pdk::export_plugin!(
@@ -91,8 +93,9 @@ tzlint_pdk::export_plugin!(
 );
 ```
 
-Set `crate-type = ["cdylib"]` and depend on `tzlint_pdk` (plus `tzlint_ast` for node kinds
-and spans), then build the guest module:
+Set `crate-type = ["cdylib"]` and depend on `tzlint_pdk` and `tzlint_ast` (plus `serde_json`
+if your `from_options` parses JSON with `serde_json` as in the pack example below), then build
+the guest module:
 
 ```sh
 cargo build --release --target wasm32-unknown-unknown
@@ -104,13 +107,15 @@ cargo build --release --target wasm32-unknown-unknown
 rules. Each entry registers one rule with `rule = ...` or `rule_with_options = ...`, declares
 a required `description = "..."`, and can set `default_enabled = false` for an opt-in rule.
 Entries may also prefix `id = "..."` (matching `RuleMeta.id`) so the guest skips constructing
-inactive rules when `run-config` is present. This compact example combines the stateless
-`NoForbiddenWord` above with a configurable second rule:
+inactive rules when `run-config` is present.
+
+To combine the stateless `NoForbiddenWord` above with a configurable second rule in one crate,
+keep the `NoForbiddenWord` struct and its `Rule` implementation (without repeating the `use`
+imports) and replace the single-rule `export_plugin!` call with `export_plugin_pack!` (add
+`serde_json` to `Cargo.toml` for option parsing):
 
 ```rust
-use tzlint_ast::{NodeKind, Span};
-use tzlint_pdk::{Context, Fix, NodeRef, Rule, RuleMeta, Severity};
-
+// Alongside `NoForbiddenWord` and its `use` imports from above (replacing `export_plugin!`):
 struct NoTripleBang {
     meta: RuleMeta,
     replacement: String,
