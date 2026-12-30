@@ -14,6 +14,9 @@
 //! Surface search is conservative: every flagged substring is a genuine weak expression in
 //! Japanese technical writing. Report-only (no autofix).
 
+use std::sync::OnceLock;
+
+use aho_corasick::{AhoCorasick, MatchKind};
 use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
@@ -60,6 +63,21 @@ static DICT: &[Entry] = &[
     },
 ];
 
+/// Static Aho-Corasick automaton over [`DICT`] in leftmost-longest mode, built once on first
+/// use. Leftmost-longest reproduces the previous "longest match at the earliest position wins"
+/// deduplication deterministically: matches never overlap and a shorter phrase sharing a start
+/// with a longer one is suppressed. Pattern ids are the indices into [`DICT`].
+fn automaton() -> Option<&'static AhoCorasick> {
+    static AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(DICT.iter().map(|entry| entry.phrase))
+            .ok()
+    })
+    .as_ref()
+}
+
 /// Flags weak/uncertain expressions in Japanese technical writing.
 pub struct JaNoWeakPhrase {
     meta: RuleMeta,
@@ -93,45 +111,19 @@ impl Rule for JaNoWeakPhrase {
     fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
         let base = node.span().start;
         let text = node.text();
-
-        // For each dictionary entry, report every non-overlapping occurrence in the node text.
-        // Entries 3 (思う) and 4 (思います) share a prefix; we must avoid double-reporting the
-        // 思います case as also 思う. We handle this by checking longer phrases first and skipping
-        // the shorter "思う" match when "思います" already covers the same position.
-        //
-        // Strategy: collect all (byte_start, byte_end, message) hits for all entries, then emit
-        // only those not already covered by a longer match that starts at the same position.
-        let mut hits: Vec<(usize, usize, &'static str)> = Vec::new();
-
-        for entry in DICT {
-            let phrase_bytes = entry.phrase.len();
-            let mut search_from = 0usize;
-            while let Some(rel) = text[search_from..].find(entry.phrase) {
-                let abs = search_from + rel;
-                hits.push((abs, abs + phrase_bytes, entry.message));
-                search_from = abs + phrase_bytes;
-            }
-        }
-
-        if hits.is_empty() {
+        let Some(ac) = automaton() else {
             return;
-        }
+        };
 
-        // Deduplicate: if a shorter phrase starts at the same position as a longer phrase, drop
-        // the shorter one. Sort by start asc, then by length desc so that for equal starts the
-        // longest hit appears first.
-        hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-
-        let mut last_end = 0usize;
-        for (start, end, message) in hits {
-            if start < last_end {
-                // Overlapping with a previously emitted (longer) hit — skip.
+        // One pass over the block in leftmost-longest, non-overlapping order: no heap allocation
+        // per block, and a longer phrase wins at a shared start (so no double-reporting).
+        for found in ac.find_iter(text) {
+            let Some(entry) = DICT.get(found.pattern().as_usize()) else {
                 continue;
-            }
-            let abs_start = base.saturating_add(start as u32);
-            let abs_end = base.saturating_add(end as u32);
-            cx.report(Span::new(abs_start, abs_end), message);
-            last_end = end;
+            };
+            let abs_start = base.saturating_add(found.start() as u32);
+            let abs_end = base.saturating_add(found.end() as u32);
+            cx.report(Span::new(abs_start, abs_end), entry.message);
         }
     }
 }
@@ -203,5 +195,42 @@ mod tests {
     #[test]
     fn clean_text_is_not_flagged() {
         assert!(diagnose(&JaNoWeakPhrase::new(), "この手法は有効です。\n").is_empty());
+    }
+
+    #[test]
+    fn prefix_sharing_and_adjacent_phrases_match_without_overlap() {
+        // Adjacent phrases from the same dictionary all fire once each, with no overlap or
+        // double-reporting even though かも。/かもしれ share a prefix and 思う/思います overlap in
+        // their initial kanji.
+        let src = "正しいかも。かもしれないと思う。可能性を示唆している。\n";
+        let diags = diagnose(&JaNoWeakPhrase::new(), src);
+        assert_eq!(diags.len(), 4, "{diags:?}");
+        let matched: Vec<&str> = diags
+            .iter()
+            .map(|d| {
+                src.get(d.span.start as usize..d.span.end as usize)
+                    .unwrap_or("<bad span>")
+            })
+            .collect();
+        assert_eq!(
+            matched,
+            vec!["かも。", "かもしれ", "思う", "可能性を示唆している"]
+        );
+        for pair in diags.windows(2) {
+            let (Some(a), Some(b)) = (pair.first(), pair.get(1)) else {
+                continue;
+            };
+            assert!(a.span.end <= b.span.start, "spans overlap: {a:?} {b:?}");
+        }
+
+        // Repeated occurrences of the same phrase are all reported, non-overlapping.
+        let repeated = diagnose(&JaNoWeakPhrase::new(), "思う、思う、思います。\n");
+        assert_eq!(repeated.len(), 3, "{repeated:?}");
+        assert!(
+            repeated
+                .last()
+                .is_some_and(|d| d.message.contains("思います")),
+            "{repeated:?}"
+        );
     }
 }

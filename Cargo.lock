@@ -1936,6 +1936,7 @@ dependencies = [
 name = "tzlint_rules"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "proptest",
  "regex-lite",
  "serde_json",

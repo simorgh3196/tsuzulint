@@ -15,6 +15,7 @@
 //! non-panicking; a pattern it cannot compile (e.g. lookaround) is skipped at construction. It is a
 //! surface rule (no morphology) and JA-scoped (R5).
 
+use aho_corasick::AhoCorasick;
 use regex_lite::{Captures, Regex};
 use serde_json::Value;
 use tzlint_ast::NodeKind;
@@ -35,10 +36,25 @@ struct Term {
     regexes: Vec<Regex>,
 }
 
+/// One literal pattern in the flattened pattern list searched by the Aho-Corasick automaton.
+struct LiteralEntry {
+    /// The disallowed spelling, matched verbatim and case-sensitively.
+    pattern: String,
+    /// Index into [`JaPrh::terms`] of the term that owns this pattern (for `expected`/fix).
+    term_index: usize,
+}
+
+/// Maximum pattern count served by the stack-allocated per-pattern cursor array in `check`.
+const LITERAL_STACK_CAP: usize = 64;
+
 /// Flags configured 表記ゆれ / terminology patterns and rewrites them to the expected spelling.
 pub struct JaPrh {
     meta: RuleMeta,
     terms: Vec<Term>,
+    /// Non-empty, non-degenerate literal patterns across all terms, in term/pattern order.
+    literals: Vec<LiteralEntry>,
+    /// One automaton over every literal pattern, compiled once at construction.
+    literal_ac: Option<AhoCorasick>,
 }
 
 impl JaPrh {
@@ -47,6 +63,8 @@ impl JaPrh {
         JaPrh {
             meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT]).for_language(Lang::JA),
             terms: Vec::new(),
+            literals: Vec::new(),
+            literal_ac: None,
         }
     }
 
@@ -81,6 +99,26 @@ impl JaPrh {
                 regexes,
             });
         }
+        // Flatten every usable literal pattern into one multi-pattern automaton so each node is
+        // scanned in a single pass regardless of how many terms are configured.
+        let mut entries: Vec<LiteralEntry> = Vec::new();
+        for (term_index, term) in rule.terms.iter().enumerate() {
+            for pattern in &term.literals {
+                // A pattern equal to the expected form would loop; skip the degenerate equal case
+                // and let the "already expected" check in `check` handle patterns contained in it.
+                if pattern.is_empty() || *pattern == term.expected {
+                    continue;
+                }
+                entries.push(LiteralEntry {
+                    pattern: pattern.clone(),
+                    term_index,
+                });
+            }
+        }
+        if !entries.is_empty() {
+            rule.literal_ac = AhoCorasick::new(entries.iter().map(|e| e.pattern.as_str())).ok();
+        }
+        rule.literals = entries;
         rule
     }
 }
@@ -100,46 +138,68 @@ impl Rule for JaPrh {
         let base = node.span().start;
         let text = node.text();
 
-        for term in &self.terms {
-            // Literal patterns: a verbatim, case-sensitive substring scan.
-            for pattern in &term.literals {
-                // A pattern equal to (or contained inside) the expected form would loop; skip the
-                // degenerate equal case and let the "already expected" check below handle the rest.
-                if pattern.is_empty() || *pattern == term.expected {
+        // Literal patterns: one pass over every configured literal pattern. Overlapping matches
+        // across *different* patterns (e.g. `サーバ` and `Webサーバ`) are all reported, while a
+        // per-pattern cursor preserves each pattern's non-overlapping scan semantics.
+        if let Some(ac) = self.literal_ac.as_ref() {
+            let mut stack_last_end = [0usize; LITERAL_STACK_CAP];
+            let use_stack = self.literals.len() <= LITERAL_STACK_CAP;
+            let mut heap_last_end: Vec<usize> = if use_stack {
+                Vec::new()
+            } else {
+                vec![0usize; self.literals.len()]
+            };
+
+            for found in ac.find_overlapping_iter(text) {
+                let pattern_id = found.pattern().as_usize();
+                let Some(slot) = (if use_stack {
+                    stack_last_end.get_mut(pattern_id)
+                } else {
+                    heap_last_end.get_mut(pattern_id)
+                }) else {
+                    continue;
+                };
+                if found.start() < *slot {
                     continue;
                 }
+                *slot = found.end();
+
+                let Some(entry) = self.literals.get(pattern_id) else {
+                    continue;
+                };
+                let Some(term) = self.terms.get(entry.term_index) else {
+                    continue;
+                };
+                let pattern = entry.pattern.as_str();
+                let expected = term.expected.as_str();
+                let off = found.start();
+
+                if is_already_expected(text, off, pattern, expected) {
+                    continue;
+                }
+                let span = tzlint_ast::Span::new(
+                    base.saturating_add(off as u32),
+                    base.saturating_add(found.end() as u32),
+                );
+                cx.report_with_fixes(
+                    span,
+                    message(pattern, expected),
+                    [Fix::replace(span, term.expected.clone())],
+                );
+            }
+        } else if !self.literals.is_empty() {
+            // Total fallback if automaton construction ever failed on an extreme dictionary.
+            for entry in &self.literals {
+                let Some(term) = self.terms.get(entry.term_index) else {
+                    continue;
+                };
+                let pattern = entry.pattern.as_str();
+                let expected = term.expected.as_str();
                 let mut from = 0usize;
-                while let Some(rel) = text
-                    .get(from..)
-                    .and_then(|rest| rest.find(pattern.as_str()))
-                {
+                while let Some(rel) = text.get(from..).and_then(|rest| rest.find(pattern)) {
                     let off = from + rel;
                     from = off + pattern.len();
-                    // Skip a match that already lies inside an occurrence of the expected spelling
-                    // (whether as prefix, suffix, or interior substring) — fixing it would
-                    // re-introduce the very pattern and break idempotence.
-                    let mut already_expected = false;
-                    let mut idx = 0usize;
-                    while idx < term.expected.len() {
-                        let Some(pos) = term.expected[idx..].find(pattern.as_str()) else {
-                            break;
-                        };
-                        let pos = idx + pos;
-                        if off >= pos
-                            && text
-                                .get(off - pos..)
-                                .is_some_and(|rest| rest.starts_with(term.expected.as_str()))
-                        {
-                            already_expected = true;
-                            break;
-                        }
-                        idx = pos
-                            + term.expected[pos..]
-                                .chars()
-                                .next()
-                                .map_or(1, char::len_utf8);
-                    }
-                    if already_expected {
+                    if is_already_expected(text, off, pattern, expected) {
                         continue;
                     }
                     let span = tzlint_ast::Span::new(
@@ -148,12 +208,14 @@ impl Rule for JaPrh {
                     );
                     cx.report_with_fixes(
                         span,
-                        message(pattern, &term.expected),
+                        message(pattern, expected),
                         [Fix::replace(span, term.expected.clone())],
                     );
                 }
             }
+        }
 
+        for term in &self.terms {
             // Regex patterns: each match's replacement is the `expected` template with its `$N`
             // capture references expanded. A zero-width match, or one whose replacement already
             // equals the matched text, is left alone (idempotent).
@@ -180,6 +242,31 @@ impl Rule for JaPrh {
             }
         }
     }
+}
+
+/// Returns `true` if the `pattern` match at `off` in `text` already lies inside an occurrence of
+/// `expected` (as prefix, suffix, or interior substring) so rewriting would break idempotency.
+fn is_already_expected(text: &str, off: usize, pattern: &str, expected: &str) -> bool {
+    let mut idx = 0usize;
+    while idx < expected.len() {
+        let Some(pos) = expected.get(idx..).and_then(|rest| rest.find(pattern)) else {
+            break;
+        };
+        let pos = idx + pos;
+        if off >= pos
+            && text
+                .get(off - pos..)
+                .is_some_and(|rest| rest.starts_with(expected))
+        {
+            return true;
+        }
+        idx = pos
+            + expected
+                .get(pos..)
+                .and_then(|rest| rest.chars().next())
+                .map_or(1, char::len_utf8);
+    }
+    false
 }
 
 /// Compile one `regexPatterns` entry (`{ source, ignoreCase?, multiline? }`) into a [`Regex`], or
@@ -463,6 +550,61 @@ mod tests {
             "regexPatterns": [{ "source": "a*" }]
         }]));
         assert!(diagnose(&rule, "bbb\n").is_empty());
+    }
+
+    #[test]
+    fn many_literal_terms_overlapping_patterns_and_idempotency() {
+        // 100+ terms: one per synthetic code token plus extra overlapping patterns and
+        // prefix/suffix/interior containment cases.
+        let mut terms: Vec<Value> = (0..120)
+            .map(|i| {
+                json!({
+                    "expected": format!("expected{i:03}"),
+                    "patterns": [format!("term{i:03}")],
+                })
+            })
+            .collect();
+        // Overlapping/distinct terms where one pattern is a suffix of another.
+        terms.push(json!({ "expected": "サーバー", "patterns": ["サーバ"] }));
+        terms.push(json!({ "expected": "Webサーバー", "patterns": ["Webサーバ"] }));
+        // Degenerate pattern equal to expected is ignored; contained pattern is idempotent.
+        terms.push(json!({ "expected": "same", "patterns": ["same"] }));
+        terms.push(json!({ "expected": "XJavaScript", "patterns": ["JavaScript"] }));
+        let rule = rule_with(Value::Array(terms));
+
+        let mut src = String::new();
+        for i in 0..120 {
+            src.push_str(&format!("term{i:03} "));
+        }
+        // Exact expected forms must not be flagged (prefix/suffix/interior idempotency).
+        src.push_str("サーバー Webサーバー XJavaScript same\n");
+        let diags = diagnose(&rule, &src);
+        assert_eq!(diags.len(), 120, "{diags:?}");
+        for (i, d) in diags.iter().enumerate() {
+            assert_eq!(d.fixes.len(), 1, "{d:?}");
+            assert_eq!(d.fixes[0].replacement, format!("expected{i:03}"));
+            let matched = src.get(d.span.start as usize..d.span.end as usize);
+            let expected_match = format!("term{i:03}");
+            assert_eq!(matched, Some(expected_match.as_str()));
+        }
+
+        // Overlapping distinct terms both fire at the same position, while the bare サーバ inside
+        // an existing Webサーバー is skipped as already-expected.
+        let overlap = diagnose(&rule, "Webサーバが速い。\n");
+        assert_eq!(overlap.len(), 2, "{overlap:?}");
+        let replacements: Vec<&str> = overlap
+            .iter()
+            .filter_map(|d| d.fixes.first().map(|f| f.replacement.as_str()))
+            .collect();
+        assert!(replacements.contains(&"サーバー"), "{replacements:?}");
+        assert!(replacements.contains(&"Webサーバー"), "{replacements:?}");
+
+        // Existing expected spelling is idempotent: no diagnosis and nothing to rewrite.
+        assert!(diagnose(&rule, "WebサーバーとサーバーとXJavaScriptとsame\n").is_empty());
+
+        // Repeated non-overlapping occurrences of one pattern are each reported once.
+        let repeated = diagnose(&rule, "term000 term000 term001\n");
+        assert_eq!(repeated.len(), 3, "{repeated:?}");
     }
 
     #[test]
