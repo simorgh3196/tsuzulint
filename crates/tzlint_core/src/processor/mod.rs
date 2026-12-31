@@ -2068,7 +2068,11 @@ foo,foo
         let source = "<!-- tzlint-disable acme/mock -->\nhello\n";
         let start = source.find("hello").expect("needle") as u32;
         let plugin = MockPlugin {
-            meta: RuleMeta::new("acme/mock", Severity::Warning, vec![NodeKind::TEXT]),
+            metas: vec![RuleMeta::new(
+                "acme/mock",
+                Severity::Warning,
+                vec![NodeKind::TEXT],
+            )],
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fingerprint: Vec::new(),

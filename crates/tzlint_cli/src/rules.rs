@@ -30,10 +30,7 @@ use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
 
 use crate::plugins::PluginRuleEntrySource;
 
-pub use tzlint::{
-    merge_rule_settings, resolve_rules, resolve_rules_from_map,
-    resolve_rules_from_map_with_default,
-};
+pub use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map_with_default};
 
 /// Whether **any** rule runs anywhere under `config`: the base set, or any column overlay
 /// (`formats.*.columns.*.rules`). A column overlay can re-enable a rule the base turned off, so a
@@ -441,7 +438,7 @@ mod tests {
         let enabled: Vec<&str> = infos
             .iter()
             .filter(|info| info.enabled)
-            .map(|info| info.id)
+            .map(|info| info.id.as_ref())
             .collect();
         assert_eq!(enabled, vec!["ja-prh"]);
         assert!(any_effective_rules(&config));

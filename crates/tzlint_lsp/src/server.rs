@@ -1521,10 +1521,14 @@ mod tests {
 
     #[test]
     fn plugins_remain_active_by_default_unless_turned_off_in_rules() {
+        use std::collections::BTreeMap;
+        use tzlint_core::RuleSetting;
+        use tzlint_pdk::{Diagnostic, RuleMeta, Severity};
+
         struct StubPlugin(RuleMeta);
         impl PluginRule for StubPlugin {
-            fn meta(&self) -> &RuleMeta {
-                &self.0
+            fn metas(&self) -> &[RuleMeta] {
+                std::slice::from_ref(&self.0)
             }
             fn lint_archive(
                 &self,
@@ -1544,11 +1548,11 @@ mod tests {
         )));
         let plugins = vec![plugin];
 
-        let active = active_plugins_for(&BTreeMap::new(), None, &plugins);
+        let active = resolve_plugins(&BTreeMap::new(), None, &plugins);
         assert_eq!(active.len(), 1, "listed plugin is active by default");
         let mut disabled = BTreeMap::new();
         disabled.insert(tzlint_pdk::RuleId::from("acme/plugin"), RuleSetting::Off);
-        assert!(active_plugins_for(&disabled, None, &plugins).is_empty());
+        assert!(resolve_plugins(&disabled, None, &plugins).is_empty());
         let mut enabled = BTreeMap::new();
         enabled.insert(
             tzlint_pdk::RuleId::from("acme/plugin"),
@@ -1557,12 +1561,12 @@ mod tests {
                 options: Value::Null,
             },
         );
-        assert_eq!(active_plugins_for(&enabled, None, &plugins).len(), 1);
+        assert_eq!(resolve_plugins(&enabled, None, &plugins).len(), 1);
 
         // Opt-in built-in mode does not turn off configured plugins.
         let opt_in = Config::parse(r#"{"default-rules":false}"#, ConfigFormat::Json).unwrap();
         assert_eq!(
-            active_plugins_for(&opt_in.rules, opt_in.document_lang(), &plugins).len(),
+            resolve_plugins(&opt_in.rules, opt_in.document_lang(), &plugins).len(),
             1
         );
     }
