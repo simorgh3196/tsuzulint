@@ -44,9 +44,10 @@ const PARSER_VERSION: &str = "markdown@1.0";
 /// The mdast → index-AST transform and enabled constructs. Bump on any change to the transform,
 /// the `NodeKind` mapping, or `parse_options` (GFM/frontmatter set).
 const AST_TRANSFORM_VERSION: &str = "v1";
-/// Engine traversal/dispatch and the diagnostic sort order. Bump on any change to
-/// `Engine::lint`'s walk or its `(span.start, span.end, rule_id, message)` ordering.
-const ENGINE_BEHAVIOR_VERSION: &str = "v2";
+/// Engine traversal/dispatch, diagnostic filtering behavior (including default-on comment
+/// directives), and diagnostic sort order. Bump on any change to `Engine::lint`'s walk,
+/// post-lint filtering semantics, or `(span.start, span.end, rule_id, message)` ordering.
+const ENGINE_BEHAVIOR_VERSION: &str = "v3";
 /// The frozen `AstCoreV1` ABI tag.
 const ASTCORE_VERSION: &str = "v1";
 
@@ -2149,5 +2150,42 @@ mod filters_cache_tests {
             ..Default::default()
         };
         assert_ne!(key_of(&a), key_of(&c));
+    }
+
+    #[test]
+    fn engine_behavior_version_invalidates_pre_filter_v2_cache_entries() {
+        assert_eq!(ENGINE_BEHAVIOR_VERSION, "v3");
+        // Verify the cache key embeds ENGINE_BEHAVIOR_VERSION ("v3") rather than the pre-filter
+        // "v2", so persisted v2 entries from before default-on comment filtering cannot be reused.
+        let content = "<!-- textlint-disable -->\nTODO\n";
+        let config = Config::default();
+        let current_key = document_cache_key(&CacheKeyInput {
+            content,
+            processor: "md",
+            config: &config,
+            rule_versions: &[],
+            morphology_fingerprint: &[],
+        })
+        .unwrap();
+
+        let mut legacy_hasher = Hasher::new_derive_key(KEY_CONTEXT);
+        legacy_hasher.update(&KEY_SCHEMA_VERSION.to_le_bytes());
+        put(
+            &mut legacy_hasher,
+            blake3::hash(content.as_bytes()).as_bytes(),
+        );
+        put(&mut legacy_hasher, b"md");
+        put(&mut legacy_hasher, &config_fingerprint(&config).unwrap());
+        let legacy_blob = format!(
+            "parser={PARSER_VERSION};transform={AST_TRANSFORM_VERSION};\
+             engine=v2;astcore={ASTCORE_VERSION}"
+        );
+        put(&mut legacy_hasher, legacy_blob.as_bytes());
+        legacy_hasher.update(&0u64.to_le_bytes());
+        legacy_hasher.update(&[0u8]);
+        put(&mut legacy_hasher, &[]);
+        let legacy_key = CacheKey(*legacy_hasher.finalize().as_bytes());
+
+        assert_ne!(current_key, legacy_key);
     }
 }

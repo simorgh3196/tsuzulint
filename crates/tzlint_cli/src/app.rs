@@ -384,6 +384,9 @@ pub fn run(cli: &Cli, host: &dyn Host, cwd: &Path, streams: &mut Streams) -> Exi
 /// - `Custom` keeps strict provisioning semantics: a failure aborts the run.
 /// - `Auto` uses the built-in default dictionary when an active rule needs a supported language
 ///   and auto-provisioning is not disabled by `--no-default-dictionary` / `TZLINT_NO_DEFAULT_DICT`.
+///   When `allow_default_network_fetch` is `false` (used by `tzlint lsp` so slow networks never
+///   stall editor startup past initialization timeouts), `Auto` loads only an already-cached
+///   verified dictionary and skips network fetch with a stderr note.
 ///   Automatic fetch failures warn on stderr and skip morphology so surface rules still run.
 fn build_morphology_registry(
     host: &dyn Host,
@@ -391,6 +394,7 @@ fn build_morphology_registry(
     cli: &Cli,
     config: &Config,
     plans: &PlanMap,
+    allow_default_network_fetch: bool,
     stderr: &mut dyn Write,
 ) -> Result<Option<MorphologyRegistry>, String> {
     let morphology = match &config.morphology {
@@ -408,7 +412,7 @@ fn build_morphology_registry(
                 return Ok(None);
             };
             let cache_dir = default_cache_dir(host, cwd);
-            let bytes = if host.supports_default_dict_fetch() {
+            let bytes = if allow_default_network_fetch && host.supports_default_dict_fetch() {
                 match provision_dictionary_from_url(host, &cache_dir, default.url, &pin) {
                     Ok(bytes) => bytes,
                     Err(error) => {
@@ -417,10 +421,17 @@ fn build_morphology_registry(
                     }
                 }
             } else {
-                // Network-free hosts can still consume a pre-cached default dictionary without
-                // attempting a fetch (or emitting a warning when none is present).
+                // Network-free hosts (and `tzlint lsp` startup, which must respond to `initialize`
+                // without waiting on a slow network fetch) still consume a pre-cached default
+                // dictionary immediately when present.
                 let cache_path = default_cache_path(&cache_dir, default);
                 let Ok(compressed) = host.read_bytes(&cache_path, MAX_DICT) else {
+                    if !allow_default_network_fetch && host.supports_default_dict_fetch() {
+                        let _ = writeln!(
+                            stderr,
+                            "note: default morphology dictionary is not cached yet; run `tzlint dict fetch` to enable morphology rules in LSP"
+                        );
+                    }
                     return Ok(None);
                 };
                 match decompress_dictionary(&compressed, &pin) {
@@ -483,6 +494,25 @@ fn dict_cmd(
             let (config, _base_dir) = load_config(cli, host, cwd, stderr)?;
             let (cache_dir, pin, bytes) = match &config.morphology {
                 MorphologySetting::Custom(morphology) => {
+                    if let Some(requested) = lang.as_deref() {
+                        let req_primary = requested
+                            .split(['-', '_'])
+                            .next()
+                            .unwrap_or(requested)
+                            .to_ascii_lowercase();
+                        let cfg_primary = morphology
+                            .lang
+                            .split(['-', '_'])
+                            .next()
+                            .unwrap_or(&morphology.lang)
+                            .to_ascii_lowercase();
+                        if req_primary != cfg_primary {
+                            return Err(format!(
+                                "configured morphology dictionary is for '{}', not '{}'",
+                                morphology.lang, requested
+                            ));
+                        }
+                    }
                     let cache_dir = cwd.join(".tzlint").join("dict");
                     let bytes = match &morphology.source {
                         DictSource::Path(path) => {
@@ -514,8 +544,8 @@ fn dict_cmd(
                     fetch_default_dictionary(host, cwd, default)?
                 }
             };
-            // Verify the container decompresses (the pin check happens inside provisioning).
-            let _ = bytes;
+            // Verify the decompressed bytes actually load as a morphology dictionary container.
+            let _ = registry_from_dictionary_bytes(&bytes, pin)?;
             let pin_hex = blake3::Hash::from(pin).to_hex().to_string();
             let cache_path = cache_dir.join(format!("{pin_hex}.dict"));
             writeln!(stdout, "cache: {}", cache_path.display()).map_err(|e| e.to_string())?;
@@ -654,7 +684,7 @@ fn lint(
     // Provision morphology lazily: only when there is actual lint work (stdin or a cache miss).
     // A fully warm cache skips decompressing and loading the dictionary entirely.
     let morphology = if inputs.stdin || !misses.is_empty() {
-        build_morphology_registry(host, cwd, cli, &config, &plans, stderr)?
+        build_morphology_registry(host, cwd, cli, &config, &plans, true, stderr)?
     } else {
         None
     };
@@ -915,7 +945,7 @@ fn fix(
     // One morphology registry for the whole fix run, provisioned once — but only when needed by the
     // run's actual inputs. `Custom` provisioning failures abort before any file is touched; `Auto`
     // failures warn and fall back to surface rules only.
-    let morphology = build_morphology_registry(host, cwd, cli, &config, &plans, stderr)?;
+    let morphology = build_morphology_registry(host, cwd, cli, &config, &plans, true, stderr)?;
 
     // When stdin is a target, stdout carries the fixed stdin document (a pass-through filter), so
     // ALL progress/summary moves to stderr to keep stdout pure data. Without stdin, progress and
@@ -1296,7 +1326,10 @@ fn lsp(
         Some("tsv".to_string()),
         plan_for(&config, Some("tsv"), &loaded_plugins)?,
     );
-    let morphology = build_morphology_registry(host, cwd, cli, &config, &plans, stderr)?;
+    // Do not block LSP initialization on a synchronous default-dictionary network fetch: an
+    // already-cached dictionary loads immediately, while a cold cache falls back to surface rules
+    // with a stderr note so editor clients never hit startup timeouts.
+    let morphology = build_morphology_registry(host, cwd, cli, &config, &plans, false, stderr)?;
     let md_rules = plans
         .remove(&None)
         .map(|plan| plan.region_rules)
@@ -2786,15 +2819,59 @@ mod tests {
         assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
     }
 
-    /// A valid zstd blob decompressing to a small payload (the same fixture used by the core dict
-    /// tests). Enough for provisioning's pin + decompression verification in CLI tests.
-    const DICT_ZST_FIXTURE: &[u8] = &[
+    /// A valid zstd blob decompressing to plain text (NOT a dictionary container), used to verify
+    /// that `dict fetch` rejects non-dictionary payloads even when the BLAKE3 pin matches.
+    const NOT_A_DICT_ZST_FIXTURE: &[u8] = &[
         0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58, 0x21, 0x02, 0x00, 0x74, 0x73, 0x75, 0x7a, 0x75, 0x6c,
         0x69, 0x6e, 0x74, 0x20, 0x6d, 0x6f, 0x72, 0x70, 0x68, 0x6f, 0x6c, 0x6f, 0x67, 0x79, 0x20,
         0x64, 0x69, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x61, 0x72, 0x79, 0x20, 0x66, 0x69, 0x78, 0x74,
         0x75, 0x72, 0x65, 0x20, 0xe2, 0x80, 0x94, 0x20, 0xe5, 0xbd, 0xa2, 0xe6, 0x85, 0x8b, 0xe7,
         0xb4, 0xa0, 0xe8, 0xbe, 0x9e, 0xe6, 0x9b, 0xb8, 0xe3, 0x83, 0x86, 0xe3, 0x82, 0xb9, 0xe3,
         0x83, 0x88, 0x85, 0x9e, 0x8c, 0x61,
+    ];
+
+    /// A minimal valid zstd-compressed lindera dictionary container (`TZDICTC2` built from a
+    /// single-entry dummy dictionary) that loads cleanly through
+    /// `LinderaProvider::from_dictionary_bytes`.
+    const DICT_ZST_FIXTURE: &[u8] = &[
+        0x28, 0xB5, 0x2F, 0xFD, 0xA4, 0x52, 0x04, 0x04, 0x00, 0xBC, 0x0C, 0x00, 0xB6, 0xD0, 0x3A,
+        0x2A, 0x90, 0x4D, 0x07, 0x8F, 0xFA, 0xFC, 0xFF, 0x7F, 0x74, 0xDD, 0xED, 0x4B, 0xF0, 0xC9,
+        0x96, 0x64, 0xD8, 0x52, 0x4E, 0x0D, 0x22, 0x48, 0x26, 0x6D, 0x24, 0x12, 0x05, 0x50, 0xF1,
+        0x41, 0x04, 0x28, 0xC0, 0x57, 0x72, 0xD0, 0xC5, 0xF4, 0x2C, 0xD0, 0x4F, 0x52, 0x32, 0x00,
+        0x2E, 0x00, 0x2D, 0x00, 0x8E, 0x83, 0xE4, 0x9A, 0x34, 0xDA, 0xFA, 0xA3, 0xBE, 0xBE, 0x55,
+        0x0A, 0xAF, 0xC3, 0xC1, 0x70, 0xEA, 0xB0, 0x2E, 0xAA, 0x14, 0xE2, 0x0E, 0x38, 0x03, 0x24,
+        0xF0, 0x40, 0xC0, 0xE1, 0x01, 0x27, 0x98, 0x05, 0x18, 0x73, 0x60, 0xC5, 0xCC, 0x19, 0x17,
+        0x38, 0x80, 0x4D, 0xB2, 0x89, 0x85, 0x92, 0xC9, 0x02, 0x11, 0xAC, 0xF1, 0x62, 0xDF, 0xD2,
+        0xDF, 0x79, 0xE1, 0x4B, 0x46, 0x43, 0x71, 0x2D, 0xD5, 0xFA, 0x55, 0x4A, 0xEA, 0x88, 0xA2,
+        0x92, 0x61, 0x3E, 0x33, 0x3E, 0xAA, 0xCD, 0xBF, 0xB2, 0x73, 0xF8, 0xEF, 0x37, 0x9F, 0x17,
+        0x63, 0xF1, 0x58, 0x40, 0x2E, 0xAF, 0xFF, 0x66, 0x94, 0x89, 0xAF, 0x39, 0xAC, 0x9D, 0xC6,
+        0x9E, 0x7C, 0x7B, 0x90, 0x66, 0xDB, 0x54, 0xFD, 0x6A, 0xF1, 0x55, 0xDA, 0x71, 0xC6, 0xE6,
+        0xA2, 0xC8, 0xBE, 0x95, 0x0E, 0x47, 0x56, 0xEB, 0x97, 0x9E, 0x58, 0x7A, 0x09, 0x11, 0x9D,
+        0xF4, 0x51, 0x3F, 0xF9, 0x11, 0x82, 0x3E, 0xB1, 0x46, 0x02, 0xCC, 0x82, 0x40, 0x8B, 0x99,
+        0x01, 0x2D, 0x06, 0x30, 0xA3, 0x0C, 0x5D, 0xDF, 0x76, 0xA8, 0xCD, 0x15, 0xB5, 0xD9, 0x4D,
+        0x5A, 0xFD, 0xEB, 0x5B, 0xF7, 0x3C, 0x67, 0xBA, 0xED, 0x9F, 0x2E, 0xE4, 0xC0, 0x1A, 0x2D,
+        0xA3, 0xDF, 0x7F, 0x6D, 0x29, 0x17, 0xF2, 0x2D, 0x71, 0x05, 0x4B, 0xA8, 0x01, 0x51, 0x01,
+        0x73, 0x2A, 0x30, 0x12, 0xC3, 0x1E, 0x63, 0x70, 0x44, 0x24, 0x19, 0x71, 0x76, 0x03, 0x02,
+        0x73, 0x20, 0x43, 0xC6, 0x58, 0x23, 0x90, 0x02, 0x8A, 0xA3, 0x89, 0x77, 0x72, 0x13, 0x16,
+        0x96, 0x9F, 0x1D, 0xBF, 0x36, 0xA0, 0x10, 0x17, 0x9E, 0x0C, 0xA3, 0x79, 0xB7, 0x1C, 0x57,
+        0x01, 0x5C, 0x48, 0xDA, 0xD2, 0x21, 0x98, 0xA2, 0x76, 0x30, 0xED, 0x51, 0x9E, 0xD8, 0x83,
+        0xAE, 0x18, 0x67, 0xF5, 0xB4, 0x34, 0xC9, 0xEC, 0x1F, 0xDC, 0xB9, 0xC1, 0x6A, 0x5B, 0xE9,
+        0x42, 0x01, 0xEF, 0xBB, 0xC4, 0xC0, 0x9A, 0x01, 0x5E, 0x8A, 0xE3, 0x7D, 0x71, 0xD5, 0xED,
+        0x45, 0xF3, 0xF8, 0xA7, 0xED, 0x57, 0xA3, 0x4E, 0x29, 0xE2, 0x0F, 0xED, 0x98, 0xF5, 0xC5,
+        0x93, 0xC3, 0x74, 0x03, 0xD0, 0xE3, 0xB3, 0x03, 0x08, 0x7A, 0x3E, 0x49, 0xF0, 0x20, 0xFD,
+        0xFC, 0xF0, 0x04, 0xA4, 0xCA, 0x3C, 0x33, 0x9A, 0x72, 0xF4, 0x38, 0x4D, 0x9C, 0xA4, 0xEC,
+        0xE8, 0xC0, 0xF9, 0xA7, 0x02, 0x58, 0xD7, 0x28, 0xCF, 0x6C, 0x83, 0x07, 0x6F, 0x73, 0xA2,
+        0x65, 0x3C, 0x08, 0x0F, 0xC7, 0x37, 0x6C, 0x1D, 0xC0, 0x0E, 0x49, 0x2E, 0x9B, 0xAB, 0x02,
+        0x00, 0x10, 0xFF, 0x05, 0x04, 0x00, 0x64, 0x04, 0x00, 0x04, 0x03, 0xFF, 0xFF, 0xFF, 0x7F,
+        0x03, 0x00, 0x01, 0x80, 0x02, 0x00, 0x00, 0x18, 0xFC, 0x26, 0xE5, 0x90, 0x8D, 0xE8, 0xA9,
+        0x9E, 0x00, 0xE5, 0x9B, 0xBA, 0xE6, 0x9C, 0x89, 0xE4, 0xB8, 0x80, 0xE8, 0x88, 0xAC, 0x00,
+        0x2A, 0xFF, 0xFF, 0x01, 0x44, 0x45, 0x46, 0x41, 0x55, 0x4C, 0x54, 0xFF, 0xFC, 0xFF, 0xFF,
+        0xFF, 0xE0, 0xDC, 0xFF, 0xFF, 0x02, 0x00, 0x1B, 0xC4, 0xCC, 0xC8, 0xFF, 0xFF, 0xFF, 0x1F,
+        0x00, 0x00, 0x00, 0x1A, 0xB0, 0x90, 0x9A, 0x98, 0x82, 0xC2, 0xCD, 0x20, 0x3B, 0x10, 0x9F,
+        0x65, 0x17, 0x40, 0x8A, 0x5D, 0x12, 0xA0, 0x3F, 0xB8, 0xB4, 0xEB, 0x9C, 0x20, 0x18, 0xF2,
+        0x3C, 0x97, 0x35, 0x78, 0x20, 0x0A, 0x37, 0x20, 0xA0, 0xB5, 0x09, 0x98, 0x35, 0x40, 0x99,
+        0xC8, 0x88, 0x43, 0x78, 0x60, 0x6E, 0x2F, 0xE8, 0x90, 0x2D, 0xD0, 0xCB, 0xEA, 0xDE, 0x40,
+        0x2A, 0xBD, 0x3D,
     ];
 
     #[test]
@@ -3012,10 +3089,80 @@ mod tests {
         c.config = Some(PathBuf::from("c.json"));
         let (status, out, err) = run_capture(&c, &host);
         assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
-        let expected_path = format!("/work/.tzlint/dict/{pin}.dict");
-        assert!(out.contains(&expected_path), "{out}");
+        let expected_path = Path::new("/work")
+            .join(".tzlint")
+            .join("dict")
+            .join(format!("{pin}.dict"));
+        let expected_str = expected_path.display().to_string();
+        assert!(out.contains(&expected_str), "{out}");
         assert!(out.contains(&pin), "{out}");
-        assert!(host.bytes.borrow().contains_key(Path::new(&expected_path)));
+        assert!(host.bytes.borrow().contains_key(&expected_path));
+    }
+
+    #[test]
+    fn dict_fetch_custom_path_rejects_mismatched_lang_flag() {
+        let host = MockHost::new();
+        host.put_bytes("/work/ja.dict.zst", DICT_ZST_FIXTURE);
+        let pin = blake3::hash(DICT_ZST_FIXTURE).to_hex().to_string();
+        host.put(
+            "c.json",
+            &format!(r#"{{ "morphology": {{ "path": "ja.dict.zst", "pin": "{pin}" }} }}"#),
+        );
+        let mut c = dict_fetch_cli(Some("en"));
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Error);
+        assert_eq!(status.code(), 2);
+        assert!(err.contains("for 'ja', not 'en'"), "{err}");
+    }
+
+    #[test]
+    fn dict_fetch_rejects_non_dictionary_zstd_payload() {
+        let host = MockHost::new();
+        host.put_bytes("/work/not-a-dict.zst", NOT_A_DICT_ZST_FIXTURE);
+        let pin = blake3::hash(NOT_A_DICT_ZST_FIXTURE).to_hex().to_string();
+        host.put(
+            "c.json",
+            &format!(r#"{{ "morphology": {{ "path": "not-a-dict.zst", "pin": "{pin}" }} }}"#),
+        );
+        let mut c = dict_fetch_cli(None);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture(&c, &host);
+        assert_eq!(status, ExitStatus::Error);
+        assert_eq!(status.code(), 2);
+        assert!(err.contains("morphology dictionary"), "{err}");
+    }
+
+    #[test]
+    fn lsp_auto_mode_does_not_fetch_default_dictionary_synchronously_on_cold_cache() {
+        let host = MockHost::new();
+        host.put("c.json", r#"{ "language": "ja" }"#);
+        host.enable_default_fetch(Err("slow network".to_string()));
+        let c = Cli {
+            command: Command::Lsp,
+            config: Some(PathBuf::from("c.json")),
+            verbose: false,
+            no_cache: false,
+            no_default_dictionary: false,
+            jobs: None,
+        };
+        let input = lsp_parity_input();
+        let mut stdin = std::io::Cursor::new(input);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut streams = Streams {
+            stdin: &mut stdin,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        };
+        let status = run(&c, &host, Path::new("/work"), &mut streams);
+        assert_eq!(status, ExitStatus::Clean);
+        assert!(
+            host.fetched_urls().is_empty(),
+            "LSP startup must not block on synchronous network fetch"
+        );
+        let err = String::from_utf8(stderr).unwrap();
+        assert!(err.contains("tzlint dict fetch"), "{err}");
     }
 
     #[test]

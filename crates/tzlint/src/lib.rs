@@ -324,6 +324,7 @@ impl Linter {
         RegionRules::base_only(rules)
             .with_plugins(plugins)
             .with_filters(self.config.filters.clone())
+            .with_rule_id_resolver(tzlint_rules::resolve_rule_id)
     }
 
     #[cfg(feature = "morphology")]
@@ -355,7 +356,7 @@ impl Linter {
         pin_hex: &str,
     ) -> Result<(), Error> {
         use tzlint_core::DictId;
-        if lang != "ja" {
+        if default_dictionary(lang).is_none() {
             return Err(Error::UnsupportedLanguage(lang.to_string()));
         }
         let pin = decode_pin(pin_hex)?;
@@ -1080,5 +1081,37 @@ mod tests {
             linter.fix_text("これは ダメです。\n").unwrap(),
             "これは ダメです。\n"
         );
+    }
+
+    #[test]
+    fn comment_directive_md_alias_suppresses_canonical_rule() {
+        let linter = Linter::from_config_json(
+            r#"{
+                "default-rules": false,
+                "rules": { "heading-increment": true }
+            }"#,
+        )
+        .unwrap();
+        let source = "# Top\n\n<!-- tzlint-disable-next-line MD001 -->\n### Skipped\n";
+        assert!(linter.lint_text(source).unwrap().is_empty());
+    }
+
+    #[cfg(feature = "morphology")]
+    #[test]
+    fn register_dictionary_accepts_bcp47_ja_variants() {
+        let mut linter = Linter::default();
+        for tag in ["ja", "JA", "ja-JP", "ja_JP"] {
+            let err = linter
+                .register_dictionary(tag, b"x", "not-a-hex-pin")
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidPin(_)),
+                "tag {tag} should pass language normalization and fail on pin, got: {err:?}"
+            );
+        }
+        let err = linter
+            .register_dictionary("ko-KR", b"x", &"0".repeat(64))
+            .unwrap_err();
+        assert!(matches!(err, Error::UnsupportedLanguage(_)));
     }
 }

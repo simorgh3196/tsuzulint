@@ -131,9 +131,9 @@ pub struct TermDictionary {
 
 /// One extended terminology entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawTermEntry")]
 pub struct TermEntry {
     /// The preferred spelling / replacement template.
-    #[serde(default)]
     pub expected: String,
     /// Literal disallowed spellings; `/source/flags` strings are also accepted by the rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -161,12 +161,66 @@ pub struct TermEntry {
     /// A custom diagnostic message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// Whether to emit autofix edits (default: `true`).
+    /// Whether to emit autofix edits (default: `true` when `expected` is provided; `false` when
+    /// `expected` is omitted).
     #[serde(default = "default_autofix", skip_serializing_if = "is_true")]
     pub autofix: bool,
     /// Test cases asserting that rewriting `from` produces `to`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub specs: Vec<PrhSpec>,
+}
+
+/// Wire-level deserialization helper for [`TermEntry`] so omitting `expected` is distinguished from
+/// an explicit `expected: ""`.
+///
+/// An omitted `expected` produces a diagnostic-only entry (`autofix: false`); explicitly combining
+/// `autofix: true` with an omitted `expected` is rejected so autofix can never silently delete
+/// matched prose.
+#[derive(Deserialize)]
+struct RawTermEntry {
+    #[serde(default)]
+    expected: Option<String>,
+    #[serde(default)]
+    patterns: Vec<String>,
+    #[serde(default, rename = "regexPatterns")]
+    regex_patterns: Vec<TermRegexPattern>,
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default, rename = "wordBoundary")]
+    word_boundary: bool,
+    #[serde(default, rename = "regexpMustEmpty")]
+    regexp_must_empty: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    autofix: Option<bool>,
+    #[serde(default)]
+    specs: Vec<PrhSpec>,
+}
+
+impl TryFrom<RawTermEntry> for TermEntry {
+    type Error = &'static str;
+
+    fn try_from(raw: RawTermEntry) -> Result<Self, Self::Error> {
+        let (expected, autofix) = match (raw.expected, raw.autofix) {
+            (Some(expected), autofix) => (expected, autofix.unwrap_or(true)),
+            (None, Some(true)) => {
+                return Err("`expected` is required when `autofix` is true");
+            }
+            (None, None | Some(false)) => (String::new(), false),
+        };
+        Ok(TermEntry {
+            expected,
+            patterns: raw.patterns,
+            regex_patterns: raw.regex_patterns,
+            allow: raw.allow,
+            word_boundary: raw.word_boundary,
+            regexp_must_empty: raw.regexp_must_empty,
+            message: raw.message,
+            autofix,
+            specs: raw.specs,
+        })
+    }
 }
 
 impl Default for TermEntry {
@@ -196,10 +250,6 @@ pub struct TermRegexPattern {
     /// The `m` flag — `^`/`$` match at line boundaries.
     #[serde(default, skip_serializing_if = "is_false")]
     pub multiline: bool,
-}
-
-fn default_autofix() -> bool {
-    true
 }
 
 /// `serde` `skip_serializing_if` helper: omit `false` boolean fields from serialized output.
@@ -305,9 +355,12 @@ pub fn parse_proofdict(text: &str, is_json: bool) -> Result<TermDictionary, PrhE
     } else {
         crate::config::reject_yaml_anchors(text).map_err(PrhError::Parse)?;
         let mut entries = Vec::new();
-        for doc in split_yaml_documents(text) {
-            let value: yaml_serde::Value =
-                yaml_serde::from_str(doc).map_err(|e| PrhError::Parse(e.to_string()))?;
+        for document in yaml_serde::Deserializer::from_str(text) {
+            let value = yaml_serde::Value::deserialize(document)
+                .map_err(|e| PrhError::Parse(e.to_string()))?;
+            if value.is_null() {
+                continue;
+            }
             entries.extend(proofdict_entries_from_yaml(value)?);
         }
         entries
@@ -321,6 +374,122 @@ pub fn parse_proofdict(text: &str, is_json: bool) -> Result<TermDictionary, PrhE
         imports: Vec::new(),
         terms,
     })
+}
+
+/// Which YAML terminology dictionary format a document represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YamlDictionaryKind {
+    /// Legacy `prh` `.prh.yml` format.
+    Prh,
+    /// Extended TsuzuLint `terms:` dictionary format.
+    TermDictionary,
+    /// Proofdict YAML format (single entry, sequence, multi-document stream, or `rules:` wrapper).
+    Proofdict,
+    /// `@textlint-rule/textlint-rule-pattern` (`patterns: [{ pattern, message }]`) format.
+    PatternRules,
+}
+
+/// Detect which YAML terminology dictionary format `text` uses by inspecting the parsed YAML
+/// structure (actual mapping keys, never block-scalar contents).
+///
+/// Falls back to [`YamlDictionaryKind::Prh`] when parsing fails (including anchor rejection) so
+/// the downstream parser surfaces the diagnostic error cleanly.
+#[must_use]
+pub fn detect_yaml_dictionary_kind(text: &str) -> YamlDictionaryKind {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.trim().is_empty() || crate::config::reject_yaml_anchors(text).is_err() {
+        return YamlDictionaryKind::Prh;
+    }
+
+    let mut docs = Vec::new();
+    for document in yaml_serde::Deserializer::from_str(text) {
+        let Ok(value) = yaml_serde::Value::deserialize(document) else {
+            return YamlDictionaryKind::Prh;
+        };
+        if !value.is_null() {
+            docs.push(value);
+        }
+    }
+
+    if docs.is_empty() {
+        return YamlDictionaryKind::Prh;
+    }
+    if docs.len() > 1 {
+        return YamlDictionaryKind::Proofdict;
+    }
+
+    let Some(doc) = docs.into_iter().next() else {
+        return YamlDictionaryKind::Prh;
+    };
+    match doc {
+        yaml_serde::Value::Sequence(_) => YamlDictionaryKind::Proofdict,
+        yaml_serde::Value::Mapping(map) => classify_yaml_mapping(&map),
+        _ => YamlDictionaryKind::Prh,
+    }
+}
+
+fn yaml_map_has_key(map: &yaml_serde::Mapping, key: &str) -> bool {
+    map.contains_key(yaml_serde::Value::String(key.to_string()))
+}
+
+fn yaml_map_get<'a>(map: &'a yaml_serde::Mapping, key: &str) -> Option<&'a yaml_serde::Value> {
+    map.get(yaml_serde::Value::String(key.to_string()))
+}
+
+fn classify_yaml_mapping(map: &yaml_serde::Mapping) -> YamlDictionaryKind {
+    let has = |k: &str| yaml_map_has_key(map, k);
+    if has("terms") && !has("rules") {
+        return YamlDictionaryKind::TermDictionary;
+    }
+    if has("imports") && !has("rules") {
+        return YamlDictionaryKind::Prh;
+    }
+    if let Some(rules_val) = yaml_map_get(map, "rules") {
+        if let Some(items) = rules_val.as_sequence() {
+            let looks_proofdict = items.iter().any(|item| {
+                let Some(entry) = item.as_mapping() else {
+                    return false;
+                };
+                let has_proofdict_key = ["id", "description", "allows", "tags"]
+                    .iter()
+                    .any(|k| yaml_map_has_key(entry, k));
+                let prohibited_without_expected = !yaml_map_has_key(entry, "expected")
+                    && (yaml_map_has_key(entry, "patterns") || yaml_map_has_key(entry, "pattern"));
+                has_proofdict_key || prohibited_without_expected
+            });
+            if looks_proofdict {
+                return YamlDictionaryKind::Proofdict;
+            }
+        }
+        return YamlDictionaryKind::Prh;
+    }
+
+    let proofdict_markers = [
+        "expected",
+        "allows",
+        "id",
+        "description",
+        "specs",
+        "tags",
+        "pattern",
+    ];
+    let has_proofdict_marker = proofdict_markers.iter().any(|m| has(m));
+    if let Some(patterns_val) = yaml_map_get(map, "patterns") {
+        if has_proofdict_marker {
+            return YamlDictionaryKind::Proofdict;
+        }
+        if let Some(items) = patterns_val.as_sequence()
+            && !items.is_empty()
+            && items.iter().all(|item| item.is_mapping())
+        {
+            return YamlDictionaryKind::PatternRules;
+        }
+        return YamlDictionaryKind::Proofdict;
+    }
+    if has_proofdict_marker {
+        return YamlDictionaryKind::Proofdict;
+    }
+    YamlDictionaryKind::Prh
 }
 
 /// Parse a `@textlint-rule/textlint-rule-pattern` YAML rule file into the extended
@@ -347,34 +516,6 @@ pub fn parse_pattern_rules(text: &str) -> Result<TermDictionary, PrhError> {
         imports: Vec::new(),
         terms,
     })
-}
-
-/// Split a YAML stream on document-separator lines (`---` / `...`), ignoring separators that are
-/// indented (they belong to a block scalar or nested content).
-fn split_yaml_documents(text: &str) -> Vec<&str> {
-    let mut docs = Vec::new();
-    let mut start = 0usize;
-    let mut offset = 0usize;
-    for line in text.split_inclusive('\n') {
-        let raw_line = line.trim_end_matches(['\r', '\n']);
-        let is_separator =
-            !raw_line.starts_with(char::is_whitespace) && matches!(raw_line.trim(), "---" | "...");
-        if is_separator {
-            if let Some(doc) = text.get(start..offset)
-                && !doc.trim().is_empty()
-            {
-                docs.push(doc);
-            }
-            start = offset + line.len();
-        }
-        offset += line.len();
-    }
-    if let Some(rest) = text.get(start..)
-        && !rest.trim().is_empty()
-    {
-        docs.push(rest);
-    }
-    docs
 }
 
 fn proofdict_entries_from_json(
@@ -1482,5 +1623,56 @@ mod tests {
             parse_pattern_rules("patterns: &a\n  - pattern: x\nmore: *a\n"),
             Err(PrhError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn term_entry_omitted_expected_is_diagnostic_only_and_rejects_autofix_true() {
+        let dict = parse_term_dictionary("terms:\n  - patterns: [TODO]\n", false).unwrap();
+        assert_eq!(dict.terms.len(), 1);
+        assert_eq!(dict.terms[0].expected, "");
+        assert!(!dict.terms[0].autofix);
+
+        let explicit_empty =
+            parse_term_dictionary("terms:\n  - expected: \"\"\n    patterns: [TODO]\n", false)
+                .unwrap();
+        assert!(explicit_empty.terms[0].autofix);
+
+        assert!(
+            parse_term_dictionary("terms:\n  - patterns: [TODO]\n    autofix: true\n", false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_proofdict_handles_commented_yaml_document_separators() {
+        let yaml = "--- # first\nexpected: WebKit\npatterns: [webkit]\n--- # next\nexpected: JavaScript\npatterns: [Javascript]\n... # end\n";
+        let dict = parse_proofdict(yaml, false).unwrap();
+        assert_eq!(dict.terms.len(), 2);
+        assert_eq!(dict.terms[0].expected, "WebKit");
+        assert_eq!(dict.terms[1].expected, "JavaScript");
+    }
+
+    #[test]
+    fn detect_yaml_dictionary_kind_uses_structure_not_scalar_text() {
+        // Block scalar mentioning `description:` must stay Prh.
+        let prh_with_block = "rules:\n  - expected: Foo\n    pattern: foo\n    options:\n      wordBoundary: true\n    prh: |\n      description: use Foo\n";
+        assert_eq!(
+            detect_yaml_dictionary_kind(prh_with_block),
+            YamlDictionaryKind::Prh
+        );
+
+        // Import-only prh file with a leading `---` separator must stay Prh.
+        let import_only = "---\nversion: 1\nimports: [base.yml]\n";
+        assert_eq!(
+            detect_yaml_dictionary_kind(import_only),
+            YamlDictionaryKind::Prh
+        );
+
+        // Proofdict `rules:` entry with only `patterns` (no `expected`, no metadata) is Proofdict.
+        let bare_prohibited = "rules:\n  - patterns: [TODO]\n";
+        assert_eq!(
+            detect_yaml_dictionary_kind(bare_prohibited),
+            YamlDictionaryKind::Proofdict
+        );
     }
 }

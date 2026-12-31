@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 use tzlint_core::io::MAX_CONFIG;
 use tzlint_core::{
     Config, Host, PrhDictionary, PrhIgnoreRule, PrhImport, PrhPattern, RuleSetting, TermDictionary,
-    TermEntry, parse_pattern_rules, parse_prh, parse_prh_pattern_str, parse_proofdict,
-    parse_term_dictionary, prh_rule_to_term_entry, prh_to_term_dictionary,
+    TermEntry, YamlDictionaryKind, detect_yaml_dictionary_kind, parse_pattern_rules, parse_prh,
+    parse_prh_pattern_str, parse_proofdict, parse_term_dictionary, prh_rule_to_term_entry,
+    prh_to_term_dictionary,
 };
 use tzlint_pdk::RuleId;
 use tzlint_rules::rules::ja_prh::validate_term_options;
@@ -197,30 +198,13 @@ struct LoadedDictionary {
     terms: Vec<Value>,
 }
 
-/// The detected YAML dictionary format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum YamlKind {
-    /// Extended TsuzuLint terminology dictionary (`terms:`).
-    TermDictionary,
-    /// Legacy prh dictionary (`rules:` with prh fields, or unknown fallback).
-    Prh,
-    /// Proofdict entries (`rules:`/`patterns:` with proofdict fields, marker keys, or sequence).
-    Proofdict,
-    /// `@textlint-rule/textlint-rule-pattern` YAML (`patterns:` of `{ pattern, message }`).
-    PatternRules,
-}
-
-/// Parse one dictionary file, auto-detecting its format from its extension/name and top-level
+/// Parse one dictionary file, auto-detecting its format from its extension/name and parsed YAML
 /// structure.
 ///
 /// - `.json` / `.jsonc` → extended terminology dictionary when it has `terms` (or other extended
 ///   fields), otherwise Proofdict, otherwise extended terminology dictionary fallback.
 /// - `*.prh.yml` / `*.prh.yaml` → legacy prh dictionary.
-/// - YAML with top-level `terms:` → extended terminology dictionary.
-/// - YAML with top-level `patterns:` (no proofdict markers) → pattern-rules when it parses as
-///   `{ pattern, message }` entries, otherwise Proofdict.
-/// - YAML with proofdict markers / a top-level sequence / multi-document proofdict → Proofdict.
-/// - otherwise → legacy prh dictionary.
+/// - YAML → classified structurally by [`detect_yaml_dictionary_kind`].
 fn parse_dictionary(path: &Path, text: &str) -> Result<LoadedDictionary, String> {
     let ext = path
         .extension()
@@ -239,20 +223,20 @@ fn parse_dictionary(path: &Path, text: &str) -> Result<LoadedDictionary, String>
         let dict = parse_prh(text).map_err(|e| e.to_string())?;
         return prh_dictionary_to_loaded(dict);
     }
-    match detect_yaml_kind(text) {
-        YamlKind::TermDictionary => {
+    match detect_yaml_dictionary_kind(text) {
+        YamlDictionaryKind::TermDictionary => {
             let dict = parse_term_dictionary(text, false).map_err(|e| e.to_string())?;
             term_dictionary_to_loaded(dict)
         }
-        YamlKind::Prh => {
+        YamlDictionaryKind::Prh => {
             let dict = parse_prh(text).map_err(|e| e.to_string())?;
             prh_dictionary_to_loaded(dict)
         }
-        YamlKind::Proofdict => {
+        YamlDictionaryKind::Proofdict => {
             let dict = parse_proofdict(text, false).map_err(|e| e.to_string())?;
             term_dictionary_to_loaded(dict)
         }
-        YamlKind::PatternRules => {
+        YamlDictionaryKind::PatternRules => {
             let dict = parse_pattern_rules(text).map_err(|e| e.to_string())?;
             term_dictionary_to_loaded(dict)
         }
@@ -273,122 +257,6 @@ fn parse_json_dictionary(text: &str) -> Result<LoadedDictionary, String> {
             .map_err(|_| proof_error.to_string())
             .and_then(term_dictionary_to_loaded),
     }
-}
-
-/// Whether YAML text declares a top-level `terms:` key (and no top-level `rules:` key). This is a
-/// cheap line scan rather than a full parse, so it does not re-parse or risk expanding YAML
-/// anchors before the strict parser rejects them.
-fn yaml_is_term_dictionary(text: &str) -> bool {
-    let keys = yaml_top_level_keys(text);
-    let has = |name: &str| keys.iter().any(|key| key == name);
-    has("terms") && !has("rules")
-}
-
-/// Collect the top-level mapping keys in a YAML document (or stream), ignoring comments, document
-/// separators, and indented/nested lines. A cheap line scan used only for format detection.
-fn yaml_top_level_keys(text: &str) -> Vec<String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut keys = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() || line.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let trimmed = line.trim_end();
-        if trimmed.starts_with('#') || matches!(trimmed, "---" | "...") {
-            continue;
-        }
-        if trimmed.starts_with("--- ") || trimmed.starts_with('-') {
-            continue;
-        }
-        if let Some((key, _)) = trimmed.split_once(':') {
-            let key = key.trim().trim_matches(['"', '\'']);
-            if !key.is_empty() {
-                keys.push(key.to_string());
-            }
-        }
-    }
-    keys
-}
-
-/// Whether the YAML text has a top-level sequence item (`- ` at column 0).
-fn yaml_is_sequence(text: &str) -> bool {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || matches!(trimmed, "---" | "...")
-            || trimmed.starts_with('%')
-        {
-            continue;
-        }
-        return line == "-" || line.starts_with("- ");
-    }
-    false
-}
-
-/// Whether the YAML text contains a document-separator line (`---` / `...`) at column 0.
-fn yaml_has_document_separator(text: &str) -> bool {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    text.lines().any(|line| {
-        !line.starts_with(char::is_whitespace) && matches!(line.trim_end(), "---" | "...")
-    })
-}
-
-/// Whether a YAML `rules:` document looks like Proofdict rather than legacy prh (it carries
-/// Proofdict-only per-entry keys).
-fn yaml_rules_look_like_proofdict(text: &str) -> bool {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    text.lines().any(|line| {
-        let trimmed = line.trim_start();
-        let key_line = trimmed.strip_prefix("- ").unwrap_or(trimmed);
-        key_line.starts_with("id:")
-            || key_line.starts_with("description:")
-            || key_line.starts_with("allows:")
-            || key_line.starts_with("tags:")
-    })
-}
-
-/// Detect which YAML dictionary format `text` uses from its top-level keys and shape.
-fn detect_yaml_kind(text: &str) -> YamlKind {
-    let keys = yaml_top_level_keys(text);
-    let has = |name: &str| keys.iter().any(|key| key == name);
-    if has("terms") && !has("rules") {
-        return YamlKind::TermDictionary;
-    }
-    if has("rules") {
-        return if yaml_rules_look_like_proofdict(text) {
-            YamlKind::Proofdict
-        } else {
-            YamlKind::Prh
-        };
-    }
-    let proofdict_markers = [
-        "expected",
-        "allows",
-        "id",
-        "description",
-        "specs",
-        "tags",
-        "pattern",
-    ];
-    let has_proofdict_marker = proofdict_markers.iter().any(|marker| has(marker));
-    if has("patterns") {
-        if has_proofdict_marker {
-            return YamlKind::Proofdict;
-        }
-        if parse_pattern_rules(text).is_ok() {
-            return YamlKind::PatternRules;
-        }
-        return YamlKind::Proofdict;
-    }
-    if has_proofdict_marker {
-        return YamlKind::Proofdict;
-    }
-    if yaml_is_sequence(text) || yaml_has_document_separator(text) {
-        return YamlKind::Proofdict;
-    }
-    YamlKind::Prh
 }
 
 /// Convert an extended term dictionary into the loader's common shape.
@@ -539,7 +407,7 @@ pub fn migrate_prh_text(path: &Path, text: &str) -> Result<Migrated, String> {
             warnings: Vec::new(),
         });
     }
-    if yaml_is_term_dictionary(text) {
+    if detect_yaml_dictionary_kind(text) == YamlDictionaryKind::TermDictionary {
         return Err(already_extended_error());
     }
     let name = path
@@ -549,27 +417,27 @@ pub fn migrate_prh_text(path: &Path, text: &str) -> Result<Migrated, String> {
         .to_ascii_lowercase();
     let explicit_prh = name.ends_with(".prh.yml") || name.ends_with(".prh.yaml");
     let kind = if explicit_prh {
-        YamlKind::Prh
+        YamlDictionaryKind::Prh
     } else {
-        detect_yaml_kind(text)
+        detect_yaml_dictionary_kind(text)
     };
     match kind {
-        YamlKind::TermDictionary => Err(already_extended_error()),
-        YamlKind::Proofdict => {
+        YamlDictionaryKind::TermDictionary => Err(already_extended_error()),
+        YamlDictionaryKind::Proofdict => {
             let dictionary = parse_proofdict(text, false).map_err(|e| e.to_string())?;
             Ok(Migrated {
                 dictionary,
                 warnings: Vec::new(),
             })
         }
-        YamlKind::PatternRules => {
+        YamlDictionaryKind::PatternRules => {
             let dictionary = parse_pattern_rules(text).map_err(|e| e.to_string())?;
             Ok(Migrated {
                 dictionary,
                 warnings: Vec::new(),
             })
         }
-        YamlKind::Prh => {
+        YamlDictionaryKind::Prh => {
             let dict = parse_prh(text).map_err(|e| e.to_string())?;
             let mut warnings = Vec::new();
             for import in &dict.imports {
@@ -1184,5 +1052,59 @@ mod tests {
         assert!(!had_error, "{}", String::from_utf8_lossy(&stderr));
         assert_eq!(terms, 1);
         assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn import_only_prh_with_document_separator_loads_child_rules() {
+        let host = MapHost::new(&[
+            ("/work/dict.yml", "---\nversion: 1\nimports: [base.yml]\n"),
+            (
+                "/work/base.yml",
+                "rules:\n  - expected: WebKit\n    pattern: webkit\n",
+            ),
+        ]);
+        let mut stderr = Vec::new();
+        let (terms, had_error) = load_terms_from_paths(
+            &["dict.yml".to_string()],
+            &host,
+            Path::new("/work"),
+            &mut stderr,
+        );
+        assert!(!had_error, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0]["expected"], "WebKit");
+    }
+
+    #[test]
+    fn prh_block_scalar_containing_description_keeps_word_boundary() {
+        let host = MapHost::new(&[(
+            "/work/dict.yml",
+            "rules:\n  - expected: Foo\n    pattern: foo\n    options:\n      wordBoundary: true\n    prh: |\n      description: use Foo\n",
+        )]);
+        let mut stderr = Vec::new();
+        let (terms, had_error) = load_terms_from_paths(
+            &["dict.yml".to_string()],
+            &host,
+            Path::new("/work"),
+            &mut stderr,
+        );
+        assert!(!had_error, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0]["wordBoundary"], true);
+    }
+
+    #[test]
+    fn yaml_rules_without_expected_or_metadata_load_as_diagnostic_only() {
+        let host = MapHost::new(&[("/work/dict.yml", "rules:\n  - patterns: [TODO]\n")]);
+        let mut stderr = Vec::new();
+        let (terms, had_error) = load_terms_from_paths(
+            &["dict.yml".to_string()],
+            &host,
+            Path::new("/work"),
+            &mut stderr,
+        );
+        assert!(!had_error, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0]["autofix"], false);
     }
 }

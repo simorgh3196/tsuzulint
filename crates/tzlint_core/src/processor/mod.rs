@@ -146,6 +146,8 @@ pub struct RegionRules {
     plugins: Vec<Arc<dyn PluginRule>>,
     /// Diagnostic filters applied by the single dispatch after native + plugin rules run.
     filters: FilterConfig,
+    /// Rule-id canonicalizer used by comment directives (e.g. `MD001` → `heading-increment`).
+    rule_id_resolver: crate::filter::RuleIdResolver,
 }
 
 /// One column's rule set plus the index/name it matches against a [`RegionTag`].
@@ -169,6 +171,7 @@ impl RegionRules {
             columns: Vec::new(),
             plugins: Vec::new(),
             filters: FilterConfig::default(),
+            rule_id_resolver: crate::filter::identity_rule_id,
         }
     }
 
@@ -179,10 +182,23 @@ impl RegionRules {
         self
     }
 
+    /// Attach a rule-id alias resolver for comment directives (builder style).
+    #[must_use]
+    pub fn with_rule_id_resolver(mut self, resolver: crate::filter::RuleIdResolver) -> Self {
+        self.rule_id_resolver = resolver;
+        self
+    }
+
     /// The diagnostic filters applied by this rule set.
     #[must_use]
     pub fn filters(&self) -> &FilterConfig {
         &self.filters
+    }
+
+    /// The rule-id alias resolver applied by comment directives.
+    #[must_use]
+    pub fn rule_id_resolver(&self) -> crate::filter::RuleIdResolver {
+        self.rule_id_resolver
     }
 
     /// Attach a set of plugins to run with every region (builder style).
@@ -422,7 +438,10 @@ pub fn lint_document(
     }
     let processor = registry.for_ext(ext);
     let parsed = processor.parse(source, processor_cfg)?;
-    let filters = rules.filters();
+    let filter_ctx = FilterContext {
+        config: rules.filters(),
+        resolve_rule_id: rules.rule_id_resolver(),
+    };
     let mut diagnostics = Vec::new();
     match parsed {
         Parsed::Ast(ast) => {
@@ -437,7 +456,7 @@ pub fn lint_document(
                 &plan,
                 region_plugins,
                 morphology,
-                filters,
+                filter_ctx,
                 &mut scratch,
                 &mut diagnostics,
             )?;
@@ -472,7 +491,7 @@ pub fn lint_document(
                         &plan,
                         region_plugins,
                         morphology,
-                        filters,
+                        filter_ctx,
                         &mut scratch,
                         &mut diagnostics,
                     )?;
@@ -503,12 +522,18 @@ pub fn lint_document(
 /// For a region produced by a delimited processor, each cell is an *independent mini-document* with
 /// its own text spine and absolute spans, so it is tokenized independently here (correct per-cell);
 /// reconciling that with the whole-`RegionRules` cache fingerprint is deferred (see design §16).
+#[derive(Clone, Copy)]
+struct FilterContext<'a> {
+    config: &'a FilterConfig,
+    resolve_rule_id: crate::filter::RuleIdResolver,
+}
+
 fn lint_ast_into(
     ast: &Ast,
     plan: &EnginePlan<'_>,
     plugins: &[Arc<dyn PluginRule>],
     morphology: Option<&crate::MorphologyRegistry>,
-    filters: &FilterConfig,
+    filter_ctx: FilterContext<'_>,
     scratch: &mut EngineScratch,
     out: &mut Vec<Diagnostic>,
 ) -> Result<(), ParseError> {
@@ -587,7 +612,12 @@ fn lint_ast_into(
         out.extend(diagnostics);
     }
     let mut added = out.split_off(before);
-    crate::filter::apply_filters(archived, filters, &mut added);
+    crate::filter::apply_filters_with_resolver(
+        archived,
+        filter_ctx.config,
+        filter_ctx.resolve_rule_id,
+        &mut added,
+    );
     out.extend(added);
     Ok(())
 }

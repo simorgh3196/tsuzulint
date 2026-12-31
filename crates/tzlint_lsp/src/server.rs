@@ -73,7 +73,8 @@ fn region_rules_for(
     let base_plugins = resolve_plugins(&config.rules, lang, plugins);
     let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang))
         .with_plugins(base_plugins)
-        .with_filters(config.filters.clone());
+        .with_filters(config.filters.clone())
+        .with_rule_id_resolver(tzlint_rules::resolve_rule_id);
     if let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) {
         for col in &fmt.columns {
             let merged = merge_rule_settings(&config.rules, &col.rules);

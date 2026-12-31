@@ -63,9 +63,9 @@ pub use plugin::{
 pub use position::LineIndex;
 pub use prh::{
     PrhDictionary, PrhError, PrhIgnoreRule, PrhImport, PrhPattern, PrhRule, PrhSpec,
-    TermDictionary, TermEntry, TermRegexPattern, parse_pattern_rules, parse_prh,
-    parse_prh_pattern_str, parse_proofdict, parse_term_dictionary, prh_rule_to_term_entry,
-    prh_to_term_dictionary,
+    TermDictionary, TermEntry, TermRegexPattern, YamlDictionaryKind, detect_yaml_dictionary_kind,
+    parse_pattern_rules, parse_prh, parse_prh_pattern_str, parse_proofdict, parse_term_dictionary,
+    prh_rule_to_term_entry, prh_to_term_dictionary,
 };
 pub use processor::{
     ColumnSelector, ColumnTarget, DelimitedConfig, DelimitedProcessor, ParseMode, Parsed,

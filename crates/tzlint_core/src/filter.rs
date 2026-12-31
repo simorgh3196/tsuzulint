@@ -32,11 +32,31 @@ const FANCY_BACKTRACK_LIMIT: usize = 100_000;
 /// recognized.
 const JS_REGEX_FLAGS: &str = "dgimsuvy";
 
+/// Resolves a rule id or alias (such as `MD001`) to its canonical rule id.
+pub type RuleIdResolver = fn(&str) -> &str;
+
+/// Identity rule-id resolver used when no alias table is wired.
+#[must_use]
+pub fn identity_rule_id(id: &str) -> &str {
+    id
+}
+
 /// Filter `diagnostics` in place according to `config` and the text/AST of `ast`.
 ///
 /// Returns immediately when there are no diagnostics. All span comparisons are in `ast.text`
 /// (pre-BOM-rebase, pre-cell-offset) coordinates.
 pub fn apply_filters(ast: &ArchivedAst, config: &FilterConfig, diagnostics: &mut Vec<Diagnostic>) {
+    apply_filters_with_resolver(ast, config, identity_rule_id, diagnostics);
+}
+
+/// Filter `diagnostics` in place, canonicalizing comment directive rule names through
+/// `resolve_rule_id` (e.g. `MD001` → `heading-increment`).
+pub fn apply_filters_with_resolver(
+    ast: &ArchivedAst,
+    config: &FilterConfig,
+    resolve_rule_id: RuleIdResolver,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     if diagnostics.is_empty() {
         return;
     }
@@ -54,7 +74,7 @@ pub fn apply_filters(ast: &ArchivedAst, config: &FilterConfig, diagnostics: &mut
     };
 
     diagnostics.retain(|diagnostic| {
-        !suppressed_by_comments(diagnostic, comments.as_ref())
+        !suppressed_by_comments(diagnostic, comments.as_ref(), resolve_rule_id)
             && !suppressed_by_node_spans(diagnostic.span, &node_spans)
             && !suppressed_by_allowlist(diagnostic.span, &allow_spans)
     });
@@ -190,85 +210,74 @@ fn parse_directive(body: &str) -> Option<(DirectiveKind, Vec<String>)> {
     Some((kind, tokens.map(str::to_string).collect()))
 }
 
-fn suppressed_by_comments(diagnostic: &Diagnostic, comments: Option<&CommentRules>) -> bool {
+fn suppressed_by_comments(
+    diagnostic: &Diagnostic,
+    comments: Option<&CommentRules>,
+    resolve_rule_id: RuleIdResolver,
+) -> bool {
     let Some(comments) = comments else {
         return false;
     };
-    let rule_id = diagnostic.rule_id.as_str();
+    let rule_id = resolve_rule_id(diagnostic.rule_id.as_str());
     let position = diagnostic.span.start as usize;
 
     // Line-scoped directives: `-line` matches the comment's own line, `-next-line` the line after
     // the comment ends.
     let diagnostic_line = comments.lines.line_of(position);
     if comments.line_directives.iter().any(|directive| {
-        directive.line == diagnostic_line && rules_match(&directive.rules, rule_id)
+        directive.line == diagnostic_line && rules_match(&directive.rules, rule_id, resolve_rule_id)
     }) {
         return true;
     }
 
-    // Range directives: replay events up to the diagnostic start to compute the active disabled
-    // state.
-    let mut all_disabled = false;
-    let mut disabled_filters: Vec<&str> = Vec::new();
+    // Range directives: replay events in source order against the actual diagnostic `rule_id`.
+    // Evaluating each event directly against `rule_id` prevents a built-in rule's `enable`
+    // directive from clearing a namespaced plugin rule's `disable` directive (e.g.
+    // `disable acme/heading-increment` followed by `enable heading-increment`).
+    let mut disabled = false;
     for event in &comments.events {
         if event.at > position {
             break;
         }
         match &event.kind {
             RangeEventKind::Disable(rules) => {
-                if rules.is_empty() {
-                    all_disabled = true;
-                    disabled_filters.clear();
-                } else {
-                    disabled_filters.extend(rules.iter().map(String::as_str));
+                if rules_match(rules, rule_id, resolve_rule_id) {
+                    disabled = true;
                 }
             }
             RangeEventKind::Enable(rules) => {
-                if rules.is_empty() {
-                    all_disabled = false;
-                    disabled_filters.clear();
-                } else {
-                    disabled_filters.retain(|active| {
-                        !rules
-                            .iter()
-                            .any(|enabling| enable_matches(active, enabling))
-                    });
+                if rules_match(rules, rule_id, resolve_rule_id) {
+                    disabled = false;
                 }
             }
         }
     }
-    all_disabled
-        || disabled_filters
+    disabled
+}
+
+fn rules_match(rules: &[String], rule_id: &str, resolve_rule_id: RuleIdResolver) -> bool {
+    rules.is_empty()
+        || rules
             .iter()
-            .any(|filter| rule_filter_matches(filter, rule_id))
+            .any(|rule| rule_filter_matches(rule, rule_id, resolve_rule_id))
 }
 
-fn rules_match(rules: &[String], rule_id: &str) -> bool {
-    rules.is_empty() || rules.iter().any(|rule| rule_filter_matches(rule, rule_id))
-}
-
-/// Whether a configured rule filter matches a diagnostic's rule id.
+/// Whether a configured rule filter matches a diagnostic's canonical rule id.
 ///
-/// Exact matches always win. A textlint preset-qualified filter (containing `/`, e.g.
-/// `ja-technical-writing/max-ten`) also matches a built-in rule whose id has no `/` when the final
-/// path segment is equal. Plugin rule ids contain `/` and therefore require an exact match.
-fn rule_filter_matches(filter: &str, rule_id: &str) -> bool {
-    if filter == rule_id {
+/// Exact matches (after alias resolution) always win. A textlint preset-qualified filter
+/// (containing `/`, e.g. `ja-technical-writing/max-ten`) also matches a built-in rule whose id has
+/// no `/` when the resolved final path segment is equal. Plugin rule ids contain `/` and therefore
+/// require an exact match.
+fn rule_filter_matches(filter: &str, rule_id: &str, resolve_rule_id: RuleIdResolver) -> bool {
+    if filter == rule_id || resolve_rule_id(filter) == rule_id {
         return true;
     }
     if filter.contains('/') && !rule_id.contains('/') {
         return filter
             .rsplit_once('/')
-            .is_some_and(|(_, suffix)| suffix == rule_id);
+            .is_some_and(|(_, suffix)| suffix == rule_id || resolve_rule_id(suffix) == rule_id);
     }
     false
-}
-
-/// Whether an `enable` rule entry clears an active disable filter.
-fn enable_matches(active: &str, enabling: &str) -> bool {
-    active == enabling
-        || rule_filter_matches(active, enabling)
-        || rule_filter_matches(enabling, active)
 }
 
 /// Line-start table supporting `\n`, `\r\n`, and `\r` newlines.
@@ -793,5 +802,47 @@ mod tests {
         );
         assert_eq!(rule_ids(&out), vec!["r"]);
         assert_eq!(out[0].span, Span::new(6, 6));
+    }
+
+    #[test]
+    fn builtin_enable_does_not_clear_namespaced_plugin_disable() {
+        let source = "<!-- tzlint-disable acme/heading-increment -->\n<!-- tzlint-enable heading-increment -->\nfoo\n";
+        let foo = span_of(source, "foo");
+        let out = run(
+            source,
+            &FilterConfig::default(),
+            vec![
+                diag("acme/heading-increment", foo),
+                diag("heading-increment", foo),
+            ],
+        );
+        assert_eq!(rule_ids(&out), vec!["heading-increment"]);
+    }
+
+    #[test]
+    fn comment_directives_canonicalize_aliases_via_resolver() {
+        fn resolve_alias(id: &str) -> &str {
+            match id {
+                "MD001" => "heading-increment",
+                other => other,
+            }
+        }
+        let source = "<!-- tzlint-disable-next-line MD001 -->\nfoo\n<!-- tzlint-disable ja-technical-writing/MD001 -->\nbar\n<!-- tzlint-enable MD001 -->\nbaz\n";
+        let ast = crate::parse(source).expect("parse");
+        let bytes = tzlint_ast::to_archive(&ast).expect("archive");
+        let archived = tzlint_ast::access(&bytes).expect("access");
+        let mut diagnostics = vec![
+            diag("heading-increment", span_of(source, "foo")),
+            diag("heading-increment", span_of(source, "bar")),
+            diag("heading-increment", span_of(source, "baz")),
+        ];
+        apply_filters_with_resolver(
+            archived,
+            &FilterConfig::default(),
+            resolve_alias,
+            &mut diagnostics,
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].span, span_of(source, "baz"));
     }
 }

@@ -223,10 +223,10 @@ impl JaPrh {
         let mut entries: Vec<LiteralEntry> = Vec::new();
         for (term_index, term) in rule.terms.iter().enumerate() {
             for pattern in &term.literals {
-                // A pattern equal to the expected form would loop when autofixing; skip the
-                // degenerate equal case (but keep diagnostic-only terms intact) and let the
-                // "already expected" filter handle patterns contained in it.
-                if pattern.is_empty() || (term.autofix && *pattern == term.expected) {
+                // A pattern equal to the expected form is degenerate (and would loop when
+                // autofixing); skip it when an expected spelling is configured, while keeping
+                // diagnostic-only entries with an empty `expected` intact.
+                if pattern.is_empty() || (!term.expected.is_empty() && *pattern == term.expected) {
                     continue;
                 }
                 entries.push(LiteralEntry {
@@ -440,7 +440,7 @@ fn literal_match_allowed(term: &Term, text: &str, pattern: &str, off: usize, end
     if term.word_boundary && violates_word_boundary(text, off, end) {
         return false;
     }
-    !(term.autofix && is_already_expected(term, text, pattern, off))
+    !(!term.expected.is_empty() && is_already_expected(term, text, pattern, off))
 }
 
 /// Whether `off`'s literal match inside `text` lies within an existing occurrence of the term's
@@ -500,17 +500,18 @@ fn is_within_literal_allow(text: &str, start: usize, end: usize, allowed: &str) 
     false
 }
 
-/// Whether any match of an `allow` regex covers or overlaps the byte range `start..end`.
+/// Whether any non-empty match of an `allow` regex covers or overlaps the byte range `start..end`.
 fn regex_allow_overlaps(regex: &CompiledRegex, text: &str, start: usize, end: usize) -> bool {
     match regex {
         CompiledRegex::Linear(re) => re
             .captures_iter(text)
             .filter_map(|caps| caps.get(0))
-            .any(|m| m.start() < end && start < m.end()),
+            .any(|m| m.start() < m.end() && m.start() < end && start < m.end()),
         CompiledRegex::Fancy(re) => {
             for result in re.captures_iter(text) {
                 let Ok(caps) = result else { break };
                 if let Some(m) = caps.get(0)
+                    && m.start() < m.end()
                     && m.start() < end
                     && start < m.end()
                 {
@@ -582,7 +583,7 @@ fn prepare_regex_match<'a>(
         return None;
     }
     let replacement = expand_template(&term.expected, &group);
-    if term.autofix && replacement == whole_text {
+    if !term.expected.is_empty() && replacement == whole_text {
         return None;
     }
     Some(replacement)
@@ -1767,12 +1768,10 @@ mod tests {
     fn diagnostic_only_prohibited_phrases_fire_for_literal_and_regex() {
         let rule = rule_with(json!([
             { "patterns": ["TODO"], "autofix": false },
-            { "regexPatterns": [{ "source": "FIXME\\d+" }], "autofix": false },
-            { "expected": "SELF", "patterns": ["SELF"], "autofix": false },
-            { "expected": "RXPAT", "regexPatterns": [{ "source": "RXPAT" }], "autofix": false }
+            { "regexPatterns": [{ "source": "FIXME\\d+" }], "autofix": false }
         ]));
-        let diags = diagnose(&rule, "TODO FIXME42 SELF RXPAT\n");
-        assert_eq!(diags.len(), 4, "{diags:?}");
+        let diags = diagnose(&rule, "TODO FIXME42\n");
+        assert_eq!(diags.len(), 2, "{diags:?}");
         assert!(diags.iter().all(|d| d.fixes.is_empty()), "{diags:?}");
         assert!(
             diags
@@ -1786,6 +1785,46 @@ mod tests {
                 .any(|d| d.message.contains("禁止表現") && d.message.contains("FIXME42")),
             "{diags:?}"
         );
+    }
+
+    #[test]
+    fn autofix_false_still_skips_already_expected_literal_and_regex() {
+        let literal = rule_with(json!([{
+            "expected": "サーバー",
+            "patterns": ["サーバ"],
+            "autofix": false
+        }]));
+        assert!(diagnose(&literal, "サーバーを使います。\n").is_empty());
+        let flagged = diagnose(&literal, "サーバを使います。\n");
+        assert_eq!(flagged.len(), 1, "{flagged:?}");
+        assert!(flagged[0].fixes.is_empty());
+
+        let regex = rule_with(json!([{
+            "expected": "JavaScript",
+            "patterns": ["/javascript/i"],
+            "autofix": false
+        }]));
+        assert!(diagnose(&regex, "JavaScriptを使います。\n").is_empty());
+        let flagged_rx = diagnose(&regex, "javascriptを使います。\n");
+        assert_eq!(flagged_rx.len(), 1, "{flagged_rx:?}");
+        assert!(flagged_rx[0].fixes.is_empty());
+    }
+
+    #[test]
+    fn zero_width_allow_regex_does_not_suppress_matches() {
+        let linear = rule_with(json!([{
+            "patterns": ["TODO"],
+            "allow": ["/z*/"],
+            "autofix": false
+        }]));
+        assert_eq!(diagnose(&linear, "TODO\n").len(), 1);
+
+        let fancy = rule_with(json!([{
+            "patterns": ["TODO"],
+            "allow": ["/(?=T)/"],
+            "autofix": false
+        }]));
+        assert_eq!(diagnose(&fancy, "TODO\n").len(), 1);
     }
 
     #[test]
