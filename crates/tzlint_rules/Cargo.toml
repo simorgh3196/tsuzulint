@@ -24,13 +24,13 @@ workspace = true
 tzlint_pdk = { path = "../tzlint_pdk", version = "0.1.0" }
 tzlint_ast = { path = "../tzlint_ast", version = "0.1.0" }
 serde_json = { workspace = true }
-# `ja-prh` regex patterns (prh `/source/flags`). Hybrid engine: `regex` (linear-time, ReDoS-free,
+# `prh` regex patterns (prh `/source/flags`). Hybrid engine: `regex` (linear-time, ReDoS-free,
 # full Unicode) for standard patterns, `fancy-regex` (backtrack-bounded) for lookaround and
 # backreferences. See the workspace dependency note for the rationale.
 regex = { workspace = true }
 fancy-regex = { workspace = true }
 # Multi-pattern literal matcher for the surface rules' fixed dictionaries (`ja-no-abusage`,
-# `ja-no-weak-phrase`, and `ja-prh`'s literal patterns). Pure Rust, no_std/allocation-only
+# `ja-no-weak-phrase`, and `prh`'s literal patterns). Pure Rust, no_std/allocation-only
 # capable, so the rule crate stays wasm32-wasm clean.
 aho-corasick = { workspace = true }
 

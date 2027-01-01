@@ -655,33 +655,37 @@ mod tests {
 
     #[test]
     fn default_rules_false_runs_only_explicitly_enabled_rules() {
-        let json = r#"{
-            "default-rules": false,
-            "language": "ja",
-            "rules": {
-                "ja-prh": {
-                    "options": {
-                        "terms": [{ "expected": "JavaScript", "pattern": "Javascript" }]
-                    }
-                }
-            }
-        }"#;
-        let config = Config::parse(json, ConfigFormat::Json).unwrap();
-        let ids: Vec<String> = resolve_rules(&config)
-            .iter()
-            .map(|r| r.meta().id.as_str().to_string())
-            .collect();
-        assert_eq!(ids, vec!["ja-prh"]);
-        let linter = Linter::from_config_json(json).unwrap();
-        let diagnostics = linter.lint_text("Javascriptを使う。\n").unwrap();
-        assert_eq!(
-            diagnostics
+        for rule_key in ["prh", "ja-prh"] {
+            let json = format!(
+                r#"{{
+                    "default-rules": false,
+                    "language": "ja",
+                    "rules": {{
+                        "{rule_key}": {{
+                            "options": {{
+                                "terms": [{{ "expected": "JavaScript", "pattern": "Javascript" }}]
+                            }}
+                        }}
+                    }}
+                }}"#
+            );
+            let config = Config::parse(&json, ConfigFormat::Json).unwrap();
+            let ids: Vec<String> = resolve_rules(&config)
                 .iter()
-                .map(|d| d.rule_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["ja-prh"],
-            "only the explicitly enabled rule should run"
-        );
+                .map(|r| r.meta().id.as_str().to_string())
+                .collect();
+            assert_eq!(ids, vec!["prh"], "rule_key={rule_key}");
+            let linter = Linter::from_config_json(&json).unwrap();
+            let diagnostics = linter.lint_text("Javascriptを使う。\n").unwrap();
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .map(|d| d.rule_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["prh"],
+                "only the explicitly enabled rule should run (rule_key={rule_key})"
+            );
+        }
     }
 
     #[test]
@@ -1132,29 +1136,126 @@ mod tests {
     }
 
     #[test]
-    fn prh_alias_works_for_non_japanese_languages_with_english_messages() {
-        for lang in ["ko", "zh", "en"] {
-            let config_json = format!(
+    fn prh_comment_directives_suppress_diagnostics_via_alias_and_canonical_id() {
+        let linter = Linter::from_config_json(
+            r#"{
+                "default-rules": false,
+                "language": "ja",
+                "rules": {
+                    "prh": {
+                        "options": {
+                            "terms": [{ "expected": "JavaScript", "patterns": ["Javascript"] }]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let alias_source = "<!-- tzlint-disable ja-prh -->\nJavascript\n";
+        assert!(
+            linter.lint_text(alias_source).unwrap().is_empty(),
+            "tzlint-disable ja-prh should suppress prh diagnostics"
+        );
+        let canonical_source = "<!-- textlint-disable prh -->\nJavascript\n";
+        assert!(
+            linter.lint_text(canonical_source).unwrap().is_empty(),
+            "textlint-disable prh should suppress prh diagnostics"
+        );
+        // Sanity check: without a directive, the rule still fires.
+        let unsuppressed = linter.lint_text("Javascript\n").unwrap();
+        assert_eq!(unsuppressed.len(), 1);
+        assert_eq!(unsuppressed[0].rule_id.as_str(), "prh");
+    }
+
+    #[test]
+    fn same_layer_canonical_prh_wins_over_ja_prh_alias() {
+        let linter = Linter::from_config_json(
+            r#"{
+                "default-rules": false,
+                "language": "ja",
+                "rules": {
+                    "ja-prh": {
+                        "options": {
+                            "terms": [{ "expected": "Alias", "patterns": ["word"] }]
+                        }
+                    },
+                    "prh": {
+                        "options": {
+                            "terms": [{ "expected": "Canonical", "patterns": ["word"] }]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(linter.fix_text("word\n").unwrap(), "Canonical\n");
+    }
+
+    #[test]
+    fn ja_prh_alias_config_behaves_identically_to_canonical_prh() {
+        let config_for = |rule_key: &str| {
+            format!(
                 r#"{{
-                    "language": "{lang}",
                     "default-rules": false,
+                    "language": "ja",
                     "rules": {{
-                        "prh": {{
+                        "{rule_key}": {{
                             "options": {{
                                 "terms": [{{ "expected": "JavaScript", "patterns": ["Javascript"] }}]
                             }}
                         }}
                     }}
                 }}"#
-            );
-            let linter = Linter::from_config_json(&config_json).unwrap();
-            let diags = linter.lint_text("# Title\n\nUse Javascript.\n").unwrap();
-            assert_eq!(diags.len(), 1, "lang={lang}: {diags:?}");
-            assert_eq!(diags[0].rule_id.as_str(), "ja-prh", "lang={lang}");
-            assert_eq!(
-                diags[0].message, "Terminology: use \"JavaScript\" instead of \"Javascript\".",
-                "lang={lang}"
-            );
+            )
+        };
+        let source = "# 見出し\n\nJavascriptを使う。\n";
+        let canonical = Linter::from_config_json(&config_for("prh")).unwrap();
+        let alias = Linter::from_config_json(&config_for("ja-prh")).unwrap();
+        let canonical_diags = canonical.lint_text(source).unwrap();
+        let alias_diags = alias.lint_text(source).unwrap();
+        assert_eq!(alias_diags, canonical_diags);
+        assert_eq!(alias_diags.len(), 1);
+        assert_eq!(alias_diags[0].rule_id.as_str(), "prh");
+        assert_eq!(
+            canonical.fix_text(source).unwrap(),
+            alias.fix_text(source).unwrap()
+        );
+        assert_eq!(
+            alias.fix_text(source).unwrap(),
+            "# 見出し\n\nJavaScriptを使う。\n"
+        );
+    }
+
+    #[test]
+    fn prh_and_ja_prh_alias_are_language_neutral_with_english_messages() {
+        for rule_key in ["prh", "ja-prh"] {
+            for lang in ["ko", "zh", "en"] {
+                let config_json = format!(
+                    r#"{{
+                        "language": "{lang}",
+                        "default-rules": false,
+                        "rules": {{
+                            "{rule_key}": {{
+                                "options": {{
+                                    "terms": [{{ "expected": "JavaScript", "patterns": ["Javascript"] }}]
+                                }}
+                            }}
+                        }}
+                    }}"#
+                );
+                let linter = Linter::from_config_json(&config_json).unwrap();
+                let diags = linter.lint_text("# Title\n\nUse Javascript.\n").unwrap();
+                assert_eq!(diags.len(), 1, "rule_key={rule_key} lang={lang}: {diags:?}");
+                assert_eq!(
+                    diags[0].rule_id.as_str(),
+                    "prh",
+                    "rule_key={rule_key} lang={lang}"
+                );
+                assert_eq!(
+                    diags[0].message, "Terminology: use \"JavaScript\" instead of \"Javascript\".",
+                    "rule_key={rule_key} lang={lang}"
+                );
+            }
         }
     }
 
@@ -1206,13 +1307,13 @@ mod tests {
             .collect();
         assert!(
             messages.contains(&(
-                "ja-prh",
+                "prh",
                 "Terminology: use \"JavaScript\" instead of \"Javascript\"."
             )),
             "{messages:?}"
         );
         assert!(
-            messages.contains(&("ja-prh", "Prohibited expression: avoid using \"TODO\".")),
+            messages.contains(&("prh", "Prohibited expression: avoid using \"TODO\".")),
             "{messages:?}"
         );
         assert!(
@@ -1263,16 +1364,12 @@ mod tests {
         let built = resolve_rules_from_map_with_locale(&rules, false, MessageLocale::En);
         let struct_rule = built
             .iter()
-            .find(|r| r.meta().id.as_str() == "ja-prh")
-            .expect("prh alias resolves to ja-prh");
+            .find(|r| r.meta().id.as_str() == "prh")
+            .expect("prh is constructed");
         // The rule was constructed (presence is proven); localized output is covered by lint tests.
-        assert_eq!(struct_rule.meta().id.as_str(), "ja-prh");
+        assert_eq!(struct_rule.meta().id.as_str(), "prh");
         let default_built = resolve_rules_from_map_with_default(&rules, false);
-        assert!(
-            default_built
-                .iter()
-                .any(|r| r.meta().id.as_str() == "ja-prh")
-        );
+        assert!(default_built.iter().any(|r| r.meta().id.as_str() == "prh"));
     }
 
     #[cfg(feature = "morphology")]

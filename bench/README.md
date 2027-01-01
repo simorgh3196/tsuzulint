@@ -78,7 +78,7 @@ differences are called out so the comparison stays honest:
    `preferInBody:"ですます" / preferInList:"である" / preferInHeader:"" / strict:false`; tsuzulint's
    rule auto-detects the majority style (the body/list/header distinction is not modeled yet). Both
    run the rule; the exact flagging differs slightly.
-3. **`prh` is excluded.** `textlint-rule-prh` / tsuzulint's `ja-prh` is project-specific (it needs a
+3. **`prh` is excluded.** `textlint-rule-prh` / tsuzulint's `prh` (alias `ja-prh`) is project-specific (it needs a
    term dictionary) and is not part of the preset, so neither side runs it in the core comparison.
 
 tsuzulint's morphology-backed rules (`no-doubled-joshi`, `no-mix-dearu-desumasu`,

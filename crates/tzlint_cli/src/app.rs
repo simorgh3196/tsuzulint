@@ -1220,7 +1220,7 @@ fn rules_cmd(
 ) -> Result<ExitStatus, String> {
     let stdout: &mut dyn Write = &mut *streams.stdout;
     let stderr: &mut dyn Write = &mut *streams.stderr;
-    // `rules` reports the configured rule set; ja-prh dictionaries affect lint/fix output, not the
+    // `rules` reports the configured rule set; prh dictionaries affect lint/fix output, not the
     // listing, so they are not loaded here (avoids I/O for a query command).
     let (config, base_dir) = load_config(cli, host, cwd, stderr)?;
     let loaded_plugins = crate::plugins::load_plugins_detailed(host, &base_dir, &config)?;
@@ -1344,7 +1344,7 @@ fn prh_cmd(
 }
 
 /// `lsp`: run the Language Server Protocol server over stdio, sharing config loading,
-/// `ja-prh` dictionary folding, and morphology provisioning with the lint/fix commands.
+/// `prh` dictionary folding, and morphology provisioning with the lint/fix commands.
 fn lsp(
     cli: &Cli,
     host: &dyn Host,
@@ -1402,7 +1402,7 @@ fn lsp(
 /// Resolve the configuration: read `--config` if given (format inferred from its name, JSONC
 /// otherwise), else walk up from the working directory via [`discover`], else the default.
 /// Load the resolved [`Config`] and the **base directory** for resolving config-relative resources
-/// (currently `ja-prh`'s `dictionaries` paths): the directory of the config file when one is used,
+/// (currently `prh`'s `dictionaries` paths): the directory of the config file when one is used,
 /// otherwise `cwd`.
 fn load_config(
     cli: &Cli,
@@ -1482,7 +1482,7 @@ fn note_if_no_rules(
 }
 
 /// Emit a best-effort stderr warning for each allowlist regex that compiles on neither engine,
-/// so an ignored allowlist entry is never silent (mirrors `ja-prh`'s regex warning).
+/// so an ignored allowlist entry is never silent (mirrors `prh`'s regex warning).
 fn warn_invalid_allowlist_patterns(config: &Config, stderr: &mut dyn Write) {
     for pattern in tzlint_core::invalid_allowlist_patterns(&config.filters.allowlist) {
         let _ = writeln!(
@@ -1856,11 +1856,14 @@ mod tests {
     }
 
     #[test]
-    fn rules_explain_accepts_prh_alias() {
-        let host = MockHost::new();
-        let (status, out, err) = run_capture(&rules_explain_cli("prh"), &host);
-        assert_eq!(status, ExitStatus::Clean, "err={err}");
-        assert!(out.contains("ja-prh"), "{out}");
+    fn rules_explain_accepts_canonical_prh_and_ja_prh_alias() {
+        for id in ["prh", "ja-prh"] {
+            let host = MockHost::new();
+            let (status, out, err) = run_capture(&rules_explain_cli(id), &host);
+            assert_eq!(status, ExitStatus::Clean, "id={id} err={err}");
+            assert!(out.contains("rule:     prh"), "id={id} out={out}");
+            assert!(!out.contains("rule:     ja-prh"), "id={id} out={out}");
+        }
     }
 
     #[test]
@@ -2074,61 +2077,81 @@ mod tests {
     }
 
     #[test]
-    fn ja_prh_loads_terms_from_a_configured_prh_dictionary() {
-        // End-to-end: a `.prh.yml` named in ja-prh's `dictionaries` option is read (relative to the
+    fn prh_and_ja_prh_alias_load_terms_from_a_configured_prh_dictionary() {
+        // End-to-end: a `.prh.yml` named in the `dictionaries` option is read (relative to the
         // config dir), its terms folded in, and a 表記ゆれ in the document is flagged at lint time.
-        let host = MockHost::with("a.md", "Javascript は楽しい。\n");
-        host.put(
-            "/work/.tzlintrc.json",
-            "{ \"language\": \"ja\", \
-               \"rules\": { \"ja-prh\": { \"options\": { \"dictionaries\": [\"web.prh.yml\"] } } } }",
-        );
-        host.put(
-            "/work/web.prh.yml",
-            "rules:\n  - expected: JavaScript\n    patterns: [Javascript]\n",
-        );
+        // The canonical `prh` key and the backwards-compatible `ja-prh` alias behave identically.
+        for rule_key in ["prh", "ja-prh"] {
+            let host = MockHost::with("a.md", "Javascript は楽しい。\n");
+            host.put(
+                "/work/.tzlintrc.json",
+                &format!(
+                    "{{ \"language\": \"ja\", \
+                       \"rules\": {{ \"{rule_key}\": {{ \"options\": {{ \"dictionaries\": [\"web.prh.yml\"] }} }} }} }}"
+                ),
+            );
+            host.put(
+                "/work/web.prh.yml",
+                "rules:\n  - expected: JavaScript\n    patterns: [Javascript]\n",
+            );
 
-        let (status, out, err) = run_capture(&lint_cli("a.md", OutputFormat::Text), &host);
-        assert_eq!(status, ExitStatus::Findings, "out=<{out}> err=<{err}>");
-        assert!(out.contains("ja-prh"), "{out}");
-        // The dictionary term was loaded and matched: the message names the expected spelling.
-        assert!(out.contains("JavaScript"), "{out}");
+            let (status, out, err) = run_capture(&lint_cli("a.md", OutputFormat::Text), &host);
+            assert_eq!(
+                status,
+                ExitStatus::Findings,
+                "rule_key={rule_key} out=<{out}> err=<{err}>"
+            );
+            assert!(out.contains("prh"), "rule_key={rule_key} {out}");
+            assert!(!out.contains("ja-prh"), "rule_key={rule_key} {out}");
+            // The dictionary term was loaded and matched: the message names the expected spelling.
+            assert!(out.contains("JavaScript"), "rule_key={rule_key} {out}");
+        }
     }
 
     #[test]
-    fn prh_alias_with_non_japanese_language_emits_english_messages() {
-        for lang in ["ko", "zh", "en"] {
-            let host = MockHost::new();
-            host.put("a.md", "# Title\n\nUse Javascript.\n");
-            host.put(
-                "c.json",
-                &format!(
-                    r#"{{
-                        "language": "{lang}",
-                        "default-rules": false,
-                        "rules": {{
-                            "prh": {{
-                                "options": {{
-                                    "terms": [{{ "expected": "JavaScript", "patterns": ["Javascript"] }}]
+    fn prh_and_ja_prh_alias_are_language_neutral_with_english_messages() {
+        for rule_key in ["prh", "ja-prh"] {
+            for lang in ["ko", "zh", "en"] {
+                let host = MockHost::new();
+                host.put("a.md", "# Title\n\nUse Javascript.\n");
+                host.put(
+                    "c.json",
+                    &format!(
+                        r#"{{
+                            "language": "{lang}",
+                            "default-rules": false,
+                            "rules": {{
+                                "{rule_key}": {{
+                                    "options": {{
+                                        "terms": [{{ "expected": "JavaScript", "patterns": ["Javascript"] }}]
+                                    }}
                                 }}
                             }}
-                        }}
-                    }}"#
-                ),
-            );
-            let mut lint = lint_cli("a.md", OutputFormat::Json);
-            lint.config = Some(PathBuf::from("c.json"));
-            let (status, out, err) = run_capture(&lint, &host);
-            assert_eq!(status, ExitStatus::Findings, "lang={lang} err={err}");
-            let files: serde_json::Value = serde_json::from_str(&out).unwrap();
-            let diagnostics = files[0]["diagnostics"].as_array().unwrap();
-            assert_eq!(diagnostics.len(), 1, "lang={lang}: {out}");
-            assert_eq!(diagnostics[0]["rule_id"], "ja-prh");
-            assert_eq!(
-                diagnostics[0]["message"],
-                "Terminology: use \"JavaScript\" instead of \"Javascript\".",
-                "lang={lang}"
-            );
+                        }}"#
+                    ),
+                );
+                let mut lint = lint_cli("a.md", OutputFormat::Json);
+                lint.config = Some(PathBuf::from("c.json"));
+                let (status, out, err) = run_capture(&lint, &host);
+                assert_eq!(
+                    status,
+                    ExitStatus::Findings,
+                    "rule_key={rule_key} lang={lang} err={err}"
+                );
+                let files: serde_json::Value = serde_json::from_str(&out).unwrap();
+                let diagnostics = files[0]["diagnostics"].as_array().unwrap();
+                assert_eq!(
+                    diagnostics.len(),
+                    1,
+                    "rule_key={rule_key} lang={lang}: {out}"
+                );
+                assert_eq!(diagnostics[0]["rule_id"], "prh");
+                assert_eq!(
+                    diagnostics[0]["message"],
+                    "Terminology: use \"JavaScript\" instead of \"Javascript\".",
+                    "rule_key={rule_key} lang={lang}"
+                );
+            }
         }
     }
 
@@ -2183,7 +2206,7 @@ mod tests {
         let files: serde_json::Value = serde_json::from_str(&out).unwrap();
         let diagnostics = files[0]["diagnostics"].as_array().unwrap();
         assert!(
-            diagnostics.iter().any(|d| d["rule_id"] == "ja-prh"
+            diagnostics.iter().any(|d| d["rule_id"] == "prh"
                 && d["message"] == "Terminology: use \"JavaScript\" instead of \"Javascript\"."),
             "{out}"
         );
@@ -2630,7 +2653,7 @@ mod tests {
         let files: serde_json::Value = serde_json::from_str(&out).unwrap();
         let diagnostics = files[0]["diagnostics"].as_array().unwrap();
         assert_eq!(diagnostics.len(), 1, "{out}");
-        assert_eq!(diagnostics[0]["rule_id"], "ja-prh");
+        assert_eq!(diagnostics[0]["rule_id"], "prh");
         assert!(!out.contains("first-line-h1"), "{out}");
         assert!(!out.contains("single-trailing-newline"), "{out}");
     }
@@ -4954,7 +4977,7 @@ mod tests {
         let cli_diags = cli_diagnostics_for_parity(&out);
         assert!(
             cli_diags.iter().any(|(id, .., message)| {
-                id == "ja-prh"
+                id == "prh"
                     && message == "Terminology: use \"JavaScript\" instead of \"Javascript\"."
             }),
             "{cli_diags:?}"
@@ -5008,7 +5031,7 @@ mod tests {
         let cli_diags = cli_diagnostics_for_parity(&out);
         assert!(
             cli_diags.iter().any(|(id, .., message)| {
-                id == "ja-prh"
+                id == "prh"
                     && message == "Terminology: use \"JavaScript\" instead of \"Javascript\"."
             }),
             "{cli_diags:?}"

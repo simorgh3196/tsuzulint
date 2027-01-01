@@ -1960,29 +1960,35 @@ mod tests {
     }
 
     #[test]
-    fn prh_alias_works_for_non_japanese_languages_with_english_messages() {
-        for lang in ["ko", "zh", "en"] {
-            let config_json = format!(
-                r#"{{
-                    "language": "{lang}",
-                    "default-rules": false,
-                    "rules": {{
-                        "prh": {{
-                            "options": {{
-                                "terms": [{{ "expected": "JavaScript", "patterns": ["Javascript"] }}]
+    fn prh_and_ja_prh_alias_work_for_non_japanese_languages_with_english_messages() {
+        for rule_key in ["prh", "ja-prh"] {
+            for lang in ["ko", "zh", "en"] {
+                let config_json = format!(
+                    r#"{{
+                        "language": "{lang}",
+                        "default-rules": false,
+                        "rules": {{
+                            "{rule_key}": {{
+                                "options": {{
+                                    "terms": [{{ "expected": "JavaScript", "patterns": ["Javascript"] }}]
+                                }}
                             }}
                         }}
-                    }}
-                }}"#
-            );
-            let server = server_from_json(&config_json);
-            let diags = server.lint_for_uri("file:///tmp/a.md", "# Title\n\nUse Javascript.\n");
-            assert_eq!(diags.len(), 1, "lang={lang}: {diags:?}");
-            assert_eq!(diags[0].rule_id.as_str(), "ja-prh", "lang={lang}");
-            assert_eq!(
-                diags[0].message, "Terminology: use \"JavaScript\" instead of \"Javascript\".",
-                "lang={lang}"
-            );
+                    }}"#
+                );
+                let server = server_from_json(&config_json);
+                let diags = server.lint_for_uri("file:///tmp/a.md", "# Title\n\nUse Javascript.\n");
+                assert_eq!(diags.len(), 1, "rule_key={rule_key} lang={lang}: {diags:?}");
+                assert_eq!(
+                    diags[0].rule_id.as_str(),
+                    "prh",
+                    "rule_key={rule_key} lang={lang}"
+                );
+                assert_eq!(
+                    diags[0].message, "Terminology: use \"JavaScript\" instead of \"Javascript\".",
+                    "rule_key={rule_key} lang={lang}"
+                );
+            }
         }
     }
 
@@ -2031,13 +2037,13 @@ mod tests {
             .collect();
         assert!(
             messages.contains(&(
-                "ja-prh",
+                "prh",
                 "Terminology: use \"JavaScript\" instead of \"Javascript\"."
             )),
             "{messages:?}"
         );
         assert!(
-            messages.contains(&("ja-prh", "Prohibited expression: avoid using \"TODO\".")),
+            messages.contains(&("prh", "Prohibited expression: avoid using \"TODO\".")),
             "{messages:?}"
         );
         assert!(
@@ -2090,7 +2096,7 @@ mod tests {
         );
         let diags = server.lint_for_uri("file:///tmp/data.csv", "id,body\n1,Use Javascript\n");
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].rule_id.as_str(), "ja-prh");
+        assert_eq!(diags[0].rule_id.as_str(), "prh");
         assert_eq!(
             diags[0].message,
             "Terminology: use \"JavaScript\" instead of \"Javascript\"."

@@ -16,7 +16,7 @@ migration is a config translation rather than a rewrite. The linting still runs 
 | Runtime | Node.js + npm dependency tree | a single native binary (`tzlint`) |
 | Config file | `.textlintrc.{json,yml,…}` | `.tzlintrc.{jsonc,json,yaml,yml}` |
 | Preset | `preset-ja-technical-writing` | `extends: "ja-technical-writing"` (add `"ja-spacing"` for spacing rules) |
-| Terminology | `textlint-rule-prh` (`.prh.yml`), Proofdict, `textlint-rule-pattern` | `prh` / `ja-prh` rule (language-neutral) loads all three formats directly |
+| Terminology | `textlint-rule-prh` (`.prh.yml`), Proofdict, `textlint-rule-pattern` | `prh` rule (alias `ja-prh`; language-neutral) loads all three formats directly |
 | Rule activation | opt-in (rules listed are on) | opt-out by default; set `"default-rules": false` for opt-in parity |
 | Diagnostic filters | `textlint-filter-rule-*` plugins | top-level `filters` (`comments`, `node-types`, `allowlist`) |
 | Morphology dictionary | manually configured tokenizer/dictionary | built-in IPADIC default auto-provisioned on native CLI/LSP |
@@ -66,7 +66,7 @@ becomes `.tzlintrc.jsonc`:
   "rules": {
     "sentence-length": { "options": { "max": 100 } },
     "no-exclamation-question-mark": false,
-    "ja-prh": {
+    "prh": {
       "options": {
         "dictionaries": ["./prh/tech.yml", "./prh/pattern-rules.yml"]
       }
@@ -108,8 +108,8 @@ Key differences to keep in mind:
   autofixed. See the [config reference](config-reference.md#filters--diagnostic-suppression).
 - **`language: ja`** — set it (or extend a `ja-*` preset, which implies it) so the Japanese rules
   run; with `language` unset only the language-neutral rules fire. Terminology checking
-  (`prh` / `ja-prh`) is language-neutral and runs regardless of `language`; non-Japanese repos use
-  `language: en` / `ko` / `zh` and get English diagnostics by default. See
+  (`prh`, alias `ja-prh`) is language-neutral and runs regardless of `language`; non-Japanese
+  repos use `language: en` / `ko` / `zh` and get English diagnostics by default. See
   [Non-Japanese projects](#non-japanese-projects-english-chinese-korean) and the
   [config reference](config-reference.md).
 - **Zero-config morphology** — on the native CLI/LSP, the morphology-backed rules now work out of
@@ -146,7 +146,7 @@ rule, all bundled in the `ja-technical-writing` preset.
 | `ja-unnatural-alphabet` | `ja-unnatural-alphabet` | |
 | `no-unmatched-pair` | `no-unmatched-pair` | only unclosed openers by default; `detectOrphanedClosers` opts in |
 | `no-invalid-control-character` | `no-invalid-control-character` | |
-| `textlint-rule-prh` (plugin) | `ja-prh` (alias `prh`) | language-neutral; imports `.prh.yml`, Proofdict, and pattern-rules — see below |
+| `textlint-rule-prh` (plugin) | `prh` (alias `ja-prh`) | language-neutral; imports `.prh.yml`, Proofdict, and pattern-rules — see below |
 
 The morphology-backed rules are **on by default** and, on the native CLI/LSP, use the built-in
 default IPADIC dictionary automatically when an active rule needs Japanese (pre-fetch it with
@@ -164,9 +164,10 @@ rules and bundled in the **`ja-spacing` preset** (disabled by default unless you
 
 ## 4. `prh`, Proofdict, and `pattern-rules.yml` dictionaries
 
-Point `rules.prh.options.dictionaries` (or `rules.ja-prh.options.dictionaries`; `prh` is an alias
-for `ja-prh`) at one or more dictionary files (paths resolve relative to the config file; formats
-can be mixed and are auto-detected). Terminology checking is language-neutral: it runs for
+Point `rules.prh.options.dictionaries` (or `rules.ja-prh.options.dictionaries`; `ja-prh` is a
+backwards-compatible alias for `prh`, and diagnostics always use `rule_id: "prh"`) at one or more
+dictionary files (paths resolve relative to the config file; formats can be mixed and are
+auto-detected). Terminology checking is language-neutral: it runs for
 English, Chinese, Korean, Japanese, and untagged documents alike. Existing
 [`prh`](https://github.com/prh/prh) `.prh.yml` dictionaries load directly, including `version`,
 `imports` (with object-form `disableImports` / `ignoreRules`), `rules` (`expected` +
@@ -295,8 +296,9 @@ format — terminology checking is language-neutral.
   flagged); with `default-rules: false` only the rules listed under `rules` and configured plugin
   rules (per their metadata) run.
 - **English diagnostics by default** — when `message-language` is omitted, non-Japanese `language`
-  tags default the built-in localized messages (`prh` / `ja-prh`, `no-exclamation-question-mark`,
-  `no-invalid-control-character`, `no-mixed-zenkaku-hankaku-alphabet`) to English. Set
+  tags default the built-in localized messages (`prh`, alias `ja-prh`,
+  `no-exclamation-question-mark`, `no-invalid-control-character`,
+  `no-mixed-zenkaku-hankaku-alphabet`) to English. Set
   `"message-language": "en"` explicitly if you prefer, or `"message-language": "ja"` for Japanese.
 - **Filters and WASM plugins work the same way** — top-level `filters` (`comments`, `node-types`,
   `allowlist`) and `plugins` are language-independent; control each plugin rule under `rules`.

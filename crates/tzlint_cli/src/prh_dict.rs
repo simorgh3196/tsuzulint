@@ -1,9 +1,9 @@
 //! Loading [`prh`](https://github.com/prh/prh) `.prh.yml` dictionaries and extended TsuzuLint
-//! terminology dictionaries configured on the `ja-prh` rule, folding their terms into that rule's
+//! terminology dictionaries configured on the `prh` rule (alias `ja-prh`), folding their terms into that rule's
 //! options before linting. Also provides migration and verification helpers for `tzlint prh`.
 //!
 //! The rule itself stays pure (no I/O): the CLI owns the [`Host`], so it is the CLI that reads the
-//! dictionary files named in `rules.ja-prh.options.dictionaries`, parses them (legacy prh YAML or
+//! dictionary files named in `rules.prh.options.dictionaries`, parses them (legacy prh YAML or
 //! the extended term dictionary in YAML / JSONC), follows their `imports`, and appends the
 //! resulting terms to the rule's `options.terms` (the same shape an inline term takes). A
 //! dictionary that cannot be read or parsed is reported on stderr and skipped — best-effort prh
@@ -24,10 +24,10 @@ use tzlint_core::{
     prh_rule_to_term_entry, prh_to_term_dictionary,
 };
 use tzlint_pdk::RuleId;
-use tzlint_rules::rules::ja_prh::validate_term_options;
+use tzlint_rules::rules::prh::validate_term_options;
 
 /// The rule whose `dictionaries` option this module resolves.
-const JA_PRH_ID: &str = "ja-prh";
+const PRH_ID: &str = "prh";
 
 /// Bound on `imports` recursion so a deep or pathological include chain cannot run away (a cycle is
 /// already stopped by the visited set; this also caps a very long linear chain).
@@ -41,12 +41,12 @@ pub struct Migrated {
     pub warnings: Vec<String>,
 }
 
-/// Resolve the `ja-prh` rule's `dictionaries` option in place.
+/// Resolve the `prh` rule's `dictionaries` option in place.
 ///
 /// Each entry is a path to a `.prh.yml` file or an extended terminology dictionary (YAML or
 /// JSONC), relative paths resolved against `base_dir` (the directory of the config file). Every
 /// file is read through `host`, parsed, and its `imports` followed; the accumulated terms are
-/// appended to the rule's `options.terms`, after any inline terms. A no-op when `ja-prh` is
+/// appended to the rule's `options.terms`, after any inline terms. A no-op when `prh` is
 /// disabled. Uncompilable regex patterns in the effective term list are reported on stderr.
 pub fn apply_prh_dictionaries(
     config: &mut Config,
@@ -54,16 +54,16 @@ pub fn apply_prh_dictionaries(
     base_dir: &Path,
     stderr: &mut dyn Write,
 ) {
-    // Resolve either the canonical id or the `prh` alias, with the canonical spelling winning
+    // Resolve the canonical id or its `ja-prh` alias, with the canonical spelling winning
     // when both are present (matching `canonicalize_rule_settings`).
-    let canonical_id = RuleId::from(JA_PRH_ID);
+    let canonical_id = RuleId::from(PRH_ID);
     let id = if config.rules.contains_key(&canonical_id) {
         canonical_id
     } else {
         match config
             .rules
             .keys()
-            .find(|key| tzlint_rules::resolve_rule_id(key.as_str()) == JA_PRH_ID)
+            .find(|key| tzlint_rules::resolve_rule_id(key.as_str()) == PRH_ID)
         {
             Some(key) => key.clone(),
             None => return,
@@ -152,7 +152,7 @@ fn load_into(
     if depth > MAX_IMPORT_DEPTH {
         let _ = writeln!(
             stderr,
-            "note: ja-prh: prh import depth limit reached at {}",
+            "note: prh: prh import depth limit reached at {}",
             path.display()
         );
         *had_error = true;
@@ -166,7 +166,7 @@ fn load_into(
         Err(e) => {
             let _ = writeln!(
                 stderr,
-                "note: ja-prh: could not read prh dictionary {}: {e}",
+                "note: prh: could not read prh dictionary {}: {e}",
                 path.display()
             );
             *had_error = true;
@@ -176,7 +176,7 @@ fn load_into(
     let dict = match parse_dictionary(path, &text) {
         Ok(dict) => dict,
         Err(e) => {
-            let _ = writeln!(stderr, "note: ja-prh: {}: {e}", path.display());
+            let _ = writeln!(stderr, "note: prh: {}: {e}", path.display());
             *had_error = true;
             return;
         }
@@ -206,7 +206,7 @@ fn load_into(
 }
 
 /// A dictionary parsed into the common shape used by the loader: its `imports` and normalized
-/// term entries (the same JSON shape as `ja-prh`'s inline `options.terms`).
+/// term entries (the same JSON shape as `prh`'s inline `options.terms`).
 struct LoadedDictionary {
     imports: Vec<PrhImport>,
     terms: Vec<Value>,
@@ -299,7 +299,7 @@ fn prh_dictionary_to_loaded(dict: PrhDictionary) -> Result<LoadedDictionary, Str
     })
 }
 
-/// Serialize one extended term entry to the JSON value shape `ja-prh` consumes.
+/// Serialize one extended term entry to the JSON value shape `prh` consumes.
 fn term_entry_to_value(entry: &TermEntry) -> Result<Value, String> {
     serde_json::to_value(entry).map_err(|e| e.to_string())
 }
@@ -370,13 +370,13 @@ fn entry_patterns(entry: &Value) -> Vec<PrhPattern> {
     out
 }
 
-/// Report a warning for each regex pattern in the effective `ja-prh` options that compiles on
+/// Report a warning for each regex pattern in the effective `prh` options that compiles on
 /// neither engine, so a skipped rule is never silent.
 fn report_invalid_regexes(options: &Value, stderr: &mut dyn Write) {
     for issue in validate_term_options(options) {
         let _ = writeln!(
             stderr,
-            "warning: ja-prh: term '{}' has an uncompilable regex pattern '{}'; the pattern is skipped",
+            "warning: prh: term '{}' has an uncompilable regex pattern '{}'; the pattern is skipped",
             issue.expected, issue.pattern
         );
     }
@@ -503,7 +503,7 @@ pub fn verify_dictionaries(
             issue.pattern, issue.expected
         ));
     }
-    for failure in tzlint_rules::rules::ja_prh::verify_term_specs(&options) {
+    for failure in tzlint_rules::rules::prh::verify_term_specs(&options) {
         messages.push(format!(
             "spec failed for term '{}': {:?} -> got {:?}, want {:?}",
             failure.expected, failure.from, failure.got, failure.want
@@ -577,11 +577,11 @@ mod tests {
         }
     }
 
-    /// A config with `ja-prh` enabled and the given options.
+    /// A config with `prh` enabled and the given options.
     fn config_with_options(options: Value) -> Config {
         let mut rules = BTreeMap::new();
         rules.insert(
-            RuleId::from(JA_PRH_ID),
+            RuleId::from(PRH_ID),
             RuleSetting::On {
                 severity: None,
                 options,
@@ -593,11 +593,11 @@ mod tests {
         }
     }
 
-    /// The `terms` array folded into the ja-prh options after resolution.
+    /// The `terms` array folded into the `prh` options after resolution.
     fn resolved_terms(config: &Config) -> Vec<Value> {
-        let RuleSetting::On { options, .. } = config.rules.get(&RuleId::from(JA_PRH_ID)).unwrap()
+        let RuleSetting::On { options, .. } = config.rules.get(&RuleId::from(PRH_ID)).unwrap()
         else {
-            panic!("ja-prh missing");
+            panic!("prh missing");
         };
         options
             .get("terms")
@@ -633,14 +633,14 @@ mod tests {
     }
 
     #[test]
-    fn loads_terms_from_the_prh_alias_key() {
+    fn loads_terms_from_the_ja_prh_alias_key() {
         let host = MapHost::new(&[(
             "/work/web.prh.yml",
             "rules:\n  - expected: JavaScript\n    patterns: [Javascript]\n",
         )]);
         let mut rules = BTreeMap::new();
         rules.insert(
-            RuleId::from("prh"),
+            RuleId::from("ja-prh"),
             RuleSetting::On {
                 severity: None,
                 options: json!({ "dictionaries": ["web.prh.yml"] }),
@@ -654,19 +654,19 @@ mod tests {
         // The alias key is updated in place; the canonical key is not synthesized.
         let RuleSetting::On { options, .. } = config
             .rules
-            .get(&RuleId::from("prh"))
-            .expect("prh alias remains")
+            .get(&RuleId::from("ja-prh"))
+            .expect("ja-prh alias remains")
         else {
-            panic!("prh alias missing");
+            panic!("ja-prh alias missing");
         };
         let terms = options["terms"].as_array().expect("terms array");
         assert_eq!(terms.len(), 1, "{terms:?}");
         assert_eq!(terms[0]["expected"], json!("JavaScript"));
-        assert!(!config.rules.contains_key(&RuleId::from(JA_PRH_ID)));
+        assert!(!config.rules.contains_key(&RuleId::from(PRH_ID)));
     }
 
     #[test]
-    fn canonical_ja_prh_wins_over_the_prh_alias() {
+    fn canonical_prh_wins_over_the_ja_prh_alias() {
         let host = MapHost::new(&[
             (
                 "/work/canonical.prh.yml",
@@ -679,14 +679,14 @@ mod tests {
         ]);
         let mut rules = BTreeMap::new();
         rules.insert(
-            RuleId::from("prh"),
+            RuleId::from("ja-prh"),
             RuleSetting::On {
                 severity: None,
                 options: json!({ "dictionaries": ["alias.prh.yml"] }),
             },
         );
         rules.insert(
-            RuleId::from(JA_PRH_ID),
+            RuleId::from(PRH_ID),
             RuleSetting::On {
                 severity: None,
                 options: json!({ "dictionaries": ["canonical.prh.yml"] }),
@@ -699,7 +699,7 @@ mod tests {
         assert!(run(&mut config, &host).is_empty());
         let RuleSetting::On { options, .. } = config
             .rules
-            .get(&RuleId::from(JA_PRH_ID))
+            .get(&RuleId::from(PRH_ID))
             .expect("canonical key remains")
         else {
             panic!("canonical key missing");
@@ -710,7 +710,7 @@ mod tests {
         // The alias entry is left untouched.
         let RuleSetting::On { options, .. } = config
             .rules
-            .get(&RuleId::from("prh"))
+            .get(&RuleId::from("ja-prh"))
             .expect("alias key remains")
         else {
             panic!("alias key missing");
@@ -780,6 +780,7 @@ mod tests {
         let host = MapHost::new(&[]);
         let mut config = config_with_options(json!({ "dictionaries": ["nope.prh.yml"] }));
         let notes = run(&mut config, &host);
+        assert!(notes.contains("note: prh:"), "{notes}");
         assert!(notes.contains("could not read"), "{notes}");
         assert!(resolved_terms(&config).is_empty());
     }
@@ -823,18 +824,16 @@ mod tests {
     }
 
     #[test]
-    fn disabled_ja_prh_is_left_alone() {
+    fn disabled_prh_is_left_alone() {
         let host = MapHost::new(&[(
             "/work/d.prh.yml",
             "rules:\n  - expected: B\n    pattern: b\n",
         )]);
         let mut config = Config::default();
-        config
-            .rules
-            .insert(RuleId::from(JA_PRH_ID), RuleSetting::Off);
+        config.rules.insert(RuleId::from(PRH_ID), RuleSetting::Off);
         run(&mut config, &host);
         assert!(matches!(
-            config.rules.get(&RuleId::from(JA_PRH_ID)),
+            config.rules.get(&RuleId::from(PRH_ID)),
             Some(RuleSetting::Off)
         ));
     }
@@ -933,6 +932,7 @@ mod tests {
         )]);
         let mut config = config_with_options(json!({ "dictionaries": ["bad.yml"] }));
         let notes = run(&mut config, &host);
+        assert!(notes.contains("warning: prh:"), "{notes}");
         assert!(
             notes.contains("uncompilable regex pattern") && notes.contains("([unclosed"),
             "{notes}"

@@ -439,24 +439,26 @@ mod tests {
     #[test]
     fn default_rules_false_reports_and_runs_only_explicit_rules() {
         use tzlint_core::ConfigFormat;
-        let config = Config::parse(
-            r#"{"default-rules":false,"rules":{"ja-prh":true}}"#,
-            ConfigFormat::Json,
-        )
-        .unwrap();
-        let ids: Vec<String> = resolve_rules(&config)
-            .iter()
-            .map(|r| r.meta().id.as_str().to_string())
-            .collect();
-        assert_eq!(ids, vec!["ja-prh"]);
-        let infos = rule_infos(&config);
-        let enabled: Vec<&str> = infos
-            .iter()
-            .filter(|info| info.enabled)
-            .map(|info| info.id.as_ref())
-            .collect();
-        assert_eq!(enabled, vec!["ja-prh"]);
-        assert!(any_effective_rules(&config));
+        for rule_key in ["prh", "ja-prh"] {
+            let config = Config::parse(
+                &format!(r#"{{"default-rules":false,"rules":{{"{rule_key}":true}}}}"#),
+                ConfigFormat::Json,
+            )
+            .unwrap();
+            let ids: Vec<String> = resolve_rules(&config)
+                .iter()
+                .map(|r| r.meta().id.as_str().to_string())
+                .collect();
+            assert_eq!(ids, vec!["prh"], "rule_key={rule_key}");
+            let infos = rule_infos(&config);
+            let enabled: Vec<&str> = infos
+                .iter()
+                .filter(|info| info.enabled)
+                .map(|info| info.id.as_ref())
+                .collect();
+            assert_eq!(enabled, vec!["prh"], "rule_key={rule_key}");
+            assert!(any_effective_rules(&config), "rule_key={rule_key}");
+        }
     }
 
     #[test]

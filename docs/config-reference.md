@@ -64,9 +64,9 @@
     `no-unmatched-pair`) and the morphology-backed style rules (`no-doubled-joshi`,
     `no-mix-dearu-desumasu`, `no-doubled-conjunction`, `no-doubled-conjunctive-particle-ga`,
     `no-double-negative-ja`, `no-dropping-the-ra`, `ja-no-redundant-expression`,
-    `ja-no-successive-word`). `ja-prh` (or its alias `prh`) is **not** bundled — its term list is
-    project-specific, so configure it explicitly. See [`docs/migration-from-textlint.md`](migration-from-textlint.md) for
-    the full rule-name mapping.
+    `ja-no-successive-word`). `prh` (or its backwards-compatible alias `ja-prh`) is **not**
+    bundled — its term list is project-specific, so configure it explicitly. See
+    [`docs/migration-from-textlint.md`](migration-from-textlint.md) for the full rule-name mapping.
 
   The `ja-*` presets imply `language: ja` (your own `language` overrides it), so their Japanese
   rules run out of the box. Under the default opt-out mode (`default-rules: true`), a preset does
@@ -86,17 +86,18 @@
   `sentence-length`, `max-ten`, `no-doubled-joshi`, `max-kanji-continuous-len`) runs only on
   Japanese documents, so continuous Hanzi in Chinese (`"language": "zh"`) is not falsely flagged
   by `max-kanji-continuous-len`; when `language` is unset only the language-neutral rules run.
-  Terminology checking (`prh` / `ja-prh`) is **language-neutral** and runs for Japanese, English,
-  Chinese, Korean, and untagged documents alike.
+  Terminology checking (`prh`, alias `ja-prh`) is **language-neutral** and runs for Japanese,
+  English, Chinese, Korean, and untagged documents alike.
 
-  `message-language` selects the diagnostic locale for built-in localized messages (`prh` /
-  `ja-prh`, `no-exclamation-question-mark`, `no-invalid-control-character`,
+  `message-language` selects the diagnostic locale for built-in localized messages (`prh` (alias
+  `ja-prh`), `no-exclamation-question-mark`, `no-invalid-control-character`,
   `no-mixed-zenkaku-hankaku-alphabet`): setting `"message-language": "en"` switches them to English.
   When `message-language` is omitted, non-Japanese `language` tags (`en`, `ko`, `zh`, …)
   automatically default to English messages, while `"ja"` (or an unset `language`) defaults to
   Japanese. See also [`docs/migration-from-textlint.md`](migration-from-textlint.md#non-japanese-projects-english-chinese-korean).
-- **`prh` / `ja-prh` terminology dictionaries:** the terminology rule is `ja-prh`; `prh` is an alias
-  for it (both names refer to the same rule). Terminology checking is **language-neutral**: it runs
+- **`prh` terminology dictionaries:** the terminology rule is `prh`; `ja-prh` is a
+  backwards-compatible alias for it (both names refer to the same rule, and diagnostics always use
+  `rule_id: "prh"`). Terminology checking is **language-neutral**: it runs
   for English, Chinese, Korean, Japanese, and untagged documents alike, loading `.prh.yml`,
   Proofdict, `pattern-rules.yml`, and extended term dictionaries. The rule reads terms two ways,
   which combine: an inline list under `options.terms`, and a list of external dictionaries under
@@ -223,9 +224,9 @@ registers one; setting `morphology: false` (or `--no-default-dictionary`) skips 
 rule's effective options.
 
 This catalog lists **all** built-in rules, which is not the same as preset membership: `no-todo` is
-a standalone rule (not in `ja-technical-writing`, and not an upstream textlint-preset rule), `ja-prh`
-(alias `prh`) is intentionally not bundled (see above), and `no-mixed-zenkaku-hankaku-alphabet` is a
-tsuzulint-original that *is* bundled into the preset. See
+a standalone rule (not in `ja-technical-writing`, and not an upstream textlint-preset rule), `prh`
+(alias `ja-prh`) is intentionally not bundled (see above), and
+`no-mixed-zenkaku-hankaku-alphabet` is a tsuzulint-original that *is* bundled into the preset. See
 [`docs/migration-from-textlint.md`](migration-from-textlint.md) for the textlint preset mapping.
 
 ### Language-neutral
@@ -238,7 +239,7 @@ tsuzulint-original that *is* bundled into the preset. See
 | `no-exclamation-question-mark` | `!` / `?` (and full-width `！` / `？`) in prose |
 | `no-invalid-control-character` | invalid C0 / DEL control characters |
 | `no-todo` | `TODO` / `FIXME` markers left in prose |
-| `ja-prh` (alias `prh`) | terminology / 表記ゆれ from term lists and `.prh.yml`, Proofdict, `pattern-rules.yml`, or extended dictionaries (language-neutral; autofix; see below) |
+| `prh` (alias `ja-prh`) | terminology / 表記ゆれ from term lists and `.prh.yml`, Proofdict, `pattern-rules.yml`, or extended dictionaries (language-neutral; autofix; see below) |
 
 ### Japanese — surface (no morphology)
 
@@ -396,7 +397,7 @@ unknown keys are rejected; an omitted block means `comments: true` with empty `n
   flags are accepted and ignored). Literal entries suppress diagnostics contained within a
   literal occurrence; regex entries
   suppress diagnostics whose span is contained in or overlaps a regex match in the document text.
-  Regex entries use the same bounded hybrid engine as `ja-prh` (linear `regex` first, bounded
+  Regex entries use the same bounded hybrid engine as `prh` (linear `regex` first, bounded
   `fancy-regex` fallback).
 
 Filtering runs inside the shared dispatch after native and plugin diagnostics are collected and

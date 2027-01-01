@@ -1,4 +1,6 @@
-//! `ja-prh` — terminology / 表記ゆれ checking with autofix, the tzlint counterpart of `prh`.
+//! `prh` — terminology / 表記ゆれ checking with autofix, the tzlint counterpart of `prh`.
+//!
+//! `ja-prh` is kept as a backwards-compatible alias in the crate root and `resolve_rule_id`.
 //!
 //! Each configured **term** pairs an `expected` spelling with the disallowed spellings that should
 //! become it. A spelling is either a **literal** (`pattern` / `patterns`, matched verbatim,
@@ -28,7 +30,7 @@ use tzlint_pdk::{Context, Fix, NodeRef, Rule, RuleMeta, Severity};
 use crate::MessageLocale;
 
 /// The rule id.
-pub const ID: &str = "ja-prh";
+pub const ID: &str = "prh";
 
 /// Maximum number of backtracking steps the `fancy-regex` fallback may take while matching one
 /// pattern against one text node. A pattern that exceeds it (e.g. a catastrophic-backtracking
@@ -41,7 +43,7 @@ const FANCY_BACKTRACK_LIMIT: usize = 100_000;
 /// classifier identical (the rules crate deliberately does not depend on `tzlint_core`).
 const JS_REGEX_FLAGS: &str = "dgimsuvy";
 
-/// A compiled `ja-prh` regex pattern. Standard patterns use the linear-time `regex` engine; only
+/// A compiled `prh` regex pattern. Standard patterns use the linear-time `regex` engine; only
 /// patterns requiring lookaround or backreferences take the bounded `fancy-regex` fallback.
 enum CompiledRegex {
     /// Worst-case `O(m*n)` engine for standard patterns (full Unicode, including `\p{...}`).
@@ -99,7 +101,7 @@ struct Term {
 struct LiteralEntry {
     /// The disallowed spelling, matched verbatim and case-sensitively.
     pattern: String,
-    /// Index into [`JaPrh::terms`] of the term that owns this pattern (for `expected`/fix).
+    /// Index into [`Prh::terms`] of the term that owns this pattern (for `expected`/fix).
     term_index: usize,
 }
 
@@ -129,7 +131,7 @@ pub struct SpecFailure {
 }
 
 /// Flags configured 表記ゆれ / terminology patterns and rewrites them to the expected spelling.
-pub struct JaPrh {
+pub struct Prh {
     meta: RuleMeta,
     locale: MessageLocale,
     terms: Vec<Term>,
@@ -139,7 +141,7 @@ pub struct JaPrh {
     literal_ac: Option<AhoCorasick>,
 }
 
-impl JaPrh {
+impl Prh {
     /// Construct with no terms (a no-op until `options.terms` supplies some) and Japanese
     /// diagnostic messages.
     pub fn new() -> Self {
@@ -148,7 +150,7 @@ impl JaPrh {
 
     /// Construct with no terms and diagnostics in `locale`.
     pub fn with_locale(locale: MessageLocale) -> Self {
-        JaPrh {
+        Prh {
             meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT]),
             locale,
             terms: Vec::new(),
@@ -340,13 +342,13 @@ impl JaPrh {
     }
 }
 
-impl Default for JaPrh {
+impl Default for Prh {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Rule for JaPrh {
+impl Rule for Prh {
     fn meta(&self) -> &RuleMeta {
         &self.meta
     }
@@ -1176,7 +1178,7 @@ pub fn verify_term_specs(options: &Value) -> Vec<SpecFailure> {
             .unwrap_or_default()
             .to_string();
         let single = serde_json::json!({ "terms": [entry.clone()] });
-        let rule = JaPrh::from_options(&single);
+        let rule = Prh::from_options(&single);
         for spec in specs {
             let (Some(from), Some(to)) = (
                 spec.get("from").and_then(Value::as_str),
@@ -1344,8 +1346,8 @@ mod tests {
     use crate::test_support::diagnose;
     use serde_json::json;
 
-    fn rule_with(terms: Value) -> JaPrh {
-        JaPrh::from_options(&json!({ "terms": terms }))
+    fn rule_with(terms: Value) -> Prh {
+        Prh::from_options(&json!({ "terms": terms }))
     }
 
     #[test]
@@ -1403,7 +1405,7 @@ mod tests {
     #[test]
     fn a_single_pattern_string_is_accepted() {
         // The `pattern` (singular string) form works alongside `patterns`.
-        let rule = JaPrh::from_options(&json!({
+        let rule = Prh::from_options(&json!({
             "terms": [{ "expected": "全角", "pattern": "ぜんかく" }]
         }));
         let diags = diagnose(&rule, "これはぜんかくです。\n");
@@ -1413,7 +1415,7 @@ mod tests {
 
     #[test]
     fn no_terms_configured_is_a_no_op() {
-        assert!(diagnose(&JaPrh::new(), "Javascript everywhere.\n").is_empty());
+        assert!(diagnose(&Prh::new(), "Javascript everywhere.\n").is_empty());
     }
 
     #[test]
@@ -1425,7 +1427,7 @@ mod tests {
             ]
         });
 
-        let ja = JaPrh::from_options(&options);
+        let ja = Prh::from_options(&options);
         let ja_diags = diagnose(&ja, "Javascript TODO\n");
         assert_eq!(ja_diags.len(), 2, "{ja_diags:?}");
         assert_eq!(
@@ -1437,7 +1439,7 @@ mod tests {
             "禁止表現: 「TODO」は使用しないでください。"
         );
 
-        let en = JaPrh::from_options_with_locale(&options, MessageLocale::En);
+        let en = Prh::from_options_with_locale(&options, MessageLocale::En);
         let en_diags = diagnose(&en, "Javascript TODO\n");
         assert_eq!(en_diags.len(), 2, "{en_diags:?}");
         assert_eq!(
@@ -1459,14 +1461,14 @@ mod tests {
                 "message": "カスタムメッセージ"
             }]
         });
-        let en = JaPrh::from_options_with_locale(&options, MessageLocale::En);
+        let en = Prh::from_options_with_locale(&options, MessageLocale::En);
         let diags = diagnose(&en, "Javascript\n");
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].message, "カスタムメッセージ");
     }
 
     #[test]
-    fn prh_alias_builds_the_rule_with_the_requested_locale() {
+    fn prh_builds_the_rule_with_the_requested_locale() {
         use crate::build_rule_with_locale;
         let rule = build_rule_with_locale(
             "prh",
@@ -2110,7 +2112,7 @@ mod tests {
     }
 
     #[test]
-    fn smarthr_regex_pattern_diagnostics_fire_through_ja_prh() {
+    fn smarthr_regex_pattern_diagnostics_fire_through_prh() {
         let pattern =
             r"(?<![々〇〻\u3400-\u9FFF\uF900-\uFAFF]|[\uD840-\uD87F][\uDC00-\uDFFF])側([にへが])";
         let rule = rule_with(json!([{
@@ -2270,7 +2272,7 @@ mod tests {
                 1,
                 "{bad} must fail validation instead of changing quantifier semantics"
             );
-            let rule = JaPrh::from_options(&options);
+            let rule = Prh::from_options(&options);
             assert!(diagnose(&rule, "😀😀\n").is_empty(), "{bad}");
         }
 

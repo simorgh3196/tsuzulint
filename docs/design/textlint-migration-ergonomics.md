@@ -4,6 +4,10 @@
 > real-world OSS projects built on `textlint` (`bun913/textlint-rule-aws-service-name`,
 > `kufu/textlint-rule-preset-smarthr`, `h1data/weblate-check-textlint`, `ics-creative` prh
 > dictionaries, and `proofdict`) against TsuzuLint.
+>
+> Historical note: the terminology rule originally named `ja-prh` is now canonical `prh`;
+> `ja-prh` and `tzlint_rules::rules::ja_prh` remain backwards-compatible aliases, and
+> diagnostics use `rule_id: "prh"`. References below use the original name.
 
 ## 1. Opt-In Rule Activation (`default-rules`) & `ja-spacing` Preset
 

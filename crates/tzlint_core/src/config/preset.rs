@@ -410,19 +410,22 @@ mod tests {
     }
 
     #[test]
-    fn ja_prh_is_not_bundled_in_a_preset() {
-        // `ja-prh` is configured per project (its term list is supplied via `options.terms`), so it
-        // is intentionally not part of any built-in preset — it is a no-op without terms.
+    fn prh_is_not_bundled_in_a_preset() {
+        // `prh` is configured per project (its term list is supplied via `options.terms`), so it
+        // is intentionally not part of any built-in preset — it is a no-op without terms. Neither
+        // the canonical id nor the `ja-prh` alias should appear.
         for preset in [
             Preset::JaBasic,
             Preset::JaTechnicalWriting,
             Preset::JaSpacing,
         ] {
-            assert!(
-                !preset.rules().contains_key(&RuleId::from("ja-prh")),
-                "{} should not bundle ja-prh",
-                preset.id()
-            );
+            for id in ["prh", "ja-prh"] {
+                assert!(
+                    !preset.rules().contains_key(&RuleId::from(id)),
+                    "{} should not bundle {id}",
+                    preset.id()
+                );
+            }
         }
     }
 

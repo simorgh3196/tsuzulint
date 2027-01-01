@@ -21,28 +21,29 @@ mod test_support;
 
 use serde_json::Value;
 
+pub use rules::prh::Prh;
+pub use rules::prh::Prh as JaPrh;
 use rules::{
     arabic_kanji_numbers, blanks_around_fences, blanks_around_lists, blanks_around_tables,
     code_block_style, code_fence_style, commands_show_output, descriptive_link_text,
     emphasis_style, fenced_code_language, first_heading_h1, first_line_h1, heading_increment,
     heading_start_left, heading_style, headings_space, hr_style, ja_no_abusage, ja_no_mixed_period,
     ja_no_redundant_expression, ja_no_space_around_parentheses, ja_no_space_between_full_width,
-    ja_no_successive_word, ja_no_weak_phrase, ja_prh, ja_space_after_exclamation,
-    ja_space_after_question, ja_space_around_code, ja_space_around_link,
-    ja_space_between_half_and_full_width, ja_unnatural_alphabet, line_length, link_fragments,
-    link_image_reference_definitions, link_image_style, list_indent, list_marker_space, max_comma,
-    max_kanji_continuous_len, max_ten, no_alt_text, no_bare_urls, no_blanks_blockquote,
-    no_double_negative_ja, no_doubled_conjunction, no_doubled_conjunctive_particle_ga,
-    no_doubled_joshi, no_dropping_the_ra, no_duplicate_heading, no_emphasis_as_heading,
-    no_empty_links, no_exclamation_question_mark, no_hankaku_kana, no_hard_tabs, no_inline_html,
-    no_invalid_control_character, no_missing_space_at_heading, no_missing_space_closed_heading,
-    no_mix_dearu_desumasu, no_mixed_zenkaku_hankaku_alphabet, no_multiple_blanks,
-    no_multiple_space_at_heading, no_multiple_space_blockquote, no_multiple_space_closed_heading,
-    no_nfd, no_reversed_links, no_space_in_code, no_space_in_emphasis, no_space_in_links, no_todo,
-    no_trailing_punctuation, no_trailing_spaces, no_unmatched_pair, no_zero_width_spaces,
-    ol_prefix, proper_names, reference_links_images, required_headings, sentence_length, single_h1,
-    single_trailing_newline, strong_style, table_column_count, table_column_style,
-    table_pipe_style, ul_indent, ul_start_left, ul_style,
+    ja_no_successive_word, ja_no_weak_phrase, ja_space_after_exclamation, ja_space_after_question,
+    ja_space_around_code, ja_space_around_link, ja_space_between_half_and_full_width,
+    ja_unnatural_alphabet, line_length, link_fragments, link_image_reference_definitions,
+    link_image_style, list_indent, list_marker_space, max_comma, max_kanji_continuous_len, max_ten,
+    no_alt_text, no_bare_urls, no_blanks_blockquote, no_double_negative_ja, no_doubled_conjunction,
+    no_doubled_conjunctive_particle_ga, no_doubled_joshi, no_dropping_the_ra, no_duplicate_heading,
+    no_emphasis_as_heading, no_empty_links, no_exclamation_question_mark, no_hankaku_kana,
+    no_hard_tabs, no_inline_html, no_invalid_control_character, no_missing_space_at_heading,
+    no_missing_space_closed_heading, no_mix_dearu_desumasu, no_mixed_zenkaku_hankaku_alphabet,
+    no_multiple_blanks, no_multiple_space_at_heading, no_multiple_space_blockquote,
+    no_multiple_space_closed_heading, no_nfd, no_reversed_links, no_space_in_code,
+    no_space_in_emphasis, no_space_in_links, no_todo, no_trailing_punctuation, no_trailing_spaces,
+    no_unmatched_pair, no_zero_width_spaces, ol_prefix, prh, proper_names, reference_links_images,
+    required_headings, sentence_length, single_h1, single_trailing_newline, strong_style,
+    table_column_count, table_column_style, table_pipe_style, ul_indent, ul_start_left, ul_style,
 };
 pub use rules::{
     arabic_kanji_numbers::ArabicKanjiNumbers, blanks_around_fences::BlanksAroundFences,
@@ -57,7 +58,7 @@ pub use rules::{
     ja_no_redundant_expression::JaNoRedundantExpression,
     ja_no_space_around_parentheses::JaNoSpaceAroundParentheses,
     ja_no_space_between_full_width::JaNoSpaceBetweenFullWidth,
-    ja_no_successive_word::JaNoSuccessiveWord, ja_no_weak_phrase::JaNoWeakPhrase, ja_prh::JaPrh,
+    ja_no_successive_word::JaNoSuccessiveWord, ja_no_weak_phrase::JaNoWeakPhrase,
     ja_space_after_exclamation::JaSpaceAfterExclamation,
     ja_space_after_question::JaSpaceAfterQuestion, ja_space_around_code::JaSpaceAroundCode,
     ja_space_around_link::JaSpaceAroundLink,
@@ -123,7 +124,7 @@ pub const RULE_IDS: &[&str] = &[
     ja_no_redundant_expression::ID,
     no_dropping_the_ra::ID,
     no_double_negative_ja::ID,
-    ja_prh::ID,
+    prh::ID,
     max_comma::ID,
     no_invalid_control_character::ID,
     no_unmatched_pair::ID,
@@ -299,7 +300,7 @@ pub fn resolve_rule_id(id: &str) -> &str {
         "ja-space-after-question" => ja_space_after_question::ID,
         "ja-no-space-between-full-width" => ja_no_space_between_full_width::ID,
         "ja-no-space-around-parentheses" => ja_no_space_around_parentheses::ID,
-        "prh" => ja_prh::ID,
+        "prh" | "ja-prh" => prh::ID,
         _ => id,
     }
 }
@@ -345,7 +346,7 @@ pub fn build_rule_with_locale(
         ja_no_redundant_expression::ID => Box::new(JaNoRedundantExpression::new()),
         no_dropping_the_ra::ID => Box::new(NoDroppingTheRa::new()),
         no_double_negative_ja::ID => Box::new(NoDoubleNegativeJa::new()),
-        ja_prh::ID => Box::new(JaPrh::from_options_with_locale(options, locale)),
+        prh::ID => Box::new(Prh::from_options_with_locale(options, locale)),
         max_comma::ID => Box::new(MaxComma::from_options(options)),
         no_invalid_control_character::ID => {
             Box::new(NoInvalidControlCharacter::with_locale(locale))
@@ -538,6 +539,7 @@ mod tests {
             "ja-no-space-around-parentheses",       // JA-only (opt-in spacing)
         ];
 
+        assert!(!JA_ONLY.contains(&"prh"), "prh must be language-neutral");
         for id in RULE_IDS {
             let meta_holder = build_rule(id, &Value::Null, None).expect("every id builds");
             let meta = meta_holder.meta();
@@ -626,6 +628,7 @@ mod tests {
             NoDoubleNegativeJa::default().meta().id.as_str(),
             "no-double-negative-ja"
         );
+        assert_eq!(Prh::default().meta().id.as_str(), "prh");
         assert_eq!(MaxComma::default().meta().id.as_str(), "max-comma");
         assert_eq!(
             NoInvalidControlCharacter::default().meta().id.as_str(),
@@ -849,10 +852,21 @@ mod tests {
         assert_eq!(resolve_rule_id("MD038"), "no-space-in-code");
         assert_eq!(resolve_rule_id("MD039"), "no-space-in-links");
         assert_eq!(resolve_rule_id("MD042"), "no-empty-links");
-        assert_eq!(resolve_rule_id("prh"), "ja-prh");
-        assert_eq!(resolve_rule_id("PRH"), "ja-prh");
-        assert_eq!(resolve_rule_id("ja-prh"), "ja-prh");
+        assert_eq!(resolve_rule_id("prh"), "prh");
+        assert_eq!(resolve_rule_id("PRH"), "prh");
+        assert_eq!(resolve_rule_id("ja-prh"), "prh");
         assert_eq!(resolve_rule_id("unknown-rule"), "unknown-rule");
+    }
+
+    #[test]
+    fn prh_aliases_resolve_and_build_the_canonical_rule() {
+        assert_eq!(resolve_rule_id("prh"), "prh");
+        assert_eq!(resolve_rule_id("ja-prh"), "prh");
+        assert_eq!(resolve_rule_id("PRH"), "prh");
+        let rule = build_rule("ja-prh", &Value::Null, None).expect("ja-prh alias builds");
+        assert_eq!(rule.meta().id.as_str(), "prh");
+        let rule = build_rule("prh", &Value::Null, None).expect("prh builds");
+        assert_eq!(rule.meta().id.as_str(), "prh");
     }
 
     #[test]
@@ -898,7 +912,7 @@ mod tests {
             MessageLocale::En,
         )
         .unwrap();
-        assert_eq!(prh.meta().id.as_str(), "ja-prh");
+        assert_eq!(prh.meta().id.as_str(), "prh");
         assert_eq!(
             diagnose(prh.as_ref(), "Javascript\n")[0].message,
             "Terminology: use \"JavaScript\" instead of \"Javascript\"."
