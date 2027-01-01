@@ -1077,6 +1077,18 @@ mod tests {
     }
 
     #[test]
+    fn proofdict_defaults_word_boundary_and_omits_blank_description() {
+        let loaded = parse_dictionary(
+            Path::new("/work/proofdict.yml"),
+            "- expected: WebKit\n  patterns: [webkit]\n  description: ''\n",
+        )
+        .expect("parses proofdict");
+        assert_eq!(loaded.terms.len(), 1);
+        assert_eq!(loaded.terms[0]["wordBoundary"], json!(true));
+        assert!(loaded.terms[0].get("message").is_none());
+    }
+
+    #[test]
     fn prh_block_scalar_containing_description_keeps_word_boundary() {
         let host = MapHost::new(&[(
             "/work/dict.yml",

@@ -444,23 +444,33 @@ fn literal_match_allowed(term: &Term, text: &str, pattern: &str, off: usize, end
 /// Whether `off`'s literal match inside `text` lies within an existing occurrence of the term's
 /// expected spelling (the idempotence guard for literal rewrites).
 fn is_already_expected(term: &Term, text: &str, pattern: &str, off: usize) -> bool {
+    is_already_expected_in(text, off, pattern, &term.expected)
+}
+
+/// Whether `off`'s match of `needle` inside `text` lies within an existing occurrence of
+/// `expected`: every occurrence of `needle` in `expected` is checked as a possible offset into
+/// `text`, which must then start with `expected`.
+fn is_already_expected_in(text: &str, off: usize, needle: &str, expected: &str) -> bool {
+    if needle.is_empty() || expected.is_empty() {
+        return false;
+    }
     let mut idx = 0usize;
-    while idx < term.expected.len() {
-        let Some(tail) = term.expected.get(idx..) else {
+    while idx < expected.len() {
+        let Some(tail) = expected.get(idx..) else {
             break;
         };
-        let Some(rel) = tail.find(pattern) else {
+        let Some(rel) = tail.find(needle) else {
             break;
         };
         let pos = idx + rel;
         if let Some(start) = off.checked_sub(pos)
             && text
                 .get(start..)
-                .is_some_and(|rest| rest.starts_with(term.expected.as_str()))
+                .is_some_and(|rest| rest.starts_with(expected))
         {
             return true;
         }
-        let Some(next) = term.expected.get(pos..).and_then(|s| s.chars().next()) else {
+        let Some(next) = expected.get(pos..).and_then(|s| s.chars().next()) else {
             break;
         };
         idx = pos + next.len_utf8();
@@ -581,7 +591,10 @@ fn prepare_regex_match<'a>(
         return None;
     }
     let replacement = expand_template(&term.expected, &group);
-    if !term.expected.is_empty() && replacement == whole_text {
+    if !term.expected.is_empty()
+        && !replacement.is_empty()
+        && is_already_expected_in(text, start, whole_text, &replacement)
+    {
         return None;
     }
     Some(replacement)
@@ -701,7 +714,9 @@ fn compile_regex_source(source: &str, ignore_case: bool, multiline: bool) -> Opt
     if let Ok(re) = regex::Regex::new(&pattern) {
         return Some(CompiledRegex::Linear(re));
     }
-    fancy_regex::RegexBuilder::new(&pattern)
+    let fancy_normalized = normalize_js_regex_for_fancy(source);
+    let fancy_pattern = regex_pattern_string(&fancy_normalized, ignore_case, multiline);
+    fancy_regex::RegexBuilder::new(&fancy_pattern)
         .backtrack_limit(FANCY_BACKTRACK_LIMIT)
         .build()
         .ok()
@@ -715,7 +730,9 @@ fn regex_compiles(source: &str, ignore_case: bool, multiline: bool) -> bool {
     if regex::Regex::new(&pattern).is_ok() {
         return true;
     }
-    fancy_regex::RegexBuilder::new(&pattern)
+    let fancy_normalized = normalize_js_regex_for_fancy(source);
+    let fancy_pattern = regex_pattern_string(&fancy_normalized, ignore_case, multiline);
+    fancy_regex::RegexBuilder::new(&fancy_pattern)
         .backtrack_limit(FANCY_BACKTRACK_LIMIT)
         .build()
         .is_ok()
@@ -727,12 +744,34 @@ fn regex_compiles(source: &str, ignore_case: bool, multiline: bool) -> bool {
 /// - UTF-16 surrogate-pair character classes such as `[\uD840-\uD87F][\uDC00-\uDFFF]` become
 ///   Rust Unicode scalar ranges (`[\u{20000}-\u{2FFFF}]`), including partial low-surrogate ranges.
 /// - Escaped forward slashes (`\/`) become plain `/` without altering an escaped backslash (`\\/`).
+/// - Unescaped ASCII word boundaries `\b` / `\B` outside character classes become
+///   `(?-u:\b)` / `(?-u:\B)`, matching JavaScript's ASCII-only `[A-Za-z0-9_]` boundaries.
 #[must_use]
 pub fn normalize_js_regex(source: &str) -> String {
+    normalize_js_regex_with_boundary_style(source, BoundaryStyle::InlineFlag)
+}
+
+/// Normalize for `fancy-regex`, which does not accept the `(?-u:\b)` inline-flag form, using
+/// equivalent ASCII lookarounds for JavaScript word boundaries instead.
+fn normalize_js_regex_for_fancy(source: &str) -> String {
+    normalize_js_regex_with_boundary_style(source, BoundaryStyle::AsciiLookaround)
+}
+
+/// How unescaped JS ASCII word boundaries are rendered in the normalized pattern.
+#[derive(Clone, Copy)]
+enum BoundaryStyle {
+    /// `(?-u:\b)` / `(?-u:\B)` (accepted by the `regex` crate).
+    InlineFlag,
+    /// Zero-width ASCII lookarounds (accepted by `fancy-regex`).
+    AsciiLookaround,
+}
+
+fn normalize_js_regex_with_boundary_style(source: &str, boundary_style: BoundaryStyle) -> String {
     let unescaped = unescape_js_slashes(source);
     let chars: Vec<char> = unescaped.chars().collect();
     let mut out = String::with_capacity(unescaped.len());
     let mut i = 0usize;
+    let mut in_char_class = false;
     while let Some(&c) = chars.get(i) {
         if c == '\\' {
             match chars.get(i + 1).copied() {
@@ -759,8 +798,12 @@ pub fn normalize_js_regex(source: &str) -> String {
                     continue;
                 }
                 Some(next) => {
-                    out.push('\\');
-                    out.push(next);
+                    if !in_char_class && matches!(next, 'b' | 'B') {
+                        push_js_word_boundary(&mut out, next == 'b', boundary_style);
+                    } else {
+                        out.push('\\');
+                        out.push(next);
+                    }
                     i += 2;
                     continue;
                 }
@@ -771,7 +814,7 @@ pub fn normalize_js_regex(source: &str) -> String {
                 }
             }
         }
-        if c == '[' {
+        if c == '[' && !in_char_class {
             if let Some((rewritten, end)) = rewrite_surrogate_class_pair(&chars, i) {
                 out.push_str(&rewritten);
                 i = end;
@@ -782,11 +825,49 @@ pub fn normalize_js_regex(source: &str) -> String {
                 i = end;
                 continue;
             }
+            in_char_class = true;
+        } else if c == ']' {
+            in_char_class = false;
         }
         out.push(c);
         i += 1;
     }
     out
+}
+
+/// Append the rendering of JS `\b` (`is_boundary`) or `\B` in the chosen boundary style.
+fn push_js_word_boundary(out: &mut String, is_boundary: bool, style: BoundaryStyle) {
+    const WORD: &str = "[A-Za-z0-9_]";
+    match style {
+        BoundaryStyle::InlineFlag => out.push_str(if is_boundary {
+            "(?-u:\\b)"
+        } else {
+            "(?-u:\\B)"
+        }),
+        BoundaryStyle::AsciiLookaround => {
+            if is_boundary {
+                out.push_str("(?:(?<!");
+                out.push_str(WORD);
+                out.push_str(")(?=");
+                out.push_str(WORD);
+                out.push_str(")|(?<=");
+                out.push_str(WORD);
+                out.push_str(")(?!");
+                out.push_str(WORD);
+                out.push_str("))");
+            } else {
+                out.push_str("(?:(?<=");
+                out.push_str(WORD);
+                out.push_str(")(?=");
+                out.push_str(WORD);
+                out.push_str(")|(?<!");
+                out.push_str(WORD);
+                out.push_str(")(?!");
+                out.push_str(WORD);
+                out.push_str("))");
+            }
+        }
+    }
 }
 
 /// Unescape JS `\/` to `/`, leaving `\\/` (an escaped backslash followed by a slash) untouched.
@@ -1190,7 +1271,9 @@ fn message(pattern: &str, expected: &str) -> String {
 /// message for diagnostic-only entries with an empty expected spelling, otherwise the standard
 /// 表記ゆれ message.
 fn diagnostic_message(term: &Term, matched: &str, replacement: &str) -> String {
-    if let Some(message) = &term.message {
+    if let Some(message) = &term.message
+        && !message.trim().is_empty()
+    {
         return message.clone();
     }
     if term.expected.is_empty() && !term.autofix {
@@ -1362,6 +1445,23 @@ mod tests {
     }
 
     #[test]
+    fn proofdict_ascii_word_boundary_ignores_compounds_but_matches_japanese_neighbors() {
+        let rule = rule_with(json!([
+            { "expected": "WebKit", "patterns": ["webkit"], "wordBoundary": true },
+            { "expected": "Angular", "patterns": ["angular"], "wordBoundary": true },
+            { "expected": "Microsoft", "patterns": ["Microsfot"], "wordBoundary": true },
+            { "expected": "WebDriver", "patterns": ["Webdriver"], "wordBoundary": true }
+        ]));
+        assert!(
+            diagnose(&rule, "XXXwebkit angulardart MicrosfotV WebdriverIO\n").is_empty(),
+            "ASCII compound neighbors must be ignored"
+        );
+        let diags = diagnose(&rule, "これはwebkitです。\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "WebKit");
+    }
+
+    #[test]
     fn regexp_must_empty_skips_matches_whose_template_is_non_empty() {
         let rule = rule_with(json!([{
             "expected": "ソフトウェア",
@@ -1383,6 +1483,23 @@ mod tests {
         let diags = diagnose(&rule, "Javascript\n");
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].message, "use JavaScript, not Javascript");
+    }
+
+    #[test]
+    fn a_blank_custom_message_falls_back_to_the_default() {
+        let rule = rule_with(json!([{
+            "expected": "JavaScript",
+            "patterns": ["Javascript"],
+            "message": "   \t "
+        }]));
+        let diags = diagnose(&rule, "Javascript\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(!diags[0].message.trim().is_empty());
+        assert!(
+            diags[0].message.contains("JavaScript"),
+            "{}",
+            diags[0].message
+        );
     }
 
     #[test]
@@ -1487,6 +1604,23 @@ mod tests {
             "regexPatterns": [{ "source": "(foo)" }]
         }]));
         assert!(diagnose(&rule, "foo bar\n").is_empty());
+    }
+
+    #[test]
+    fn a_regex_match_inside_the_expected_replacement_is_not_flagged() {
+        let rule = rule_with(json!([{
+            "expected": "Pointer Events",
+            "patterns": ["/pointer event/i"]
+        }]));
+        assert!(diagnose(&rule, "Pointer Events\n").is_empty());
+
+        let singular = diagnose(&rule, "pointer event\n");
+        assert_eq!(singular.len(), 1, "{singular:?}");
+        assert_eq!(singular[0].fixes[0].replacement, "Pointer Events");
+
+        let plural = diagnose(&rule, "pointer events\n");
+        assert_eq!(plural.len(), 1, "{plural:?}");
+        assert_eq!(plural[0].fixes[0].replacement, "Pointer Events");
     }
 
     #[test]
@@ -1753,6 +1887,42 @@ mod tests {
         );
         assert_eq!(normalize_js_regex(r"a\/b"), "a/b");
         assert_eq!(normalize_js_regex(r"a\\/b"), r"a\\/b");
+    }
+
+    #[test]
+    fn normalize_js_regex_rewrites_ascii_word_boundaries_outside_classes() {
+        assert_eq!(normalize_js_regex(r"\bfoo\b"), r"(?-u:\b)foo(?-u:\b)");
+        assert_eq!(normalize_js_regex(r"\Bfoo\B"), r"(?-u:\B)foo(?-u:\B)");
+        assert_eq!(normalize_js_regex(r"[\b]"), r"[\b]");
+        assert_eq!(normalize_js_regex(r"\\b"), r"\\b");
+        assert_eq!(normalize_js_regex(r"[a\]]\b"), r"[a\]](?-u:\b)");
+        assert_eq!(normalize_js_regex(r"\[\b"), r"\[(?-u:\b)");
+    }
+
+    #[test]
+    fn js_ascii_word_boundary_matches_next_to_japanese_in_both_engines() {
+        let linear = compile_regex(&json!({ "source": r"\b(b)rottli\b", "ignoreCase": true }))
+            .expect("compiles");
+        assert!(matches!(linear, CompiledRegex::Linear(_)));
+        let linear_rule = rule_with(json!([{
+            "expected": "$1rotli",
+            "patterns": [r"/\b(b)rottli\b/i"]
+        }]));
+        assert_eq!(linear_rule.apply_text("brottli圧縮"), "brotli圧縮");
+        assert_eq!(linear_rule.apply_text("XXXbrottli"), "XXXbrottli");
+
+        let fancy =
+            compile_regex(&json!({ "source": r"\bwebpac(?!k)\b" })).expect("compiles on fancy");
+        assert!(matches!(fancy, CompiledRegex::Fancy(_)));
+        let fancy_rule = rule_with(json!([{
+            "expected": "webpack",
+            "patterns": [r"/\bwebpac(?!k)\b/"]
+        }]));
+        assert_eq!(
+            fancy_rule.apply_text("webpacのビルド速度改善"),
+            "webpackのビルド速度改善"
+        );
+        assert_eq!(fancy_rule.apply_text("XXXwebpac"), "XXXwebpac");
     }
 
     #[test]

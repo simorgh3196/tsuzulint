@@ -57,7 +57,7 @@ impl DefaultDict {
 pub const DEFAULT_JA_DICT: DefaultDict = DefaultDict {
     lang: "ja",
     url: "https://github.com/simorgh3196/tsuzulint/releases/download/dict-ja-ipadic-v1/ipadic.dict.zst",
-    pin_hex: "2b4e301558923497d4063dc46a04240284f002960b4a4d800545aa5ed2912494",
+    pin_hex: "56034a1a3cb71c15edb3d0a31eabff319daf8d0d362de79dc6ab7ac3d73c4dff",
 };
 
 /// The built-in default dictionary for `lang`, if one ships in this build.

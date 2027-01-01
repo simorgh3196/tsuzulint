@@ -338,7 +338,9 @@ pub fn parse_term_dictionary(text: &str, is_json: bool) -> Result<TermDictionary
 /// A leading UTF-8 BOM and surrounding whitespace are stripped; empty input is an empty
 /// dictionary. YAML input rejects anchors/aliases up front, and JSON input goes through the same
 /// JSONC comment/trailing-comma stripper as config files. Unknown fields and `tags` are ignored;
-/// entries without any usable pattern are dropped.
+/// entries without any usable pattern are dropped. Entries default to ASCII word-boundary matching
+/// (upstream Proofdict semantics), and an empty or whitespace-only `description` becomes no custom
+/// message.
 pub fn parse_proofdict(text: &str, is_json: bool) -> Result<TermDictionary, PrhError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.trim().is_empty() {
@@ -692,9 +694,9 @@ impl RawProofdictEntry {
             patterns,
             regex_patterns,
             allow: self.allows.map(StringOrList::into_vec).unwrap_or_default(),
-            word_boundary: false,
+            word_boundary: true,
             regexp_must_empty: None,
-            message: self.description,
+            message: self.description.filter(|d| !d.trim().is_empty()),
             autofix,
             specs: self.specs,
         })
@@ -1590,6 +1592,22 @@ mod tests {
         assert!(!multidoc.terms[1].autofix);
         // The quoted `'---'` scalar is preserved as a literal pattern, not treated as a separator.
         assert_eq!(multidoc.terms[1].patterns, vec!["---".to_string()]);
+    }
+
+    #[test]
+    fn parse_proofdict_defaults_word_boundary_and_drops_blank_description() {
+        let doc = parse_proofdict(
+            "- expected: WebKit\n  patterns: [webkit]\n  description: ''\n- expected: Foo\n  patterns: [foo]\n  description: '   '\n- expected: Bar\n  patterns: [bar]\n  description: Use Bar\n",
+            false,
+        )
+        .expect("parses");
+        assert_eq!(doc.terms.len(), 3);
+        assert!(doc.terms[0].word_boundary);
+        assert_eq!(doc.terms[0].message, None);
+        assert!(doc.terms[1].word_boundary);
+        assert_eq!(doc.terms[1].message, None);
+        assert!(doc.terms[2].word_boundary);
+        assert_eq!(doc.terms[2].message.as_deref(), Some("Use Bar"));
     }
 
     #[test]
