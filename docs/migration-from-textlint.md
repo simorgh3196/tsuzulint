@@ -16,7 +16,7 @@ migration is a config translation rather than a rewrite. The linting still runs 
 | Runtime | Node.js + npm dependency tree | a single native binary (`tzlint`) |
 | Config file | `.textlintrc.{json,yml,…}` | `.tzlintrc.{jsonc,json,yaml,yml}` |
 | Preset | `preset-ja-technical-writing` | `extends: "ja-technical-writing"` (add `"ja-spacing"` for spacing rules) |
-| Terminology | `textlint-rule-prh` (`.prh.yml`), Proofdict, `textlint-rule-pattern` | `ja-prh` rule loads all three formats directly |
+| Terminology | `textlint-rule-prh` (`.prh.yml`), Proofdict, `textlint-rule-pattern` | `prh` / `ja-prh` rule (language-neutral) loads all three formats directly |
 | Rule activation | opt-in (rules listed are on) | opt-out by default; set `"default-rules": false` for opt-in parity |
 | Diagnostic filters | `textlint-filter-rule-*` plugins | top-level `filters` (`comments`, `node-types`, `allowlist`) |
 | Morphology dictionary | manually configured tokenizer/dictionary | built-in IPADIC default auto-provisioned on native CLI/LSP |
@@ -25,10 +25,12 @@ migration is a config translation rather than a rewrite. The linting still runs 
 
 ```sh
 cargo install --git https://github.com/simorgh3196/tsuzulint tzlint_cli   # see docs/install.md
-tzlint init                                                               # writes a starter .tzlintrc.json
+tzlint init --lang ja                                                     # writes a starter .tzlintrc.json
 ```
 
-See [`docs/install.md`](install.md) for the other install methods.
+`tzlint init --lang <LANG>` writes a starter `.tzlintrc.json` for that document language — for
+example `--lang en`, `--lang ko`, `--lang zh`, or `--lang none` (no `language` tag); it defaults to
+`ja` when omitted. See [`docs/install.md`](install.md) for the other install methods.
 
 ## 2. Translate the config
 
@@ -105,7 +107,10 @@ Key differences to keep in mind:
   literal strings or `/source/flags` regexes. Suppressed diagnostics are never reported or
   autofixed. See the [config reference](config-reference.md#filters--diagnostic-suppression).
 - **`language: ja`** — set it (or extend a `ja-*` preset, which implies it) so the Japanese rules
-  run; with `language` unset only the language-neutral rules fire. See the
+  run; with `language` unset only the language-neutral rules fire. Terminology checking
+  (`prh` / `ja-prh`) is language-neutral and runs regardless of `language`; non-Japanese repos use
+  `language: en` / `ko` / `zh` and get English diagnostics by default. See
+  [Non-Japanese projects](#non-japanese-projects-english-chinese-korean) and the
   [config reference](config-reference.md).
 - **Zero-config morphology** — on the native CLI/LSP, the morphology-backed rules now work out of
   the box with a built-in, non-embedded IPADIC default dictionary (no `morphology` key needed);
@@ -141,7 +146,7 @@ rule, all bundled in the `ja-technical-writing` preset.
 | `ja-unnatural-alphabet` | `ja-unnatural-alphabet` | |
 | `no-unmatched-pair` | `no-unmatched-pair` | only unclosed openers by default; `detectOrphanedClosers` opts in |
 | `no-invalid-control-character` | `no-invalid-control-character` | |
-| `textlint-rule-prh` (plugin) | `ja-prh` | imports `.prh.yml`, Proofdict, and pattern-rules — see below |
+| `textlint-rule-prh` (plugin) | `ja-prh` (alias `prh`) | language-neutral; imports `.prh.yml`, Proofdict, and pattern-rules — see below |
 
 The morphology-backed rules are **on by default** and, on the native CLI/LSP, use the built-in
 default IPADIC dictionary automatically when an active rule needs Japanese (pre-fetch it with
@@ -159,8 +164,10 @@ rules and bundled in the **`ja-spacing` preset** (disabled by default unless you
 
 ## 4. `prh`, Proofdict, and `pattern-rules.yml` dictionaries
 
-Point `rules.ja-prh.options.dictionaries` at one or more dictionary files (paths resolve relative
-to the config file; formats can be mixed and are auto-detected). Existing
+Point `rules.prh.options.dictionaries` (or `rules.ja-prh.options.dictionaries`; `prh` is an alias
+for `ja-prh`) at one or more dictionary files (paths resolve relative to the config file; formats
+can be mixed and are auto-detected). Terminology checking is language-neutral: it runs for
+English, Chinese, Korean, Japanese, and untagged documents alike. Existing
 [`prh`](https://github.com/prh/prh) `.prh.yml` dictionaries load directly, including `version`,
 `imports` (with object-form `disableImports` / `ignoreRules`), `rules` (`expected` +
 `pattern`/`patterns`, shorthand and `expected`-only rules, `options.wordBoundary`,
@@ -254,6 +261,47 @@ to `<cwd>/.tzlint/dict`). A verified cache hit needs no network I/O.
 MD057 excepted, as in markdownlint) ships as built-in rules, addressable by their MD number as
 well as their kebab-case id. See [`docs/design/markdownlint-rules.md`](design/markdownlint-rules.md)
 for the rule-by-rule parity design.
+
+## Non-Japanese projects (English, Chinese, Korean)
+
+TsuzuLint supports non-Japanese repositories without Japanese-only rules firing or Japanese
+diagnostics appearing. Set `"default-rules": false` to enable only the rules you list, declare the
+document `language` (`en`, `ko`, `zh`, …), and use `prh` (alias `ja-prh`) with any dictionary
+format — terminology checking is language-neutral.
+
+```jsonc
+{
+  "default-rules": false,
+  "language": "ko",
+  "rules": {
+    "prh": {
+      "options": {
+        "dictionaries": ["./prh/terms.yml", "./prh/pattern-rules.yml"]
+      }
+    },
+    "no-todo": true
+  },
+  "filters": {
+    "comments": true,
+    "node-types": ["code"],
+    "allowlist": ["https?:\\/\\/\\S+"]
+  },
+  "plugins": ["./rules/custom-rule.wasm"]
+}
+```
+
+- **Japanese-only rules stay off** — `language: en` / `ko` / `zh` scopes Japanese-only built-ins
+  out of the run (including `max-kanji-continuous-len`, so continuous Hanzi in Chinese is not
+  flagged); with `default-rules: false` only the rules listed under `rules` and configured plugin
+  rules (per their metadata) run.
+- **English diagnostics by default** — when `message-language` is omitted, non-Japanese `language`
+  tags default the built-in localized messages (`prh` / `ja-prh`, `no-exclamation-question-mark`,
+  `no-invalid-control-character`, `no-mixed-zenkaku-hankaku-alphabet`) to English. Set
+  `"message-language": "en"` explicitly if you prefer, or `"message-language": "ja"` for Japanese.
+- **Filters and WASM plugins work the same way** — top-level `filters` (`comments`, `node-types`,
+  `allowlist`) and `plugins` are language-independent; control each plugin rule under `rules`.
+- **Initialization** — `tzlint init --lang ko` (or `en`, `zh`, `none`) writes a starter config with
+  that language choice (`--lang` defaults to `ja` when omitted).
 
 ## What's not covered yet
 

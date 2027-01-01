@@ -11,7 +11,9 @@
   merged — pass `--verbose` to see them). Use `-c/--config <PATH>` to load a specific file and
   skip discovery; the format is then inferred from the extension. A leading UTF-8 BOM is
   stripped, and an empty/whitespace-only (or comments-only) file is the default config —
-  consistently across all formats. `tzlint init` writes a minimal starter `.tzlintrc.json`.
+  consistently across all formats. `tzlint init [--lang <LANG>]` writes a minimal starter
+  `.tzlintrc.json` with that document `language` (for example `--lang ja`, `--lang en`, `--lang ko`,
+  `--lang zh`, or `--lang none` to leave it untagged); `--lang` defaults to `ja` when omitted.
 - **Formats:** strict JSON (`.json`); JSONC (`//` and `/* */` comments + trailing commas);
   YAML (`.yaml`/`.yml`). YAML **anchors/aliases are rejected** — they are unnecessary for
   configuration and enable alias-expansion ("billion laughs") memory-exhaustion that the
@@ -62,8 +64,8 @@
     `no-unmatched-pair`) and the morphology-backed style rules (`no-doubled-joshi`,
     `no-mix-dearu-desumasu`, `no-doubled-conjunction`, `no-doubled-conjunctive-particle-ga`,
     `no-double-negative-ja`, `no-dropping-the-ra`, `ja-no-redundant-expression`,
-    `ja-no-successive-word`). `ja-prh` is **not** bundled — its term list is project-specific, so
-    configure it explicitly. See [`docs/migration-from-textlint.md`](migration-from-textlint.md) for
+    `ja-no-successive-word`). `ja-prh` (or its alias `prh`) is **not** bundled — its term list is
+    project-specific, so configure it explicitly. See [`docs/migration-from-textlint.md`](migration-from-textlint.md) for
     the full rule-name mapping.
 
   The `ja-*` presets imply `language: ja` (your own `language` overrides it), so their Japanese
@@ -78,17 +80,30 @@
   automatically when an active rule needs Japanese (see
   [`morphology`](#morphology--dictionary-for-morphology-dependent-rules)); in wasm the host must
   register a dictionary, or set `morphology: false` to skip morphology rules.
-- **Language:** `language` (e.g. `ja`) and `message-language` (the diagnostic locale,
-  independent of the document language). Config keys are kebab-case (`message-language`).
-  `language` also **scopes** which rules run: a JA-only rule (e.g. `sentence-length`, `max-ten`,
-  `no-doubled-joshi`) runs only on Japanese documents, and when `language` is unset only the
-  language-neutral rules run — so set `language: ja` (or extend a `ja-*` preset) to lint Japanese.
-- **`ja-prh` terminology dictionaries:** the `ja-prh` rule reads terms two ways, which combine. An
-  inline list under `options.terms`, and a list of external dictionaries under `options.dictionaries`
-  (paths resolved relative to the config file). Each term entry accepts:
+- **Language:** `language` (e.g. `ja`, `en`, `ko`, `zh`) and `message-language` (the diagnostic
+  locale, independent of the document language). Config keys are kebab-case
+  (`message-language`). `language` **scopes** which rules run: a Japanese-only rule (e.g.
+  `sentence-length`, `max-ten`, `no-doubled-joshi`, `max-kanji-continuous-len`) runs only on
+  Japanese documents, so continuous Hanzi in Chinese (`"language": "zh"`) is not falsely flagged
+  by `max-kanji-continuous-len`; when `language` is unset only the language-neutral rules run.
+  Terminology checking (`prh` / `ja-prh`) is **language-neutral** and runs for Japanese, English,
+  Chinese, Korean, and untagged documents alike.
+
+  `message-language` selects the diagnostic locale for built-in localized messages (`prh` /
+  `ja-prh`, `no-exclamation-question-mark`, `no-invalid-control-character`,
+  `no-mixed-zenkaku-hankaku-alphabet`): setting `"message-language": "en"` switches them to English.
+  When `message-language` is omitted, non-Japanese `language` tags (`en`, `ko`, `zh`, …)
+  automatically default to English messages, while `"ja"` (or an unset `language`) defaults to
+  Japanese. See also [`docs/migration-from-textlint.md`](migration-from-textlint.md#non-japanese-projects-english-chinese-korean).
+- **`prh` / `ja-prh` terminology dictionaries:** the terminology rule is `ja-prh`; `prh` is an alias
+  for it (both names refer to the same rule). Terminology checking is **language-neutral**: it runs
+  for English, Chinese, Korean, Japanese, and untagged documents alike, loading `.prh.yml`,
+  Proofdict, `pattern-rules.yml`, and extended term dictionaries. The rule reads terms two ways,
+  which combine: an inline list under `options.terms`, and a list of external dictionaries under
+  `options.dictionaries` (paths resolved relative to the config file). Each term entry accepts:
 
   ```json
-  { "rules": { "ja-prh": { "options": {
+  { "rules": { "prh": { "options": {
       "dictionaries": ["./prh/web.prh.yml", "./terms.yaml", "./terms.jsonc"],
       "terms": [{
         "expected": "JavaScript",
@@ -200,15 +215,16 @@ Every built-in rule is **on by default** (opt-out) unless `default-rules: false`
 opt-in, except the deprecated markdownlint rules and the opt-in Japanese spacing rules; disable
 one with `rule-id: false`, and enable a default-off one with `rule-id: true` or an options object.
 The rules are grouped by scoping (see *Language* above): **language-neutral** rules always run,
-while the **Japanese** rules run only when the document language is Japanese. The morphology-backed
-group requires a dictionary: on the native CLI/LSP the default IPADIC dictionary is auto-provisioned
-in Auto mode when an active rule needs Japanese; in wasm the host registers one; setting
-`morphology: false` (or `--no-default-dictionary`) skips the group. Use `tzlint rules list` for the
-resolved on/off + severity and `tzlint rules explain <id>` for one rule's effective options.
+while the **Japanese** rules run only when the document language is Japanese (`language: "ja"`).
+The morphology-backed group requires a dictionary: on the native CLI/LSP the default IPADIC
+dictionary is auto-provisioned in Auto mode when an active rule needs Japanese; in wasm the host
+registers one; setting `morphology: false` (or `--no-default-dictionary`) skips the group. Use
+`tzlint rules list` for the resolved on/off + severity and `tzlint rules explain <id>` for one
+rule's effective options.
 
 This catalog lists **all** built-in rules, which is not the same as preset membership: `no-todo` is
 a standalone rule (not in `ja-technical-writing`, and not an upstream textlint-preset rule), `ja-prh`
-is intentionally not bundled (see above), and `no-mixed-zenkaku-hankaku-alphabet` is a
+(alias `prh`) is intentionally not bundled (see above), and `no-mixed-zenkaku-hankaku-alphabet` is a
 tsuzulint-original that *is* bundled into the preset. See
 [`docs/migration-from-textlint.md`](migration-from-textlint.md) for the textlint preset mapping.
 
@@ -220,9 +236,9 @@ tsuzulint-original that *is* bundled into the preset. See
 | `no-zero-width-spaces` | zero-width space characters (autofix) |
 | `no-mixed-zenkaku-hankaku-alphabet` | mixing full-width and half-width Latin letters in one run |
 | `no-exclamation-question-mark` | `!` / `?` (and full-width `！` / `？`) in prose |
-| `max-kanji-continuous-len` | runs longer than `max` (default 6) continuous kanji |
 | `no-invalid-control-character` | invalid C0 / DEL control characters |
 | `no-todo` | `TODO` / `FIXME` markers left in prose |
+| `ja-prh` (alias `prh`) | terminology / 表記ゆれ from term lists and `.prh.yml`, Proofdict, `pattern-rules.yml`, or extended dictionaries (language-neutral; autofix; see below) |
 
 ### Japanese — surface (no morphology)
 
@@ -233,12 +249,12 @@ tsuzulint-original that *is* bundled into the preset. See
 | `sentence-length` | sentences longer than `max` (default 100) |
 | `max-ten` | more than `max` (default 3) 読点「、」 per sentence |
 | `max-comma` | more than `max` (default 3) ASCII commas per sentence |
+| `max-kanji-continuous-len` | runs longer than `max` (default 6) continuous kanji (Japanese only, so Chinese Hanzi runs are not flagged) |
 | `arabic-kanji-numbers` | inconsistent Arabic vs. kanji numeral usage (JTF 2.2.2) |
 | `ja-unnatural-alphabet` | a stray single Latin letter between Japanese characters (likely IME error) |
 | `no-unmatched-pair` | unmatched brackets / quotes (`detectOrphanedClosers` opts in to orphaned closers) |
 | `ja-no-weak-phrase` | weak / hedging expressions (the 「かも」 family) |
 | `ja-no-abusage` | common Japanese misuses (誤用) |
-| `ja-prh` | 表記ゆれ / terminology from term lists + `.prh.yml` (autofix; see below) |
 | `ja-space-between-half-and-full-width` | spacing between ASCII alphanumerics and full-width Japanese (`space`: `"never"` default / `"always"`; `exceptPunctuation` default `true`; autofix; opt-in) |
 | `ja-space-around-code` | spacing around inline code (`before`/`after`, default `false`; autofix; opt-in) |
 | `ja-space-around-link` | spacing around inline links (`before`/`after`, default `false`; autofix; opt-in) |
