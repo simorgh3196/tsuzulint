@@ -12,7 +12,7 @@
 //! with default options and its default severity. Unknown rule ids in config are surfaced via
 //! [`unknown_rule_ids`] so a typo'd setting is not silently ignored.
 //!
-//! The resolver itself ([`resolve_rules`]/[`resolve_rules_from_map_with_default`], and
+//! The resolver itself (`resolve_rules`, `resolve_rules_from_map_with_locale`, and
 //! `tzlint::resolve_rules_from_map`) lives in the `tzlint` facade, re-exported here: the
 //! CLI-specific layering (language scoping, column overlays) is built on top of it in this
 //! module, and library/wasm embedders share the same resolution.
@@ -30,7 +30,7 @@ use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
 
 use crate::plugins::PluginRuleEntrySource;
 
-pub use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map_with_default};
+pub use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map_with_locale};
 
 /// Whether **any** rule runs anywhere under `config`: the base set, or any column overlay
 /// (`formats.*.columns.*.rules`). A column overlay can re-enable a rule the base turned off, so a
@@ -46,7 +46,12 @@ pub fn any_effective_rules(config: &Config) -> bool {
             // base ⊕ column overlay (column wins, aliases canonicalized per layer) — same
             // layering as `region_rules_for`.
             let merged = merge_rule_settings(&config.rules, &col.rules);
-            !resolve_rules_from_map_with_default(&merged, config.default_rules).is_empty()
+            !resolve_rules_from_map_with_locale(
+                &merged,
+                config.default_rules,
+                tzlint::message_locale_for(config),
+            )
+            .is_empty()
         })
     })
 }
@@ -128,7 +133,11 @@ pub fn region_rules_for(config: &Config, ext: Option<&str>) -> RegionRules {
             // base ⊕ column overlay (column wins, aliases canonicalized per layer).
             let merged = merge_rule_settings(&config.rules, &col.rules);
             let rules = scope_to_language(
-                resolve_rules_from_map_with_default(&merged, config.default_rules),
+                resolve_rules_from_map_with_locale(
+                    &merged,
+                    config.default_rules,
+                    tzlint::message_locale_for(config),
+                ),
                 lang,
             );
             match &col.selector {
@@ -169,7 +178,11 @@ pub fn region_rules_for_with_plugins(
         for col in &fmt.columns {
             let merged = merge_rule_settings(&config.rules, &col.rules);
             let rules = scope_to_language(
-                resolve_rules_from_map_with_default(&merged, config.default_rules),
+                resolve_rules_from_map_with_locale(
+                    &merged,
+                    config.default_rules,
+                    tzlint::message_locale_for(config),
+                ),
                 lang,
             );
             let column_plugins = plugins.rules_for_settings(&merged, lang)?;

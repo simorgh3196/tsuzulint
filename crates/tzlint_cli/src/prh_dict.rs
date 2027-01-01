@@ -54,7 +54,21 @@ pub fn apply_prh_dictionaries(
     base_dir: &Path,
     stderr: &mut dyn Write,
 ) {
-    let id = RuleId::from(JA_PRH_ID);
+    // Resolve either the canonical id or the `prh` alias, with the canonical spelling winning
+    // when both are present (matching `canonicalize_rule_settings`).
+    let canonical_id = RuleId::from(JA_PRH_ID);
+    let id = if config.rules.contains_key(&canonical_id) {
+        canonical_id
+    } else {
+        match config
+            .rules
+            .keys()
+            .find(|key| tzlint_rules::resolve_rule_id(key.as_str()) == JA_PRH_ID)
+        {
+            Some(key) => key.clone(),
+            None => return,
+        }
+    };
     let (severity, mut options) = match config.rules.get(&id) {
         Some(RuleSetting::On { severity, options }) => (*severity, options.clone()),
         // Off, or absent (the rule then runs with default — empty — options, so no dictionaries).
@@ -616,6 +630,92 @@ mod tests {
             terms[1]["regexPatterns"][0]["source"],
             json!("\\(([^)]+)\\)")
         );
+    }
+
+    #[test]
+    fn loads_terms_from_the_prh_alias_key() {
+        let host = MapHost::new(&[(
+            "/work/web.prh.yml",
+            "rules:\n  - expected: JavaScript\n    patterns: [Javascript]\n",
+        )]);
+        let mut rules = BTreeMap::new();
+        rules.insert(
+            RuleId::from("prh"),
+            RuleSetting::On {
+                severity: None,
+                options: json!({ "dictionaries": ["web.prh.yml"] }),
+            },
+        );
+        let mut config = Config {
+            rules,
+            ..Default::default()
+        };
+        assert!(run(&mut config, &host).is_empty());
+        // The alias key is updated in place; the canonical key is not synthesized.
+        let RuleSetting::On { options, .. } = config
+            .rules
+            .get(&RuleId::from("prh"))
+            .expect("prh alias remains")
+        else {
+            panic!("prh alias missing");
+        };
+        let terms = options["terms"].as_array().expect("terms array");
+        assert_eq!(terms.len(), 1, "{terms:?}");
+        assert_eq!(terms[0]["expected"], json!("JavaScript"));
+        assert!(!config.rules.contains_key(&RuleId::from(JA_PRH_ID)));
+    }
+
+    #[test]
+    fn canonical_ja_prh_wins_over_the_prh_alias() {
+        let host = MapHost::new(&[
+            (
+                "/work/canonical.prh.yml",
+                "rules:\n  - expected: Canonical\n    pattern: canon\n",
+            ),
+            (
+                "/work/alias.prh.yml",
+                "rules:\n  - expected: Alias\n    pattern: alias\n",
+            ),
+        ]);
+        let mut rules = BTreeMap::new();
+        rules.insert(
+            RuleId::from("prh"),
+            RuleSetting::On {
+                severity: None,
+                options: json!({ "dictionaries": ["alias.prh.yml"] }),
+            },
+        );
+        rules.insert(
+            RuleId::from(JA_PRH_ID),
+            RuleSetting::On {
+                severity: None,
+                options: json!({ "dictionaries": ["canonical.prh.yml"] }),
+            },
+        );
+        let mut config = Config {
+            rules,
+            ..Default::default()
+        };
+        assert!(run(&mut config, &host).is_empty());
+        let RuleSetting::On { options, .. } = config
+            .rules
+            .get(&RuleId::from(JA_PRH_ID))
+            .expect("canonical key remains")
+        else {
+            panic!("canonical key missing");
+        };
+        let terms = options["terms"].as_array().expect("terms array");
+        assert_eq!(terms.len(), 1, "{terms:?}");
+        assert_eq!(terms[0]["expected"], json!("Canonical"));
+        // The alias entry is left untouched.
+        let RuleSetting::On { options, .. } = config
+            .rules
+            .get(&RuleId::from("prh"))
+            .expect("alias key remains")
+        else {
+            panic!("alias key missing");
+        };
+        assert!(options.get("terms").is_none(), "{options}");
     }
 
     #[test]

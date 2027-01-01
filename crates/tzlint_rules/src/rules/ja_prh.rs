@@ -18,13 +18,14 @@
 //! including `\p{...}` properties), while patterns needing lookaround or backreferences fall back
 //! to `fancy-regex` bounded by a backtrack step limit. Compilation and matching are non-panicking;
 //! a pattern that cannot compile or exceeds the backtrack limit is skipped cleanly. It is a
-//! surface rule (no morphology) and JA-scoped (R5).
+//! language-neutral surface rule (no morphology).
 
 use aho_corasick::AhoCorasick;
 use serde_json::Value;
 use tzlint_ast::NodeKind;
-use tzlint_ast::morphology::Lang;
 use tzlint_pdk::{Context, Fix, NodeRef, Rule, RuleMeta, Severity};
+
+use crate::MessageLocale;
 
 /// The rule id.
 pub const ID: &str = "ja-prh";
@@ -130,6 +131,7 @@ pub struct SpecFailure {
 /// Flags configured 表記ゆれ / terminology patterns and rewrites them to the expected spelling.
 pub struct JaPrh {
     meta: RuleMeta,
+    locale: MessageLocale,
     terms: Vec<Term>,
     /// Non-empty, non-degenerate literal patterns across all terms, in term/pattern order.
     literals: Vec<LiteralEntry>,
@@ -138,10 +140,17 @@ pub struct JaPrh {
 }
 
 impl JaPrh {
-    /// Construct with no terms (a no-op until `options.terms` supplies some).
+    /// Construct with no terms (a no-op until `options.terms` supplies some) and Japanese
+    /// diagnostic messages.
     pub fn new() -> Self {
+        Self::with_locale(MessageLocale::Ja)
+    }
+
+    /// Construct with no terms and diagnostics in `locale`.
+    pub fn with_locale(locale: MessageLocale) -> Self {
         JaPrh {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT]).for_language(Lang::JA),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT]),
+            locale,
             terms: Vec::new(),
             literals: Vec::new(),
             literal_ac: None,
@@ -157,7 +166,12 @@ impl JaPrh {
     /// absent/empty expected is accepted), and a regex that does not compile is dropped (both
     /// leniently).
     pub fn from_options(options: &Value) -> Self {
-        let mut rule = Self::new();
+        Self::from_options_with_locale(options, MessageLocale::Ja)
+    }
+
+    /// Construct from config `options` with diagnostic messages in `locale`.
+    pub fn from_options_with_locale(options: &Value, locale: MessageLocale) -> Self {
+        let mut rule = Self::with_locale(locale);
         let Some(entries) = options.get("terms").and_then(Value::as_array) else {
             return rule;
         };
@@ -346,7 +360,7 @@ impl Rule for JaPrh {
                 base.saturating_add(start as u32),
                 base.saturating_add(end as u32),
             );
-            let msg = diagnostic_message(term, matched, &replacement);
+            let msg = diagnostic_message(term, matched, &replacement, self.locale);
             if term.autofix {
                 cx.report_with_fixes(span, msg, [Fix::replace(span, replacement)]);
             } else {
@@ -360,7 +374,7 @@ impl Rule for JaPrh {
                     base.saturating_add(start as u32),
                     base.saturating_add(end as u32),
                 );
-                let msg = diagnostic_message(term, matched, &replacement);
+                let msg = diagnostic_message(term, matched, &replacement, self.locale);
                 if term.autofix {
                     cx.report_with_fixes(span, msg, [Fix::replace(span, replacement)]);
                 } else {
@@ -1281,24 +1295,45 @@ fn push_group<'a>(out: &mut String, group: &impl Fn(usize) -> Option<&'a str>, n
     }
 }
 
-/// The Japanese diagnostic for a 表記ゆれ hit.
-fn message(pattern: &str, expected: &str) -> String {
-    format!("表記ゆれ: 「{pattern}」は「{expected}」に統一してください。")
+/// The localized diagnostic for a terminology hit.
+fn message(pattern: &str, expected: &str, locale: MessageLocale) -> String {
+    match locale {
+        MessageLocale::Ja => {
+            format!("表記ゆれ: 「{pattern}」は「{expected}」に統一してください。")
+        }
+        MessageLocale::En => {
+            format!("Terminology: use \"{expected}\" instead of \"{pattern}\".")
+        }
+    }
 }
 
-/// The diagnostic text for a term match: a custom message when configured, a prohibited-phrase
-/// message for diagnostic-only entries with an empty expected spelling, otherwise the standard
-/// 表記ゆれ message.
-fn diagnostic_message(term: &Term, matched: &str, replacement: &str) -> String {
+/// The localized diagnostic for a prohibited expression (a diagnostic-only entry with an empty
+/// expected spelling).
+fn prohibited_message(matched: &str, locale: MessageLocale) -> String {
+    match locale {
+        MessageLocale::Ja => format!("禁止表現: 「{matched}」は使用しないでください。"),
+        MessageLocale::En => format!("Prohibited expression: avoid using \"{matched}\"."),
+    }
+}
+
+/// The diagnostic text for a term match: a custom message when configured (verbatim in every
+/// locale), a prohibited-phrase message for diagnostic-only entries with an empty expected
+/// spelling, otherwise the standard terminology message.
+fn diagnostic_message(
+    term: &Term,
+    matched: &str,
+    replacement: &str,
+    locale: MessageLocale,
+) -> String {
     if let Some(message) = &term.message
         && !message.trim().is_empty()
     {
         return message.clone();
     }
     if term.expected.is_empty() && !term.autofix {
-        format!("禁止表現: 「{matched}」は使用しないでください。")
+        prohibited_message(matched, locale)
     } else {
-        message(matched, replacement)
+        message(matched, replacement, locale)
     }
 }
 
@@ -1379,6 +1414,73 @@ mod tests {
     #[test]
     fn no_terms_configured_is_a_no_op() {
         assert!(diagnose(&JaPrh::new(), "Javascript everywhere.\n").is_empty());
+    }
+
+    #[test]
+    fn diagnostic_messages_are_localized_without_changing_the_ja_default() {
+        let options = json!({
+            "terms": [
+                { "expected": "JavaScript", "patterns": ["Javascript"] },
+                { "patterns": ["TODO"], "autofix": false }
+            ]
+        });
+
+        let ja = JaPrh::from_options(&options);
+        let ja_diags = diagnose(&ja, "Javascript TODO\n");
+        assert_eq!(ja_diags.len(), 2, "{ja_diags:?}");
+        assert_eq!(
+            ja_diags[0].message,
+            "表記ゆれ: 「Javascript」は「JavaScript」に統一してください。"
+        );
+        assert_eq!(
+            ja_diags[1].message,
+            "禁止表現: 「TODO」は使用しないでください。"
+        );
+
+        let en = JaPrh::from_options_with_locale(&options, MessageLocale::En);
+        let en_diags = diagnose(&en, "Javascript TODO\n");
+        assert_eq!(en_diags.len(), 2, "{en_diags:?}");
+        assert_eq!(
+            en_diags[0].message,
+            "Terminology: use \"JavaScript\" instead of \"Javascript\"."
+        );
+        assert_eq!(
+            en_diags[1].message,
+            "Prohibited expression: avoid using \"TODO\"."
+        );
+    }
+
+    #[test]
+    fn a_custom_message_wins_verbatim_in_every_locale() {
+        let options = json!({
+            "terms": [{
+                "expected": "JavaScript",
+                "patterns": ["Javascript"],
+                "message": "カスタムメッセージ"
+            }]
+        });
+        let en = JaPrh::from_options_with_locale(&options, MessageLocale::En);
+        let diags = diagnose(&en, "Javascript\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].message, "カスタムメッセージ");
+    }
+
+    #[test]
+    fn prh_alias_builds_the_rule_with_the_requested_locale() {
+        use crate::build_rule_with_locale;
+        let rule = build_rule_with_locale(
+            "prh",
+            &json!({ "terms": [{ "expected": "JavaScript", "patterns": ["Javascript"] }] }),
+            None,
+            MessageLocale::En,
+        )
+        .unwrap();
+        assert_eq!(rule.meta().id.as_str(), ID);
+        let diags = diagnose(rule.as_ref(), "Javascript\n");
+        assert_eq!(
+            diags[0].message,
+            "Terminology: use \"JavaScript\" instead of \"Javascript\"."
+        );
     }
 
     #[test]

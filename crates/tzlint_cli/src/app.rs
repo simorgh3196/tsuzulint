@@ -344,9 +344,13 @@ impl ExitStatus {
     }
 }
 
-/// The started config used when init writes a new file. Minimal but valid: an empty rule map
-/// (so nothing is overridden) and the document language. Plain `.json` (strict), so no comments.
+/// The starter config used when init writes a new file with no `--lang`. Minimal but valid: an
+/// empty rule map (so nothing is overridden) and the document language. Plain `.json` (strict),
+/// so no comments. Kept byte-for-byte stable for backwards compatibility.
 const STARTER_CONFIG: &str = "{\n  \"language\": \"ja\",\n  \"rules\": {}\n}\n";
+
+/// The starter config written for `init --lang none`: no document language, empty rule map.
+const STARTER_CONFIG_NO_LANGUAGE: &str = "{\n  \"rules\": {}\n}\n";
 
 /// Dispatch the parsed [`Cli`] to its subcommand, writing output to `stdout`/`stderr`.
 ///
@@ -356,7 +360,14 @@ pub fn run(cli: &Cli, host: &dyn Host, cwd: &Path, streams: &mut Streams) -> Exi
     let result = match &cli.command {
         Command::Lint { paths, format } => lint(cli, host, cwd, paths, *format, streams),
         Command::Fix { paths, dry_run } => fix(cli, host, cwd, paths, *dry_run, streams),
-        Command::Init { force } => init(host, cwd, *force, streams.stdout, streams.stderr),
+        Command::Init { force, lang } => init(
+            host,
+            cwd,
+            *force,
+            lang.as_deref(),
+            streams.stdout,
+            streams.stderr,
+        ),
         Command::Rules { command } => rules_cmd(cli, host, cwd, command, streams),
         Command::Prh { command } => prh_cmd(host, command, streams),
         Command::Lsp => lsp(cli, host, cwd, streams),
@@ -1147,12 +1158,15 @@ fn note_expansion(notes: &[String], stderr: &mut dyn Write) {
     }
 }
 
-/// `init`: write [`STARTER_CONFIG`] to `.tzlintrc.json` in the working directory, refusing to
-/// clobber an existing file unless `force`.
+/// `init`: write the starter config to `.tzlintrc.json` in the working directory, refusing to
+/// clobber an existing file unless `force`. Without `--lang` the historical Japanese starter is
+/// written verbatim; `--lang none` omits the language field; any other value becomes the
+/// `language` tag (rejecting an empty/whitespace-only value).
 fn init(
     host: &dyn Host,
     cwd: &Path,
     force: bool,
+    lang: Option<&str>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<ExitStatus, String> {
@@ -1167,7 +1181,27 @@ fn init(
         );
         return Ok(ExitStatus::Error);
     }
-    host.write_atomic(&path, STARTER_CONFIG.as_bytes())
+    let contents = match lang {
+        None => STARTER_CONFIG.to_string(),
+        Some(raw) if raw.eq_ignore_ascii_case("none") => STARTER_CONFIG_NO_LANGUAGE.to_string(),
+        Some(raw) => {
+            let tag = raw.trim();
+            if tag.is_empty() {
+                return Err(
+                    "`--lang` must not be empty (use `--lang none` to omit the language)"
+                        .to_string(),
+                );
+            }
+            let mut rendered = serde_json::to_string_pretty(&serde_json::json!({
+                "language": tag,
+                "rules": {}
+            }))
+            .map_err(|e| e.to_string())?;
+            rendered.push('\n');
+            rendered
+        }
+    };
+    host.write_atomic(&path, contents.as_bytes())
         .map_err(|e| format!("{}: {e}", path.display()))?;
     writeln!(stdout, "created {}", path.display()).map_err(|e| e.to_string())?;
     Ok(ExitStatus::Clean)
@@ -1745,7 +1779,13 @@ mod tests {
     #[test]
     fn init_writes_a_valid_starter_config() {
         let host = MockHost::new();
-        let (status, out, _err) = run_capture(&cli(Command::Init { force: false }), &host);
+        let (status, out, _err) = run_capture(
+            &cli(Command::Init {
+                force: false,
+                lang: None,
+            }),
+            &host,
+        );
         assert_eq!(status, ExitStatus::Clean);
         // Build the expected path the same way the code does, so the separator matches the
         // platform (`\` on Windows) — the message echoes `path.display()`.
@@ -1755,14 +1795,84 @@ mod tests {
             "{out}"
         );
         let written = host.read(TEST_CONFIG_PATH).unwrap();
+        // Default output is byte-for-byte the historical starter config.
+        assert_eq!(written, "{\n  \"language\": \"ja\",\n  \"rules\": {}\n}\n");
         let config = Config::parse(&written, ConfigFormat::Json).unwrap();
         assert_eq!(config.language.as_deref(), Some("ja"));
     }
 
     #[test]
+    fn init_lang_writes_the_requested_language() {
+        for lang in ["ko", "zh", "en"] {
+            let host = MockHost::new();
+            let (status, _out, err) = run_capture(
+                &cli(Command::Init {
+                    force: false,
+                    lang: Some(lang.to_string()),
+                }),
+                &host,
+            );
+            assert_eq!(status, ExitStatus::Clean, "lang={lang} err={err}");
+            let written = host.read(TEST_CONFIG_PATH).unwrap();
+            let expected = format!("{{\n  \"language\": \"{lang}\",\n  \"rules\": {{}}\n}}\n");
+            assert_eq!(written, expected, "lang={lang}");
+            let config = Config::parse(&written, ConfigFormat::Json).unwrap();
+            assert_eq!(config.language.as_deref(), Some(lang));
+        }
+    }
+
+    #[test]
+    fn init_lang_none_omits_the_language_field() {
+        let host = MockHost::new();
+        let (status, _out, err) = run_capture(
+            &cli(Command::Init {
+                force: false,
+                lang: Some("none".to_string()),
+            }),
+            &host,
+        );
+        assert_eq!(status, ExitStatus::Clean, "err={err}");
+        let written = host.read(TEST_CONFIG_PATH).unwrap();
+        assert_eq!(written, "{\n  \"rules\": {}\n}\n");
+        let config = Config::parse(&written, ConfigFormat::Json).unwrap();
+        assert_eq!(config.language, None);
+    }
+
+    #[test]
+    fn init_empty_lang_is_an_error() {
+        for raw in ["", "   "] {
+            let host = MockHost::new();
+            let (status, _out, err) = run_capture(
+                &cli(Command::Init {
+                    force: false,
+                    lang: Some(raw.to_string()),
+                }),
+                &host,
+            );
+            assert_eq!(status, ExitStatus::Error, "raw={raw:?}");
+            assert!(err.contains("--lang"), "{err}");
+            assert!(!host.exists(Path::new(TEST_CONFIG_PATH)), "must not write");
+        }
+    }
+
+    #[test]
+    fn rules_explain_accepts_prh_alias() {
+        let host = MockHost::new();
+        let (status, out, err) = run_capture(&rules_explain_cli("prh"), &host);
+        assert_eq!(status, ExitStatus::Clean, "err={err}");
+        assert!(out.contains("ja-prh"), "{out}");
+    }
+
+    #[test]
     fn init_refuses_to_clobber_without_force() {
         let host = MockHost::with(TEST_CONFIG_PATH, "{ \"language\": \"en\" }");
-        let (status, _out, err) = run_capture(&cli(Command::Init { force: false }), &host);
+        let (status, _out, err) = run_capture(
+            &cli(Command::Init {
+                force: false,
+                lang: None,
+            }),
+            &host,
+        );
         assert_eq!(status, ExitStatus::Error);
         assert!(err.contains("already exists"), "{err}");
         // The existing file is untouched.
@@ -1775,7 +1885,13 @@ mod tests {
     #[test]
     fn init_force_overwrites() {
         let host = MockHost::with(TEST_CONFIG_PATH, "{ \"language\": \"en\" }");
-        let (status, _out, _err) = run_capture(&cli(Command::Init { force: true }), &host);
+        let (status, _out, _err) = run_capture(
+            &cli(Command::Init {
+                force: true,
+                lang: None,
+            }),
+            &host,
+        );
         assert_eq!(status, ExitStatus::Clean);
         assert!(host.read(TEST_CONFIG_PATH).unwrap().contains("\"ja\""));
     }
@@ -1977,6 +2093,112 @@ mod tests {
         assert!(out.contains("ja-prh"), "{out}");
         // The dictionary term was loaded and matched: the message names the expected spelling.
         assert!(out.contains("JavaScript"), "{out}");
+    }
+
+    #[test]
+    fn prh_alias_with_non_japanese_language_emits_english_messages() {
+        for lang in ["ko", "zh", "en"] {
+            let host = MockHost::new();
+            host.put("a.md", "# Title\n\nUse Javascript.\n");
+            host.put(
+                "c.json",
+                &format!(
+                    r#"{{
+                        "language": "{lang}",
+                        "default-rules": false,
+                        "rules": {{
+                            "prh": {{
+                                "options": {{
+                                    "terms": [{{ "expected": "JavaScript", "patterns": ["Javascript"] }}]
+                                }}
+                            }}
+                        }}
+                    }}"#
+                ),
+            );
+            let mut lint = lint_cli("a.md", OutputFormat::Json);
+            lint.config = Some(PathBuf::from("c.json"));
+            let (status, out, err) = run_capture(&lint, &host);
+            assert_eq!(status, ExitStatus::Findings, "lang={lang} err={err}");
+            let files: serde_json::Value = serde_json::from_str(&out).unwrap();
+            let diagnostics = files[0]["diagnostics"].as_array().unwrap();
+            assert_eq!(diagnostics.len(), 1, "lang={lang}: {out}");
+            assert_eq!(diagnostics[0]["rule_id"], "ja-prh");
+            assert_eq!(
+                diagnostics[0]["message"],
+                "Terminology: use \"JavaScript\" instead of \"Javascript\".",
+                "lang={lang}"
+            );
+        }
+    }
+
+    #[test]
+    fn chinese_document_does_not_run_max_kanji_continuous_len() {
+        let host = MockHost::new();
+        host.put("a.md", "这是一个很长的连续汉字测试句子。\n");
+        host.put(
+            "c.json",
+            r#"{
+                "language": "zh",
+                "default-rules": false,
+                "rules": { "max-kanji-continuous-len": true }
+            }"#,
+        );
+        let mut lint = lint_cli("a.md", OutputFormat::Json);
+        lint.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&lint, &host);
+        assert_eq!(status, ExitStatus::Clean, "out={out} err={err}");
+        let files: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(files[0]["diagnostics"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn message_language_en_localizes_rules_under_ja_config() {
+        let host = MockHost::new();
+        host.put("a.md", "# 見出し\n\nJavascript! AＢC\n");
+        host.put(
+            "c.json",
+            r#"{
+                "language": "ja",
+                "message-language": "en",
+                "default-rules": false,
+                "rules": {
+                    "prh": {
+                        "options": {
+                            "terms": [
+                                { "expected": "JavaScript", "patterns": ["Javascript"] },
+                                { "patterns": ["TODO"], "autofix": false }
+                            ]
+                        }
+                    },
+                    "no-exclamation-question-mark": true,
+                    "no-mixed-zenkaku-hankaku-alphabet": true
+                }
+            }"#,
+        );
+        let mut lint = lint_cli("a.md", OutputFormat::Json);
+        lint.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&lint, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let files: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let diagnostics = files[0]["diagnostics"].as_array().unwrap();
+        assert!(
+            diagnostics.iter().any(|d| d["rule_id"] == "ja-prh"
+                && d["message"] == "Terminology: use \"JavaScript\" instead of \"Javascript\"."),
+            "{out}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d["rule_id"] == "no-exclamation-question-mark"
+                    && d["message"] == "Avoid using \"!\" in technical writing."),
+            "{out}"
+        );
+        assert!(
+            diagnostics.iter().any(|d| d["rule_id"] == "no-mixed-zenkaku-hankaku-alphabet"
+                && d["message"] == "Mixed half-width and full-width Latin letters; standardize on half-width Latin letters (the majority in this document)."),
+            "{out}"
+        );
     }
 
     #[test]
@@ -4703,6 +4925,104 @@ mod tests {
             None,
         );
         assert_eq!(fixed_by_lsp, expected);
+    }
+
+    #[test]
+    fn prh_alias_and_message_language_en_match_cli_and_lsp() {
+        let config_json = r#"{
+            "default-rules": false,
+            "language": "ja",
+            "message-language": "en",
+            "rules": {
+                "prh": {
+                    "options": {
+                        "terms": [{ "expected": "JavaScript", "patterns": ["Javascript"] }]
+                    }
+                },
+                "no-exclamation-question-mark": true,
+                "no-mixed-zenkaku-hankaku-alphabet": true
+            }
+        }"#;
+        let text = "# 見出し\n\nJavascript! AＢC\n";
+        let host = MockHost::new();
+        host.put("a.md", text);
+        host.put("c.json", config_json);
+        let mut cli = lint_cli("a.md", OutputFormat::Json);
+        cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&cli, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let cli_diags = cli_diagnostics_for_parity(&out);
+        assert!(
+            cli_diags.iter().any(|(id, .., message)| {
+                id == "ja-prh"
+                    && message == "Terminology: use \"JavaScript\" instead of \"Javascript\"."
+            }),
+            "{cli_diags:?}"
+        );
+
+        let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
+        let mut server = tzlint_lsp::LspServer::new(config, None);
+        lsp_message(
+            &mut server,
+            serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+        );
+        let published = lsp_open_and_publish(&mut server, "file:///tmp/a.md", text);
+        let lsp_diags = lsp_diagnostics_for_parity(&published);
+        assert_eq!(
+            lsp_diags, cli_diags,
+            "CLI/LSP prh+locale diagnostics diverged"
+        );
+    }
+
+    #[test]
+    fn prh_column_overlay_locale_matches_cli_and_lsp() {
+        let config_json = r#"{
+            "default-rules": false,
+            "language": "en",
+            "formats": {
+                "csv": {
+                    "header": true,
+                    "columns": {
+                        "body": {
+                            "parse-mode": "plain",
+                            "rules": {
+                                "prh": {
+                                    "options": {
+                                        "terms": [{ "expected": "JavaScript", "patterns": ["Javascript"] }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let text = "id,body\n1,Use Javascript\n";
+        let host = MockHost::new();
+        host.put("data.csv", text);
+        host.put("c.json", config_json);
+        let mut cli = lint_cli("data.csv", OutputFormat::Json);
+        cli.config = Some(PathBuf::from("c.json"));
+        let (status, out, err) = run_capture(&cli, &host);
+        assert_eq!(status, ExitStatus::Findings, "err={err}");
+        let cli_diags = cli_diagnostics_for_parity(&out);
+        assert!(
+            cli_diags.iter().any(|(id, .., message)| {
+                id == "ja-prh"
+                    && message == "Terminology: use \"JavaScript\" instead of \"Javascript\"."
+            }),
+            "{cli_diags:?}"
+        );
+
+        let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
+        let mut server = tzlint_lsp::LspServer::new(config, None);
+        lsp_message(
+            &mut server,
+            serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+        );
+        let published = lsp_open_and_publish(&mut server, "file:///tmp/data.csv", text);
+        let lsp_diags = lsp_diagnostics_for_parity(&published);
+        assert_eq!(lsp_diags, cli_diags, "CLI/LSP CSV overlay locale diverged");
     }
 
     #[test]

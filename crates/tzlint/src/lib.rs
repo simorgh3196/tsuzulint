@@ -20,12 +20,13 @@ use tzlint_core::{
 #[cfg(feature = "morphology")]
 use tzlint_pdk::MorphologyError;
 use tzlint_pdk::{Rule, RuleId, Severity};
-use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
+use tzlint_rules::{RULE_IDS, build_rule_with_locale, is_default_off};
 
 pub use tzlint_core::{
     Config, DEFAULT_JA_DICT, DefaultDict, PluginRule, PluginRuleConfig, default_dictionary,
 };
 pub use tzlint_pdk::Diagnostic;
+pub use tzlint_rules::MessageLocale;
 
 /// Why building or running a [`Linter`] failed.
 #[derive(Debug)]
@@ -150,6 +151,17 @@ pub fn merge_rule_settings(
     merged
 }
 
+/// The diagnostic locale selected by `config`: English when
+/// [`Config::prefers_english_messages`] says so, Japanese otherwise.
+#[must_use]
+pub fn message_locale_for(config: &Config) -> MessageLocale {
+    if config.prefers_english_messages() {
+        MessageLocale::En
+    } else {
+        MessageLocale::Ja
+    }
+}
+
 /// Build the boxed rule set for an explicit rule-settings map in opt-out mode (the default):
 /// every built-in default-on rule is on unless turned off, and each rule uses its configured
 /// options/severity. Rule ids and their markdownlint aliases (`MD001`, …) resolve to the
@@ -160,7 +172,7 @@ pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<
 }
 
 /// Build the boxed rule set for an explicit rule-settings map under the given `default_rules`
-/// activation mode.
+/// activation mode, using Japanese diagnostics (the backwards-compatible default).
 ///
 /// When `default_rules` is `true`, every built-in default-on rule is on unless a setting turns
 /// it off. When `false` (opt-in mode), only rules present as [`RuleSetting::On`] are constructed;
@@ -171,6 +183,22 @@ pub fn resolve_rules_from_map_with_default(
     rules: &BTreeMap<RuleId, RuleSetting>,
     default_rules: bool,
 ) -> Vec<Box<dyn Rule>> {
+    resolve_rules_from_map_with_locale(rules, default_rules, MessageLocale::Ja)
+}
+
+/// Build the boxed rule set for an explicit rule-settings map under the given `default_rules`
+/// activation mode, using `locale` for localizable diagnostic messages.
+///
+/// When `default_rules` is `true`, every built-in default-on rule is on unless a setting turns
+/// it off. When `false` (opt-in mode), only rules present as [`RuleSetting::On`] are constructed;
+/// absent rules stay off. Rule ids and their markdownlint aliases (`MD001`, …) resolve to the
+/// canonical id.
+#[must_use]
+pub fn resolve_rules_from_map_with_locale(
+    rules: &BTreeMap<RuleId, RuleSetting>,
+    default_rules: bool,
+    locale: MessageLocale,
+) -> Vec<Box<dyn Rule>> {
     let canonical = canonicalize_rule_settings(rules);
     RULE_IDS
         .iter()
@@ -179,12 +207,14 @@ pub fn resolve_rules_from_map_with_default(
             let setting = canonical.get(&key);
             match setting {
                 Some(RuleSetting::Off) => None,
-                Some(RuleSetting::On { severity, options }) => build_rule(id, options, *severity),
+                Some(RuleSetting::On { severity, options }) => {
+                    build_rule_with_locale(id, options, *severity, locale)
+                }
                 None => {
                     if !default_rules || is_default_off(id) {
                         None
                     } else {
-                        build_rule(id, &Value::Null, None)
+                        build_rule_with_locale(id, &Value::Null, None, locale)
                     }
                 }
             }
@@ -195,11 +225,16 @@ pub fn resolve_rules_from_map_with_default(
 /// Build the boxed rule set to run for `config` (in [`RULE_IDS`] order): every built-in rule
 /// except those a `config.rules` entry turns off when `default_rules` is `true`, or only the
 /// rules enabled through `config.rules`/presets when `default_rules` is `false`. Each is
-/// constructed with its configured options and severity. This is the unscoped set; callers that
-/// lint a document scope it to the document language (see [`Linter`]).
+/// constructed with its configured options, severity, and diagnostic locale. This is the
+/// unscoped set; callers that lint a document scope it to the document language (see
+/// [`Linter`]).
 #[must_use]
 pub fn resolve_rules(config: &Config) -> Vec<Box<dyn Rule>> {
-    resolve_rules_from_map_with_default(&config.rules, config.default_rules)
+    resolve_rules_from_map_with_locale(
+        &config.rules,
+        config.default_rules,
+        message_locale_for(config),
+    )
 }
 
 /// The embeddable linter: a resolved [`Config`] plus the built-in rule/processor registries,
@@ -1094,6 +1129,150 @@ mod tests {
         .unwrap();
         let source = "# Top\n\n<!-- tzlint-disable-next-line MD001 -->\n### Skipped\n";
         assert!(linter.lint_text(source).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prh_alias_works_for_non_japanese_languages_with_english_messages() {
+        for lang in ["ko", "zh", "en"] {
+            let config_json = format!(
+                r#"{{
+                    "language": "{lang}",
+                    "default-rules": false,
+                    "rules": {{
+                        "prh": {{
+                            "options": {{
+                                "terms": [{{ "expected": "JavaScript", "patterns": ["Javascript"] }}]
+                            }}
+                        }}
+                    }}
+                }}"#
+            );
+            let linter = Linter::from_config_json(&config_json).unwrap();
+            let diags = linter.lint_text("# Title\n\nUse Javascript.\n").unwrap();
+            assert_eq!(diags.len(), 1, "lang={lang}: {diags:?}");
+            assert_eq!(diags[0].rule_id.as_str(), "ja-prh", "lang={lang}");
+            assert_eq!(
+                diags[0].message, "Terminology: use \"JavaScript\" instead of \"Javascript\".",
+                "lang={lang}"
+            );
+        }
+    }
+
+    #[test]
+    fn chinese_text_does_not_trigger_max_kanji_continuous_len() {
+        let linter = Linter::from_config_json(
+            r#"{
+                "language": "zh",
+                "default-rules": false,
+                "rules": { "max-kanji-continuous-len": true }
+            }"#,
+        )
+        .unwrap();
+        // Well over the default max of 5 consecutive Hanzi characters.
+        let diags = linter
+            .lint_text("这是一个很长的连续汉字测试句子。\n")
+            .unwrap();
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn message_language_en_localizes_neutral_rules_for_japanese_documents() {
+        let linter = Linter::from_config_json(
+            r#"{
+                "language": "ja",
+                "message-language": "en",
+                "default-rules": false,
+                "rules": {
+                    "prh": {
+                        "options": {
+                            "terms": [
+                                { "expected": "JavaScript", "patterns": ["Javascript"] },
+                                { "patterns": ["TODO"], "autofix": false }
+                            ]
+                        }
+                    },
+                    "no-exclamation-question-mark": true,
+                    "no-invalid-control-character": true,
+                    "no-mixed-zenkaku-hankaku-alphabet": true
+                }
+            }"#,
+        )
+        .unwrap();
+        let text = "# 見出し\n\nJavascript TODO! a\u{0000}b AＢC\n";
+        let diags = linter.lint_text(text).unwrap();
+        let messages: Vec<(&str, &str)> = diags
+            .iter()
+            .map(|d| (d.rule_id.as_str(), d.message.as_str()))
+            .collect();
+        assert!(
+            messages.contains(&(
+                "ja-prh",
+                "Terminology: use \"JavaScript\" instead of \"Javascript\"."
+            )),
+            "{messages:?}"
+        );
+        assert!(
+            messages.contains(&("ja-prh", "Prohibited expression: avoid using \"TODO\".")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.contains(&(
+                "no-exclamation-question-mark",
+                "Avoid using \"!\" in technical writing."
+            )),
+            "{messages:?}"
+        );
+        assert!(
+            messages.contains(&(
+                "no-invalid-control-character",
+                "Invalid control character U+0000 found."
+            )),
+            "{messages:?}"
+        );
+        assert!(
+            messages.contains(&(
+                "no-mixed-zenkaku-hankaku-alphabet",
+                "Mixed half-width and full-width Latin letters; standardize on half-width Latin letters (the majority in this document)."
+            )),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn message_locale_resolution_and_map_override() {
+        let ja = Config::parse(r#"{ "language": "ja" }"#, ConfigFormat::Json).unwrap();
+        assert_eq!(message_locale_for(&ja), MessageLocale::Ja);
+        let en = Config::parse(
+            r#"{ "language": "ja", "message-language": "en" }"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(message_locale_for(&en), MessageLocale::En);
+        let zh = Config::parse(r#"{ "language": "zh" }"#, ConfigFormat::Json).unwrap();
+        assert_eq!(message_locale_for(&zh), MessageLocale::En);
+
+        let rules = settings(&[(
+            "prh",
+            RuleSetting::On {
+                severity: None,
+                options: serde_json::json!({
+                    "terms": [{ "expected": "JavaScript", "patterns": ["Javascript"] }]
+                }),
+            },
+        )]);
+        let built = resolve_rules_from_map_with_locale(&rules, false, MessageLocale::En);
+        let struct_rule = built
+            .iter()
+            .find(|r| r.meta().id.as_str() == "ja-prh")
+            .expect("prh alias resolves to ja-prh");
+        // The rule was constructed (presence is proven); localized output is covered by lint tests.
+        assert_eq!(struct_rule.meta().id.as_str(), "ja-prh");
+        let default_built = resolve_rules_from_map_with_default(&rules, false);
+        assert!(
+            default_built
+                .iter()
+                .any(|r| r.meta().id.as_str() == "ja-prh")
+        );
     }
 
     #[cfg(feature = "morphology")]
