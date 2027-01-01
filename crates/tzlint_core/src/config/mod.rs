@@ -27,6 +27,7 @@ mod schema;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use tzlint_ast::NodeKind;
 use tzlint_ast::morphology::Lang;
 use tzlint_pdk::RuleId;
 
@@ -43,26 +44,100 @@ use crate::io::IoError;
 /// A resolved configuration: the document/message languages and the per-rule settings map.
 ///
 /// Build one with [`Config::parse`] (from a single file's text), [`discover`] (walk-up
-/// discovery), or [`resolve`] (layer a user config over a preset). [`Config::default`] is the
-/// empty config (no language pins, no rule overrides).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// discovery), or [`resolve`] (layer a user config over a preset). [`Config::default`] has no
+/// language pins and no rule overrides, with `default_rules: true` so built-in default-on rules
+/// run automatically.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// The document language (e.g. `"ja"`), or `None` to let the embedder decide.
     pub language: Option<String>,
     /// The diagnostic-message locale, independent of [`language`](Config::language).
     pub message_language: Option<String>,
-    /// Per-rule settings, keyed by [`RuleId`]. Absent ids fall back to a rule's own defaults.
+    /// Whether built-in default-on rules run automatically. `true` (the default) keeps the
+    /// opt-out model (a `rules` entry turns a rule off); `false` selects the opt-in model where
+    /// only rules enabled via `extends` or `rules` run.
+    pub default_rules: bool,
+    /// Per-rule settings, keyed by [`RuleId`]. Absent ids fall back to a rule's own defaults
+    /// (when `default_rules` is `true`) or stay off (when it is `false`).
     pub rules: BTreeMap<RuleId, RuleSetting>,
     /// Per-format settings (e.g. `formats.csv`), keyed by format id. Empty by default.
     pub formats: BTreeMap<String, FormatConfig>,
-    /// Optional morphology-dictionary source. `None` (the default) means no tokenizer is wired and
-    /// morphology-dependent rules stay inert — and the document cache key is byte-identical to a
-    /// pre-morphology run. `Some` makes the CLI provision a hash-pinned dictionary and register a
-    /// provider (see [`MorphologyConfig`]).
-    pub morphology: Option<MorphologyConfig>,
+    /// Morphology-dictionary provisioning mode. The default ([`MorphologySetting::Auto`]) uses the
+    /// built-in default dictionary when an active rule needs its language; `Disabled` silently skips
+    /// morphology rules, and `Custom` provisions an explicitly configured dictionary (see
+    /// [`MorphologyConfig`]).
+    pub morphology: MorphologySetting,
     /// Configured WebAssembly lint plugins (`.wasm` modules). Empty by default, keeping the
     /// document cache key byte-identical to a plugin-free run.
     pub plugins: Vec<PluginConfig>,
+    /// Diagnostic filtering: inline comment directives, AST node-kind suppression, and an
+    /// allowlist of literal or `/source/flags` regex spans. Defaults keep comment filtering on
+    /// with no node-type or allowlist suppressions.
+    pub filters: FilterConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            language: None,
+            message_language: None,
+            default_rules: true,
+            rules: BTreeMap::new(),
+            formats: BTreeMap::new(),
+            morphology: MorphologySetting::Auto,
+            plugins: Vec::new(),
+            filters: FilterConfig::default(),
+        }
+    }
+}
+
+/// The AST node kind alias accepted by [`FilterConfig::node_types`].
+pub type FilterNodeType = NodeKind;
+
+/// Diagnostic filtering settings (the config `filters` section).
+///
+/// ```jsonc
+/// {
+///   "filters": {
+///     "comments": true,
+///     "node-types": ["blockquote", "code", "link"],
+///     "allowlist": ["固有表現", "/https?:\\/\\/\\S+/"]
+///   }
+/// }
+/// ```
+///
+/// `comments` controls inline HTML comment directives (`tzlint-disable` / `textlint-disable`
+/// and their `-line` / `-next-line` variants). `node_types` suppresses diagnostics contained in
+/// an AST node of the given kind. `allowlist` suppresses diagnostics overlapping a literal
+/// substring or a `/source/flags` regular expression match in the document text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterConfig {
+    /// Whether inline HTML comment directives suppress diagnostics. Default: `true`.
+    pub comments: bool,
+    /// AST node kinds whose spans suppress diagnostics (e.g. `blockquote`, `code`, `link`).
+    pub node_types: Vec<NodeKind>,
+    /// Literal strings or `/source/flags` regexes whose matched spans suppress diagnostics.
+    pub allowlist: Vec<String>,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        Self {
+            comments: true,
+            node_types: Vec::new(),
+            allowlist: Vec::new(),
+        }
+    }
+}
+
+impl FilterConfig {
+    /// Whether this is the default filter configuration (comments enabled, no node-type or
+    /// allowlist entries). Used to keep the cache fingerprint byte-identical when no filters are
+    /// configured.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.comments && self.node_types.is_empty() && self.allowlist.is_empty()
+    }
 }
 
 /// One configured plugin entry: a path to a compiled `.wasm` module and an optional BLAKE3 pin
@@ -77,6 +152,36 @@ pub struct PluginConfig {
     pub path: String,
     /// Optional 32-byte BLAKE3 pin over the `.wasm` bytes.
     pub pin: Option<[u8; 32]>,
+}
+
+/// How morphology dictionaries are provisioned for a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MorphologySetting {
+    /// Default: use the built-in default dictionary when an active rule needs its language.
+    #[default]
+    Auto,
+    /// Explicitly disable automatic morphology dictionary provisioning (skip morphology rules
+    /// silently).
+    Disabled,
+    /// Explicitly configured dictionary source and pin (provisioning failure is a hard error).
+    Custom(MorphologyConfig),
+}
+
+impl MorphologySetting {
+    /// The explicitly configured dictionary, if the setting is [`Custom`](Self::Custom).
+    #[must_use]
+    pub fn custom(&self) -> Option<&MorphologyConfig> {
+        match self {
+            MorphologySetting::Custom(config) => Some(config),
+            MorphologySetting::Auto | MorphologySetting::Disabled => None,
+        }
+    }
+
+    /// Whether morphology provisioning is explicitly disabled.
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, MorphologySetting::Disabled)
+    }
 }
 
 /// A resolved morphology-dictionary source (the validated form of the config `morphology` block).
@@ -182,6 +287,8 @@ pub enum ConfigError {
     EmptyPluginPath,
     /// A `plugins` entry's `pin` is not 64 hexadecimal characters.
     InvalidPluginPin(String),
+    /// A `filters.node-types` entry is not a recognized AST node kind name.
+    UnknownFilterNodeType(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -241,6 +348,9 @@ impl fmt::Display for ConfigError {
                     f,
                     "`plugins.pin` must be 64 hexadecimal characters: `{pin}`"
                 )
+            }
+            ConfigError::UnknownFilterNodeType(name) => {
+                write!(f, "unknown `filters.node-types` entry `{name}`")
             }
         }
     }
@@ -317,6 +427,10 @@ mod tests {
         let c = Config::default();
         assert!(c.language.is_none());
         assert!(c.message_language.is_none());
+        assert!(
+            c.default_rules,
+            "default config must keep built-in defaults on"
+        );
         assert!(c.rules.is_empty());
     }
 

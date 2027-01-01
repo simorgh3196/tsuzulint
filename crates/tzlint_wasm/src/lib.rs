@@ -17,6 +17,21 @@
 
 pub use tzlint::Linter;
 
+/// The built-in default morphology dictionary download URL for `lang`, if one exists.
+///
+/// Browser/Node embedders use this with
+/// [`default_dictionary_pin`] to fetch and cache the dictionary, then pass the verified bytes to
+/// `registerDictionary(lang, compressedBytes, pinHex)`.
+pub fn default_dictionary_url(lang: &str) -> Option<String> {
+    tzlint::default_dictionary(lang).map(|dict| dict.url.to_string())
+}
+
+/// The BLAKE3 pin (64 lowercase hex characters) for the built-in default dictionary of `lang`, if
+/// one exists.
+pub fn default_dictionary_pin(lang: &str) -> Option<String> {
+    tzlint::default_dictionary(lang).map(|dict| dict.pin_hex.to_string())
+}
+
 #[cfg(target_arch = "wasm32")]
 mod bindings {
     use wasm_bindgen::prelude::*;
@@ -65,11 +80,23 @@ mod bindings {
         }
     }
 
+    /// The built-in default dictionary download URL for `lang`, if one exists.
+    #[wasm_bindgen(js_name = defaultDictionaryUrl)]
+    pub fn default_dictionary_url(lang: &str) -> Option<String> {
+        super::default_dictionary_url(lang)
+    }
+
+    /// The BLAKE3 pin for the built-in default dictionary of `lang`, if one exists.
+    #[wasm_bindgen(js_name = defaultDictionaryPin)]
+    pub fn default_dictionary_pin(lang: &str) -> Option<String> {
+        super::default_dictionary_pin(lang)
+    }
+
     #[cfg(test)]
     mod tests {
         use wasm_bindgen_test::wasm_bindgen_test;
 
-        use super::TsuzuLint;
+        use super::{TsuzuLint, default_dictionary_pin, default_dictionary_url};
 
         #[wasm_bindgen_test]
         fn new_then_lint_returns_diagnostics_json() {
@@ -93,6 +120,20 @@ mod bindings {
             assert!(TsuzuLint::new("{ not json").is_err());
         }
 
+        #[wasm_bindgen_test]
+        fn default_dictionary_metadata_is_exported_for_ja_only() {
+            assert_eq!(
+                default_dictionary_url("ja"),
+                Some(tzlint::DEFAULT_JA_DICT.url.to_string())
+            );
+            assert_eq!(
+                default_dictionary_pin("ja"),
+                Some(tzlint::DEFAULT_JA_DICT.pin_hex.to_string())
+            );
+            assert_eq!(default_dictionary_url("xx"), None);
+            assert_eq!(default_dictionary_pin("xx"), None);
+        }
+
         #[cfg(feature = "morphology")]
         #[wasm_bindgen_test]
         fn register_dictionary_surfaces_errors_without_panicking() {
@@ -109,5 +150,28 @@ mod bindings {
                     .is_err()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_dictionary_pin, default_dictionary_url};
+
+    #[test]
+    fn default_dictionary_metadata_for_ja_and_unknown_languages() {
+        assert_eq!(
+            default_dictionary_url("ja"),
+            Some(tzlint::DEFAULT_JA_DICT.url.to_string())
+        );
+        assert_eq!(
+            default_dictionary_pin("ja"),
+            Some(tzlint::DEFAULT_JA_DICT.pin_hex.to_string())
+        );
+        assert_eq!(
+            default_dictionary_url("ja-JP"),
+            Some(tzlint::DEFAULT_JA_DICT.url.to_string())
+        );
+        assert_eq!(default_dictionary_url("xx"), None);
+        assert_eq!(default_dictionary_pin("xx"), None);
     }
 }

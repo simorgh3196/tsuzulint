@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 use tzlint_core::io::MAX_CONFIG;
 use tzlint_core::{
     Config, Host, PrhDictionary, PrhIgnoreRule, PrhImport, PrhPattern, RuleSetting, TermDictionary,
-    TermEntry, parse_prh, parse_prh_pattern_str, parse_term_dictionary, prh_rule_to_term_entry,
-    prh_to_term_dictionary,
+    TermEntry, YamlDictionaryKind, detect_yaml_dictionary_kind, is_json_term_dictionary,
+    parse_pattern_rules, parse_prh, parse_prh_pattern_str, parse_proofdict, parse_term_dictionary,
+    prh_rule_to_term_entry, prh_to_term_dictionary,
 };
 use tzlint_pdk::RuleId;
 use tzlint_rules::rules::ja_prh::validate_term_options;
@@ -197,21 +198,20 @@ struct LoadedDictionary {
     terms: Vec<Value>,
 }
 
-/// Parse one dictionary file, selecting the format from its extension/name or (for a generic
-/// YAML file) its top-level key:
+/// Parse one dictionary file, auto-detecting its format from its extension/name and parsed YAML
+/// structure.
 ///
-/// - `.json` / `.jsonc` → extended terminology dictionary (JSONC).
+/// - `.json` / `.jsonc` → extended terminology dictionary when it has `terms` (or other extended
+///   fields), otherwise Proofdict, otherwise extended terminology dictionary fallback.
 /// - `*.prh.yml` / `*.prh.yaml` → legacy prh dictionary.
-/// - any other YAML with a top-level `terms:` key → extended terminology dictionary.
-/// - otherwise → legacy prh dictionary.
+/// - YAML → classified structurally by [`detect_yaml_dictionary_kind`].
 fn parse_dictionary(path: &Path, text: &str) -> Result<LoadedDictionary, String> {
     let ext = path
         .extension()
         .and_then(OsStr::to_str)
         .map(str::to_ascii_lowercase);
     if matches!(ext.as_deref(), Some("json" | "jsonc")) {
-        let dict = parse_term_dictionary(text, true).map_err(|e| e.to_string())?;
-        return term_dictionary_to_loaded(dict);
+        return parse_json_dictionary(text);
     }
     let name = path
         .file_name()
@@ -219,35 +219,40 @@ fn parse_dictionary(path: &Path, text: &str) -> Result<LoadedDictionary, String>
         .unwrap_or("")
         .to_ascii_lowercase();
     let explicit_prh = name.ends_with(".prh.yml") || name.ends_with(".prh.yaml");
-    if !explicit_prh && yaml_is_term_dictionary(text) {
-        let dict = parse_term_dictionary(text, false).map_err(|e| e.to_string())?;
-        term_dictionary_to_loaded(dict)
-    } else {
+    if explicit_prh {
         let dict = parse_prh(text).map_err(|e| e.to_string())?;
-        prh_dictionary_to_loaded(dict)
+        return prh_dictionary_to_loaded(dict);
+    }
+    match detect_yaml_dictionary_kind(text) {
+        YamlDictionaryKind::TermDictionary => {
+            let dict = parse_term_dictionary(text, false).map_err(|e| e.to_string())?;
+            term_dictionary_to_loaded(dict)
+        }
+        YamlDictionaryKind::Prh => {
+            let dict = parse_prh(text).map_err(|e| e.to_string())?;
+            prh_dictionary_to_loaded(dict)
+        }
+        YamlDictionaryKind::Proofdict => {
+            let dict = parse_proofdict(text, false).map_err(|e| e.to_string())?;
+            term_dictionary_to_loaded(dict)
+        }
+        YamlDictionaryKind::PatternRules => {
+            let dict = parse_pattern_rules(text).map_err(|e| e.to_string())?;
+            term_dictionary_to_loaded(dict)
+        }
     }
 }
 
-/// Whether YAML text declares a top-level `terms:` key (and no top-level `rules:` key). This is a
-/// cheap line scan rather than a full parse, so it does not re-parse or risk expanding YAML
-/// anchors before the strict parser rejects them.
-fn yaml_is_term_dictionary(text: &str) -> bool {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    for line in text.lines() {
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        if line.starts_with(char::is_whitespace) {
-            continue; // nested key, not top level
-        }
-        if line.starts_with("terms:") || line.starts_with("\"terms\":") {
-            return true;
-        }
-        if line.starts_with("rules:") || line.starts_with("\"rules\":") {
-            return false;
-        }
+/// Parse a JSON/JSONC dictionary: inspect top-level keys first so extended terminology
+/// dictionaries commit to [`parse_term_dictionary`] and surface validation errors instead of
+/// silently falling back to Proofdict (which ignores unknown keys like `terms`).
+fn parse_json_dictionary(text: &str) -> Result<LoadedDictionary, String> {
+    if is_json_term_dictionary(text) {
+        let dict = parse_term_dictionary(text, true).map_err(|e| e.to_string())?;
+        return term_dictionary_to_loaded(dict);
     }
-    false
+    let dict = parse_proofdict(text, true).map_err(|e| e.to_string())?;
+    term_dictionary_to_loaded(dict)
 }
 
 /// Convert an extended term dictionary into the loader's common shape.
@@ -380,32 +385,76 @@ fn append_terms(options: &mut Value, loaded: Vec<Value>) {
 ///
 /// Returns [`Migrated`] with warnings for import options (`disableImports` / `ignoreRules`) that
 /// the extended model cannot express. Rejects input that is already in the extended format.
+/// Proofdict and pattern-rules inputs are converted directly to the extended model.
 pub fn migrate_prh_text(path: &Path, text: &str) -> Result<Migrated, String> {
     let ext = path
         .extension()
         .and_then(OsStr::to_str)
         .map(str::to_ascii_lowercase);
-    if matches!(ext.as_deref(), Some("json" | "jsonc")) || yaml_is_term_dictionary(text) {
-        return Err(
-            "input already uses the extended TsuzuLint dictionary format; expected a prh dictionary"
-                .to_string(),
-        );
+    if matches!(ext.as_deref(), Some("json" | "jsonc")) {
+        if is_json_term_dictionary(text) {
+            return Err(already_extended_error());
+        }
+        let dictionary = parse_proofdict(text, true).map_err(|e| e.to_string())?;
+        return Ok(Migrated {
+            dictionary,
+            warnings: Vec::new(),
+        });
     }
-    let dict = parse_prh(text).map_err(|e| e.to_string())?;
-    let mut warnings = Vec::new();
-    for import in &dict.imports {
-        if import.disable_imports || !import.ignore_rules.is_empty() {
-            warnings.push(format!(
-                "import '{}' uses disableImports/ignoreRules, which the extended dictionary format cannot express; kept as a plain path",
-                import.path
-            ));
+    let detected = detect_yaml_dictionary_kind(text);
+    if detected == YamlDictionaryKind::TermDictionary {
+        return Err(already_extended_error());
+    }
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let explicit_prh = name.ends_with(".prh.yml") || name.ends_with(".prh.yaml");
+    let kind = if explicit_prh {
+        YamlDictionaryKind::Prh
+    } else {
+        detected
+    };
+    match kind {
+        YamlDictionaryKind::TermDictionary => Err(already_extended_error()),
+        YamlDictionaryKind::Proofdict => {
+            let dictionary = parse_proofdict(text, false).map_err(|e| e.to_string())?;
+            Ok(Migrated {
+                dictionary,
+                warnings: Vec::new(),
+            })
+        }
+        YamlDictionaryKind::PatternRules => {
+            let dictionary = parse_pattern_rules(text).map_err(|e| e.to_string())?;
+            Ok(Migrated {
+                dictionary,
+                warnings: Vec::new(),
+            })
+        }
+        YamlDictionaryKind::Prh => {
+            let dict = parse_prh(text).map_err(|e| e.to_string())?;
+            let mut warnings = Vec::new();
+            for import in &dict.imports {
+                if import.disable_imports || !import.ignore_rules.is_empty() {
+                    warnings.push(format!(
+                        "import '{}' uses disableImports/ignoreRules, which the extended dictionary format cannot express; kept as a plain path",
+                        import.path
+                    ));
+                }
+            }
+            let dictionary = prh_to_term_dictionary(&dict);
+            Ok(Migrated {
+                dictionary,
+                warnings,
+            })
         }
     }
-    let dictionary = prh_to_term_dictionary(&dict);
-    Ok(Migrated {
-        dictionary,
-        warnings,
-    })
+}
+
+fn already_extended_error() -> String {
+    "input already uses the extended TsuzuLint dictionary format; expected a prh dictionary"
+        .to_string()
 }
 
 /// Serialize an extended term dictionary as YAML or pretty JSON (with a trailing newline).
@@ -829,5 +878,267 @@ mod tests {
                 .any(|m| m.contains("uncompilable regex pattern")),
             "{messages:?}"
         );
+    }
+
+    #[test]
+    fn parse_dictionary_detects_pattern_rules_and_proofdict_yaml() {
+        let pattern_rules = parse_dictionary(
+            Path::new("/work/dict/pattern-rules.yml"),
+            "patterns:\n  - pattern: \"ログイン・通知用メールアドレス\"\n    message: \"半角中点を使う\"\n  - pattern: /ECMASCRIPT\\d+/i\n    message: \"大文字 ECMAScript\"\n",
+        )
+        .expect("parses pattern-rules");
+        assert_eq!(pattern_rules.terms.len(), 2);
+        assert_eq!(pattern_rules.terms[0]["expected"], json!(""));
+        assert_eq!(pattern_rules.terms[0]["autofix"], json!(false));
+        assert_eq!(
+            pattern_rules.terms[0]["patterns"],
+            json!(["ログイン・通知用メールアドレス"])
+        );
+        assert_eq!(pattern_rules.terms[0]["message"], json!("半角中点を使う"));
+        assert_eq!(
+            pattern_rules.terms[1]["regexPatterns"][0]["source"],
+            json!("ECMASCRIPT\\d+"),
+        );
+        assert_eq!(pattern_rules.terms[1]["autofix"], json!(false));
+
+        let proofdict_sequence = parse_dictionary(
+            Path::new("/work/dict/proofdict.yml"),
+            "- id: webkit\n  expected: WebKit\n  patterns: [webkit]\n  allows: [\"{{COMBINATION_WORD}}\"]\n  description: Use WebKit\n- patterns: [TODO]\n  description: prohibited\n",
+        )
+        .expect("parses sequence");
+        assert_eq!(proofdict_sequence.terms.len(), 2);
+        assert_eq!(proofdict_sequence.terms[0]["expected"], json!("WebKit"));
+        assert_eq!(proofdict_sequence.terms[0]["message"], json!("Use WebKit"));
+        assert_eq!(
+            proofdict_sequence.terms[0]["allow"],
+            json!(["{{COMBINATION_WORD}}"])
+        );
+        assert_eq!(proofdict_sequence.terms[1]["expected"], json!(""));
+        assert_eq!(proofdict_sequence.terms[1]["autofix"], json!(false));
+
+        let multidoc = parse_dictionary(
+            Path::new("/work/dict/proofdict-multidoc.yml"),
+            "---\nid: one\npatterns:\n  - foo\nexpected: Foo\ndescription: first\n---\nid: two\npatterns:\n  - bar\n",
+        )
+        .expect("parses multidoc");
+        assert_eq!(multidoc.terms.len(), 2);
+        assert!(multidoc.terms[0].get("autofix").is_none());
+        assert_eq!(multidoc.terms[0]["expected"], json!("Foo"));
+        assert_eq!(multidoc.terms[1]["expected"], json!(""));
+        assert_eq!(multidoc.terms[1]["autofix"], json!(false));
+
+        let wrapped_rules = parse_dictionary(
+            Path::new("/work/dict/proofdict-rules.yml"),
+            "rules:\n  - id: one\n    patterns: [foo]\n    expected: Foo\n    description: first\n",
+        )
+        .expect("parses rules wrapper");
+        assert_eq!(wrapped_rules.terms.len(), 1);
+        assert_eq!(wrapped_rules.terms[0]["expected"], json!("Foo"));
+        assert_eq!(wrapped_rules.terms[0]["message"], json!("first"));
+
+        let scalar_prh = parse_dictionary(
+            Path::new("/work/dict/legacy.prh.yml"),
+            "rules:\n  - expected: 全角\n    patterns: ぜんかく\n",
+        )
+        .expect("parses scalar patterns");
+        assert_eq!(scalar_prh.terms.len(), 1);
+        assert_eq!(scalar_prh.terms[0]["patterns"], json!(["ぜんかく"]));
+    }
+
+    #[test]
+    fn parse_dictionary_detects_json_extended_and_proofdict() {
+        let extended = parse_dictionary(
+            Path::new("/work/terms.jsonc"),
+            "{\n  // comment\n  \"terms\": [{ \"expected\": \"JavaScript\", \"patterns\": [\"Javascript\",], }],\n}\n",
+        )
+        .expect("parses extended jsonc");
+        assert_eq!(extended.terms.len(), 1);
+        assert_eq!(extended.terms[0]["expected"], json!("JavaScript"));
+
+        let rules = parse_dictionary(
+            Path::new("/work/proofdict.json"),
+            "{\n  // comment\n  \"rules\": [\n    { \"id\": \"webkit\", \"expected\": \"WebKit\", \"patterns\": [\"webkit\"], \"allows\": [\"{{COMBINATION_WORD}}\"], \"description\": \"Use WebKit\", },\n    { \"patterns\": [\"TODO\"], \"description\": \"prohibited\", },\n  ],\n}\n",
+        )
+        .expect("parses proofdict jsonc");
+        assert_eq!(rules.terms.len(), 2);
+        assert_eq!(rules.terms[0]["expected"], json!("WebKit"));
+        assert_eq!(rules.terms[0]["allow"], json!(["{{COMBINATION_WORD}}"]));
+        assert_eq!(rules.terms[1]["expected"], json!(""));
+        assert_eq!(rules.terms[1]["autofix"], json!(false));
+
+        let array = parse_dictionary(
+            Path::new("/work/proofdict-array.json"),
+            "[{\"expected\":\"Foo\",\"patterns\":[\"foo\"]}]\n",
+        )
+        .expect("parses array");
+        assert_eq!(array.terms.len(), 1);
+        assert_eq!(array.terms[0]["expected"], json!("Foo"));
+
+        let single = parse_dictionary(
+            Path::new("/work/proofdict-single.json"),
+            "{\"expected\":\"Bar\",\"pattern\":\"bar\"}\n",
+        )
+        .expect("parses single");
+        assert_eq!(single.terms.len(), 1);
+        assert_eq!(single.terms[0]["expected"], json!("Bar"));
+    }
+
+    #[test]
+    fn migrate_handles_proofdict_and_pattern_rules_and_rejects_extended() {
+        let proofdict = migrate_prh_text(
+            Path::new("/work/proofdict.yml"),
+            "id: webkit\nexpected: WebKit\npatterns: [webkit]\ndescription: Use WebKit\n",
+        )
+        .expect("migrates proofdict");
+        assert_eq!(proofdict.dictionary.terms.len(), 1);
+        assert_eq!(proofdict.dictionary.terms[0].expected, "WebKit");
+        assert_eq!(
+            proofdict.dictionary.terms[0].message.as_deref(),
+            Some("Use WebKit")
+        );
+        assert!(proofdict.warnings.is_empty());
+
+        let pattern_rules = migrate_prh_text(
+            Path::new("/work/pattern-rules.yml"),
+            "patterns:\n  - pattern: TODO\n    message: remove TODO\n",
+        )
+        .expect("migrates pattern-rules");
+        assert_eq!(pattern_rules.dictionary.terms.len(), 1);
+        assert_eq!(pattern_rules.dictionary.terms[0].expected, "");
+        assert!(!pattern_rules.dictionary.terms[0].autofix);
+        assert_eq!(
+            pattern_rules.dictionary.terms[0].message.as_deref(),
+            Some("remove TODO")
+        );
+
+        let json_proofdict = migrate_prh_text(
+            Path::new("/work/proofdict.json"),
+            "{\"rules\":[{\"patterns\":[\"TODO\"],\"description\":\"prohibited\"}]}\n",
+        )
+        .expect("migrates json proofdict");
+        assert_eq!(json_proofdict.dictionary.terms.len(), 1);
+        assert!(!json_proofdict.dictionary.terms[0].autofix);
+
+        assert!(
+            migrate_prh_text(
+                Path::new("/work/terms.yml"),
+                "terms:\n  - expected: A\n    patterns: [a]\n"
+            )
+            .is_err()
+        );
+        assert!(
+            migrate_prh_text(
+                Path::new("/work/terms.json"),
+                "{\"terms\":[{\"expected\":\"A\",\"patterns\":[\"a\"]}]}\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn verify_proofdict_specs_with_allows_pass() {
+        let host = MapHost::new(&[(
+            "/work/proofdict.yml",
+            "id: webkit\nexpected: WebKit\npatterns: [webkit]\nallows:\n  - \"{{COMBINATION_WORD}}\"\n  - /node-webkit/\ndescription: Use WebKit\nspecs:\n  - from: node-webkit と webkit\n    to: node-webkit と WebKit\n",
+        )]);
+        let mut stderr = Vec::new();
+        let (messages, terms, had_error) =
+            verify_dictionaries(&[PathBuf::from("/work/proofdict.yml")], &host, &mut stderr);
+        assert!(!had_error, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(terms, 1);
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn import_only_prh_with_document_separator_loads_child_rules() {
+        let host = MapHost::new(&[
+            ("/work/dict.yml", "---\nversion: 1\nimports: [base.yml]\n"),
+            (
+                "/work/base.yml",
+                "rules:\n  - expected: WebKit\n    pattern: webkit\n",
+            ),
+        ]);
+        let mut stderr = Vec::new();
+        let (terms, had_error) = load_terms_from_paths(
+            &["dict.yml".to_string()],
+            &host,
+            Path::new("/work"),
+            &mut stderr,
+        );
+        assert!(!had_error, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0]["expected"], "WebKit");
+    }
+
+    #[test]
+    fn proofdict_defaults_word_boundary_and_omits_blank_description() {
+        let loaded = parse_dictionary(
+            Path::new("/work/proofdict.yml"),
+            "- expected: WebKit\n  patterns: [webkit]\n  description: ''\n",
+        )
+        .expect("parses proofdict");
+        assert_eq!(loaded.terms.len(), 1);
+        assert_eq!(loaded.terms[0]["wordBoundary"], json!(true));
+        assert!(loaded.terms[0].get("message").is_none());
+    }
+
+    #[test]
+    fn prh_block_scalar_containing_description_keeps_word_boundary() {
+        let host = MapHost::new(&[(
+            "/work/dict.yml",
+            "rules:\n  - expected: Foo\n    pattern: foo\n    options:\n      wordBoundary: true\n    prh: |\n      description: use Foo\n",
+        )]);
+        let mut stderr = Vec::new();
+        let (terms, had_error) = load_terms_from_paths(
+            &["dict.yml".to_string()],
+            &host,
+            Path::new("/work"),
+            &mut stderr,
+        );
+        assert!(!had_error, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0]["wordBoundary"], true);
+    }
+
+    #[test]
+    fn yaml_rules_without_expected_or_metadata_load_as_diagnostic_only() {
+        let host = MapHost::new(&[("/work/dict.yml", "rules:\n  - patterns: [TODO]\n")]);
+        let mut stderr = Vec::new();
+        let (terms, had_error) = load_terms_from_paths(
+            &["dict.yml".to_string()],
+            &host,
+            Path::new("/work"),
+            &mut stderr,
+        );
+        assert!(!had_error, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0]["autofix"], false);
+    }
+
+    #[test]
+    fn invalid_extended_json_dictionary_preserves_parse_error_without_proofdict_fallback() {
+        let bad_json = r#"{
+            "terms": [
+                { "expected": "JavaScript", "patterns": ["Javascript"] },
+                { "patterns": ["TODO"], "autofix": true }
+            ]
+        }"#;
+        let host = MapHost::new(&[("/work/terms.json", bad_json)]);
+        let mut stderr = Vec::new();
+        let (terms, had_error) = load_terms_from_paths(
+            &["terms.json".to_string()],
+            &host,
+            Path::new("/work"),
+            &mut stderr,
+        );
+        assert!(had_error, "validation error must not be swallowed");
+        assert!(terms.is_empty());
+        let note = String::from_utf8_lossy(&stderr);
+        assert!(note.contains("expected"), "{note}");
+
+        let err = migrate_prh_text(Path::new("/work/terms.json"), bad_json)
+            .err()
+            .expect("already extended JSON should be rejected");
+        assert!(err.contains("already uses the extended"), "{err}");
     }
 }

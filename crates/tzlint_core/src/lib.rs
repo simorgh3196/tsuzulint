@@ -24,6 +24,7 @@ pub mod config;
 pub mod coords;
 pub mod dict;
 pub mod engine;
+pub mod filter;
 pub mod fix;
 pub mod io;
 pub mod morphology;
@@ -40,15 +41,19 @@ pub use cache::{
 };
 pub use config::{
     CONFIG_SCHEMA, ColumnConfig, Config, ConfigError, ConfigFormat, DictSource, DiscoveredConfig,
-    FormatConfig, MorphologyConfig, PluginConfig, Preset, RuleSetting, ShadowedCandidate, discover,
-    resolve,
+    FilterConfig, FilterNodeType, FormatConfig, MorphologyConfig, MorphologySetting, PluginConfig,
+    Preset, RuleSetting, ShadowedCandidate, discover, resolve,
 };
 pub use coords::{FileOffset, LocalSpan};
 pub use dict::container::{ContainerError, DictContainer, Member};
 pub use dict::{
-    DictError, decompress_dictionary, provision_dictionary, provision_dictionary_from_url,
+    DEFAULT_JA_DICT, DefaultDict, DictError, decompress_dictionary, default_dictionary,
+    provision_dictionary, provision_dictionary_from_url,
 };
 pub use engine::{Engine, EnginePlan, EngineScratch};
+pub use filter::{
+    CompiledFilterConfig, apply_filters, apply_filters_with_resolver, invalid_allowlist_patterns,
+};
 pub use fix::{FixPass, MAX_FIX_PASSES, apply_fixes, fix, try_fix};
 pub use io::{DirEntry, EntryKind, Host, IoError};
 pub use morphology::{DictId, MorphologyRegistry};
@@ -60,8 +65,9 @@ pub use plugin::{
 pub use position::LineIndex;
 pub use prh::{
     PrhDictionary, PrhError, PrhIgnoreRule, PrhImport, PrhPattern, PrhRule, PrhSpec,
-    TermDictionary, TermEntry, TermRegexPattern, parse_prh, parse_prh_pattern_str,
-    parse_term_dictionary, prh_rule_to_term_entry, prh_to_term_dictionary,
+    TermDictionary, TermEntry, TermRegexPattern, YamlDictionaryKind, detect_yaml_dictionary_kind,
+    is_json_term_dictionary, parse_pattern_rules, parse_prh, parse_prh_pattern_str,
+    parse_proofdict, parse_term_dictionary, prh_rule_to_term_entry, prh_to_term_dictionary,
 };
 pub use processor::{
     ColumnSelector, ColumnTarget, DelimitedConfig, DelimitedProcessor, ParseMode, Parsed,

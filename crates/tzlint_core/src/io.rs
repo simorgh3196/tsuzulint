@@ -171,6 +171,23 @@ pub trait Host {
             "network fetch is not supported by this host".to_string(),
         ))
     }
+
+    /// Whether this host can fetch the built-in default morphology dictionary over the network.
+    ///
+    /// Defaults to `false` so network-free hosts (the wasm-clean core's own [`NativeHost`], browser
+    /// embedders, and in-memory test hosts) do not attempt automatic provisioning or emit spurious
+    /// warnings. Such hosts may still use a pre-cached default dictionary when one is present.
+    fn supports_default_dict_fetch(&self) -> bool {
+        false
+    }
+
+    /// The user-level shared cache directory for built-in default morphology dictionaries.
+    ///
+    /// Returning `None` tells the caller to fall back to `<cwd>/.tzlint/dict`. The default is
+    /// `None` so embedders without an ambient cache location keep the project-local layout.
+    fn default_dict_cache_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 // The real-filesystem host. Not compiled for `wasm32`, where the embedder injects its own
@@ -587,6 +604,10 @@ mod native {
                 host.fetch("https://example.com/d.zst", MAX_DICT),
                 Err(IoError::Other(_))
             ));
+            // Default-dictionary hooks default to opt-out/fallback so non-network hosts never
+            // attempt auto-fetch and keep the project-local cache layout.
+            assert!(!host.supports_default_dict_fetch());
+            assert!(host.default_dict_cache_dir().is_none());
         }
 
         #[test]
@@ -598,6 +619,8 @@ mod native {
                 NativeHost.fetch("https://example.com/d.zst", MAX_DICT),
                 Err(IoError::Other(_))
             ));
+            assert!(!NativeHost.supports_default_dict_fetch());
+            assert!(NativeHost.default_dict_cache_dir().is_none());
         }
 
         #[test]

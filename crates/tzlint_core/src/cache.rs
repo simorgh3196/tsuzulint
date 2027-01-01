@@ -44,9 +44,10 @@ const PARSER_VERSION: &str = "markdown@1.0";
 /// The mdast → index-AST transform and enabled constructs. Bump on any change to the transform,
 /// the `NodeKind` mapping, or `parse_options` (GFM/frontmatter set).
 const AST_TRANSFORM_VERSION: &str = "v1";
-/// Engine traversal/dispatch and the diagnostic sort order. Bump on any change to
-/// `Engine::lint`'s walk or its `(span.start, span.end, rule_id, message)` ordering.
-const ENGINE_BEHAVIOR_VERSION: &str = "v2";
+/// Engine traversal/dispatch, diagnostic filtering behavior (including default-on comment
+/// directives), and diagnostic sort order. Bump on any change to `Engine::lint`'s walk,
+/// post-lint filtering semantics, or `(span.start, span.end, rule_id, message)` ordering.
+const ENGINE_BEHAVIOR_VERSION: &str = "v3";
 /// The frozen `AstCoreV1` ABI tag.
 const ASTCORE_VERSION: &str = "v1";
 
@@ -282,11 +283,19 @@ pub fn config_fingerprint(config: &Config) -> Result<[u8; 32], serde_json::Error
         }
     }
 
+    // Activation mode: `default_rules: false` (opt-in) is non-default, so append a
+    // length-prefixed domain tag only for it. `true` is omitted so a default config keeps the
+    // exact pre-change byte image and cache key.
+    if !config.default_rules {
+        put(&mut hasher, b"default_rules=0");
+    }
+
     // Plugin configuration (path + optional pin). Folded only when non-empty so a plugin-free
-    // config keeps the exact pre-M3g byte image and cache key. Placed after the formats fold
-    // because BLAKE3 commits to the total input length: a trailing optional section cannot be
-    // re-segmented into an identical preimage for a different config shape.
+    // config keeps the exact pre-M3g byte image and cache key. Each optional trailing section is
+    // introduced by its own length-prefixed domain tag so the `default_rules` and `plugins`
+    // sections can never collide by re-segmentation (BLAKE3 commits to the total input length).
     if !config.plugins.is_empty() {
+        put(&mut hasher, b"plugins");
         hasher.update(&(config.plugins.len() as u64).to_le_bytes());
         for plugin in &config.plugins {
             put(&mut hasher, plugin.path.as_bytes());
@@ -299,6 +308,23 @@ pub fn config_fingerprint(config: &Config) -> Result<[u8; 32], serde_json::Error
                     hasher.update(&pin);
                 }
             }
+        }
+    }
+
+    // Diagnostic filter settings: comments toggle, suppressed node kinds, and allowlist entries.
+    // Folded only when non-default so a default config keeps the exact pre-filters byte image.
+    // Like the trailing sections above, the section starts with a distinct length-prefixed domain
+    // tag so it can never collide with `default_rules` or `plugins` by re-segmentation.
+    if !config.filters.is_default() {
+        put(&mut hasher, b"filters:v1");
+        hasher.update(&[u8::from(config.filters.comments)]);
+        hasher.update(&(config.filters.node_types.len() as u64).to_le_bytes());
+        for kind in &config.filters.node_types {
+            hasher.update(&kind.as_u32().to_le_bytes());
+        }
+        hasher.update(&(config.filters.allowlist.len() as u64).to_le_bytes());
+        for entry in &config.filters.allowlist {
+            put(&mut hasher, entry.as_bytes());
         }
     }
     Ok(*hasher.finalize().as_bytes())
@@ -1957,6 +1983,36 @@ mod tests {
     }
 
     #[test]
+    fn default_rules_mode_changes_the_cache_key_with_and_without_plugins() {
+        let default_on = Config::default();
+        let opt_in = cfg(r#"{"default-rules":false}"#);
+        assert_ne!(key_of("x", &default_on), key_of("x", &opt_in));
+        assert_ne!(
+            config_fingerprint(&default_on).unwrap(),
+            config_fingerprint(&opt_in).unwrap()
+        );
+        // Explicit `true` is indistinguishable from the absent default (preserves keys).
+        assert_eq!(
+            key_of("x", &default_on),
+            key_of("x", &cfg(r#"{"default-rules":true}"#))
+        );
+
+        // The same distinction holds when plugins are configured.
+        let plugins_on = cfg(r#"{"plugins":["./a.wasm"]}"#);
+        let plugins_opt_in = cfg(r#"{"default-rules":false,"plugins":["./a.wasm"]}"#);
+        assert_ne!(key_of("x", &plugins_on), key_of("x", &plugins_opt_in));
+        assert_ne!(
+            config_fingerprint(&plugins_on).unwrap(),
+            config_fingerprint(&plugins_opt_in).unwrap()
+        );
+        // The opt-in tag cannot collide with a plugin section (distinct tagged framing).
+        assert_ne!(
+            config_fingerprint(&opt_in).unwrap(),
+            config_fingerprint(&cfg(r#"{"plugins":["./default_rules=0"]}"#)).unwrap()
+        );
+    }
+
+    #[test]
     fn plugin_config_when_present_changes_the_cache_key() {
         let base = Config::default();
         let with_path = cfg(r#"{"plugins":["./a.wasm"]}"#);
@@ -1996,5 +2052,140 @@ mod tests {
         ));
         // Reject-before-write: nothing was persisted.
         assert!(!host.exists(path));
+    }
+}
+
+#[cfg(test)]
+mod filters_cache_tests {
+    use super::*;
+    use tzlint_ast::NodeKind;
+
+    fn cfg(json: &str) -> Config {
+        Config::parse(json, crate::config::ConfigFormat::Json).unwrap()
+    }
+
+    fn key_of(config: &Config) -> CacheKey {
+        document_cache_key(&CacheKeyInput {
+            content: "x",
+            processor: "md",
+            config,
+            rule_versions: &[],
+            morphology_fingerprint: &[],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn default_filters_fingerprint_matches_explicit_default_filters() {
+        assert_eq!(
+            config_fingerprint(&Config::default()).unwrap(),
+            config_fingerprint(&cfg(
+                r#"{"filters":{"comments":true,"node-types":[],"allowlist":[]}}"#
+            ))
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn changing_comments_node_types_or_allowlist_changes_the_cache_key() {
+        let base = Config::default();
+        let comments_off = cfg(r#"{"filters":{"comments":false}}"#);
+        let node_types = cfg(r#"{"filters":{"node-types":["blockquote"]}}"#);
+        let allowlist = cfg(r#"{"filters":{"allowlist":["foo"]}}"#);
+        assert_ne!(key_of(&base), key_of(&comments_off));
+        assert_ne!(key_of(&base), key_of(&node_types));
+        assert_ne!(key_of(&base), key_of(&allowlist));
+        assert_ne!(key_of(&comments_off), key_of(&node_types));
+        assert_ne!(key_of(&node_types), key_of(&allowlist));
+    }
+
+    #[test]
+    fn filters_section_does_not_collide_with_default_rules_or_plugins() {
+        let default_rules_off = cfg(r#"{"default-rules":false}"#);
+        let filters_comments_off = cfg(r#"{"filters":{"comments":false}}"#);
+        let allowlist = cfg(r#"{"filters":{"allowlist":["default_rules=0"]}}"#);
+        assert_ne!(key_of(&default_rules_off), key_of(&filters_comments_off));
+        assert_ne!(key_of(&default_rules_off), key_of(&allowlist));
+        assert_ne!(key_of(&filters_comments_off), key_of(&allowlist));
+
+        let plugin = cfg(r#"{"plugins":["a.wasm"]}"#);
+        let mut filtered = Config {
+            filters: crate::FilterConfig {
+                comments: true,
+                node_types: vec![NodeKind::BLOCKQUOTE],
+                allowlist: vec!["a.wasm".to_string()],
+            },
+            ..Default::default()
+        };
+        assert_ne!(key_of(&plugin), key_of(&filtered));
+        filtered.filters.comments = false;
+        assert_ne!(key_of(&plugin), key_of(&filtered));
+    }
+
+    #[test]
+    fn filter_fingerprint_is_sensitive_to_order_and_each_field() {
+        let a = Config {
+            filters: crate::FilterConfig {
+                comments: true,
+                node_types: vec![NodeKind::BLOCKQUOTE, NodeKind::CODE],
+                allowlist: vec!["a".into(), "b".into()],
+            },
+            ..Default::default()
+        };
+        let b = Config {
+            filters: crate::FilterConfig {
+                comments: true,
+                node_types: vec![NodeKind::CODE, NodeKind::BLOCKQUOTE],
+                allowlist: vec!["a".into(), "b".into()],
+            },
+            ..Default::default()
+        };
+        assert_ne!(key_of(&a), key_of(&b));
+        let c = Config {
+            filters: crate::FilterConfig {
+                comments: true,
+                node_types: vec![NodeKind::BLOCKQUOTE, NodeKind::CODE],
+                allowlist: vec!["a".into(), "c".into()],
+            },
+            ..Default::default()
+        };
+        assert_ne!(key_of(&a), key_of(&c));
+    }
+
+    #[test]
+    fn engine_behavior_version_invalidates_pre_filter_v2_cache_entries() {
+        assert_eq!(ENGINE_BEHAVIOR_VERSION, "v3");
+        // Verify the cache key embeds ENGINE_BEHAVIOR_VERSION ("v3") rather than the pre-filter
+        // "v2", so persisted v2 entries from before default-on comment filtering cannot be reused.
+        let content = "<!-- textlint-disable -->\nTODO\n";
+        let config = Config::default();
+        let current_key = document_cache_key(&CacheKeyInput {
+            content,
+            processor: "md",
+            config: &config,
+            rule_versions: &[],
+            morphology_fingerprint: &[],
+        })
+        .unwrap();
+
+        let mut legacy_hasher = Hasher::new_derive_key(KEY_CONTEXT);
+        legacy_hasher.update(&KEY_SCHEMA_VERSION.to_le_bytes());
+        put(
+            &mut legacy_hasher,
+            blake3::hash(content.as_bytes()).as_bytes(),
+        );
+        put(&mut legacy_hasher, b"md");
+        put(&mut legacy_hasher, &config_fingerprint(&config).unwrap());
+        let legacy_blob = format!(
+            "parser={PARSER_VERSION};transform={AST_TRANSFORM_VERSION};\
+             engine=v2;astcore={ASTCORE_VERSION}"
+        );
+        put(&mut legacy_hasher, legacy_blob.as_bytes());
+        legacy_hasher.update(&0u64.to_le_bytes());
+        legacy_hasher.update(&[0u8]);
+        put(&mut legacy_hasher, &[]);
+        let legacy_key = CacheKey(*legacy_hasher.finalize().as_bytes());
+
+        assert_ne!(current_key, legacy_key);
     }
 }

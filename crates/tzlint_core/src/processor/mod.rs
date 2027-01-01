@@ -8,8 +8,10 @@ use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span};
 use tzlint_pdk::{Diagnostic, Rule, RuleMeta};
 
 use crate::ParseError;
+use crate::config::FilterConfig;
 use crate::coords::FileOffset;
 use crate::engine::{EnginePlan, EngineScratch};
+use crate::filter::CompiledFilterConfig;
 use crate::plugin::PluginRule;
 
 /// A format-specific parser. Adding a new format = implement this trait and register it in
@@ -143,6 +145,11 @@ pub struct RegionRules {
     columns: Vec<ColumnRuleSet>,
     /// Plugins dispatched once per linted AST (document or cell) alongside the native rules.
     plugins: Vec<Arc<dyn PluginRule>>,
+    /// Precompiled diagnostic filters applied by the single dispatch after native + plugin rules
+    /// run, reused across every document and CSV/TSV cell.
+    filters: CompiledFilterConfig,
+    /// Rule-id canonicalizer used by comment directives (e.g. `MD001` → `heading-increment`).
+    rule_id_resolver: crate::filter::RuleIdResolver,
 }
 
 /// One column's rule set plus the index/name it matches against a [`RegionTag`].
@@ -165,7 +172,38 @@ impl RegionRules {
             base,
             columns: Vec::new(),
             plugins: Vec::new(),
+            filters: CompiledFilterConfig::new(&FilterConfig::default()),
+            rule_id_resolver: crate::filter::identity_rule_id,
         }
+    }
+
+    /// Attach diagnostic filtering to every region (builder style).
+    ///
+    /// The allowlist matchers are compiled once here and reused across every document/cell linted
+    /// with this rule set.
+    #[must_use]
+    pub fn with_filters(mut self, filters: FilterConfig) -> Self {
+        self.filters = CompiledFilterConfig::new(&filters);
+        self
+    }
+
+    /// Attach a rule-id alias resolver for comment directives (builder style).
+    #[must_use]
+    pub fn with_rule_id_resolver(mut self, resolver: crate::filter::RuleIdResolver) -> Self {
+        self.rule_id_resolver = resolver;
+        self
+    }
+
+    /// The diagnostic filters applied by this rule set.
+    #[must_use]
+    pub fn filters(&self) -> &FilterConfig {
+        self.filters.config()
+    }
+
+    /// The rule-id alias resolver applied by comment directives.
+    #[must_use]
+    pub fn rule_id_resolver(&self) -> crate::filter::RuleIdResolver {
+        self.rule_id_resolver
     }
 
     /// Attach a set of plugins to run with every region (builder style).
@@ -405,6 +443,10 @@ pub fn lint_document(
     }
     let processor = registry.for_ext(ext);
     let parsed = processor.parse(source, processor_cfg)?;
+    let filter_ctx = FilterContext {
+        compiled: &rules.filters,
+        resolve_rule_id: rules.rule_id_resolver(),
+    };
     let mut diagnostics = Vec::new();
     match parsed {
         Parsed::Ast(ast) => {
@@ -419,6 +461,7 @@ pub fn lint_document(
                 &plan,
                 region_plugins,
                 morphology,
+                filter_ctx,
                 &mut scratch,
                 &mut diagnostics,
             )?;
@@ -453,6 +496,7 @@ pub fn lint_document(
                         &plan,
                         region_plugins,
                         morphology,
+                        filter_ctx,
                         &mut scratch,
                         &mut diagnostics,
                     )?;
@@ -483,11 +527,18 @@ pub fn lint_document(
 /// For a region produced by a delimited processor, each cell is an *independent mini-document* with
 /// its own text spine and absolute spans, so it is tokenized independently here (correct per-cell);
 /// reconciling that with the whole-`RegionRules` cache fingerprint is deferred (see design §16).
+#[derive(Clone, Copy)]
+struct FilterContext<'a> {
+    compiled: &'a CompiledFilterConfig,
+    resolve_rule_id: crate::filter::RuleIdResolver,
+}
+
 fn lint_ast_into(
     ast: &Ast,
     plan: &EnginePlan<'_>,
     plugins: &[Arc<dyn PluginRule>],
     morphology: Option<&crate::MorphologyRegistry>,
+    filter_ctx: FilterContext<'_>,
     scratch: &mut EngineScratch,
     out: &mut Vec<Diagnostic>,
 ) -> Result<(), ParseError> {
@@ -534,6 +585,9 @@ fn lint_ast_into(
         ),
         None => None,
     };
+    // Track diagnostics added by this AST so filtering applies exactly to them, before the caller
+    // rebases spans into original-source coordinates.
+    let before = out.len();
     plan.lint_into(archived, morphology_table, scratch, out);
     // Hand each plugin the already-archived AST (and optional morphology archive) once for this
     // document/cell — zero re-serialization. A plugin pack whose rules all require morphology is
@@ -562,6 +616,14 @@ fn lint_ast_into(
             })?;
         out.extend(diagnostics);
     }
+    let mut added = out.split_off(before);
+    crate::filter::apply_compiled_filters_with_resolver(
+        archived,
+        filter_ctx.compiled,
+        filter_ctx.resolve_rule_id,
+        &mut added,
+    );
+    out.extend(added);
     Ok(())
 }
 
@@ -1958,5 +2020,157 @@ foo,foo
         };
         assert_eq!(rr.plugins_for_tag(&inherit_tag).len(), 1);
         assert_eq!(rr.plugins_for_tag(&disabled_tag).len(), 0);
+    }
+
+    struct RewriteBad {
+        meta: RuleMeta,
+    }
+
+    impl RewriteBad {
+        fn new() -> Self {
+            RewriteBad {
+                meta: RuleMeta::new("rewrite-bad", Severity::Warning, vec![NodeKind::TEXT]),
+            }
+        }
+    }
+
+    impl Rule for RewriteBad {
+        fn meta(&self) -> &RuleMeta {
+            &self.meta
+        }
+
+        fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
+            if node.text() == "BAD" {
+                cx.report_with_fixes(
+                    node.span(),
+                    "bad",
+                    [tzlint_pdk::Fix::replace(node.span(), "ok")],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lint_document_applies_comments_node_types_and_allowlist_filters() {
+        let reg = Registry::with_builtins();
+        let pcfg = ProcessorConfig::default();
+
+        // Comment filter suppresses a native diagnostic.
+        let rr = RegionRules::base_only(vec![Box::new(FlagText::new())]);
+        let source = "<!-- tzlint-disable -->\nfoo\n";
+        let filtered = lint_document(Some("md"), source, &reg, &pcfg, &rr, None).unwrap();
+        assert!(
+            filtered.is_empty(),
+            "comment disable should filter: {filtered:?}"
+        );
+        let rr_unfiltered = rr.with_filters(crate::FilterConfig {
+            comments: false,
+            ..crate::FilterConfig::default()
+        });
+        let unfiltered =
+            lint_document(Some("md"), source, &reg, &pcfg, &rr_unfiltered, None).unwrap();
+        assert_eq!(unfiltered.len(), 1);
+
+        // Node-type filter suppresses a diagnostic inside a blockquote.
+        let rr = RegionRules::base_only(vec![Box::new(FlagText::new())]).with_filters(
+            crate::FilterConfig {
+                node_types: vec![NodeKind::BLOCKQUOTE],
+                ..crate::FilterConfig::default()
+            },
+        );
+        assert!(
+            lint_document(Some("md"), "> quoted\n", &reg, &pcfg, &rr, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Allowlist regex suppresses a diagnostic overlapping a match.
+        let rr = RegionRules::base_only(vec![Box::new(FlagText::new())]).with_filters(
+            crate::FilterConfig {
+                allowlist: vec!["/^foo/".to_string()],
+                ..crate::FilterConfig::default()
+            },
+        );
+        assert!(
+            lint_document(Some("md"), "foo\n", &reg, &pcfg, &rr, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn lint_document_filters_plugin_diagnostics_too() {
+        let source = "<!-- tzlint-disable acme/mock -->\nhello\n";
+        let start = source.find("hello").expect("needle") as u32;
+        let plugin = MockPlugin {
+            metas: vec![RuleMeta::new(
+                "acme/mock",
+                Severity::Warning,
+                vec![NodeKind::TEXT],
+            )],
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            saw_morphology: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fingerprint: Vec::new(),
+            diagnostics: vec![Diagnostic::new(
+                "acme/mock",
+                Severity::Warning,
+                Span::new(start, start + 5),
+                "plugin",
+            )],
+            error: None,
+        };
+        let rr = RegionRules::base_only(vec![]).with_plugins(vec![Arc::new(plugin)]);
+        let diags = lint_document(
+            Some("md"),
+            source,
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            None,
+        )
+        .unwrap();
+        assert!(
+            diags.is_empty(),
+            "plugin diagnostic should be filtered: {diags:?}"
+        );
+        let rr_unfiltered = rr.with_filters(crate::FilterConfig {
+            comments: false,
+            ..crate::FilterConfig::default()
+        });
+        let kept = lint_document(
+            Some("md"),
+            source,
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr_unfiltered,
+            None,
+        )
+        .unwrap();
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn try_fix_does_not_modify_filtered_spans() {
+        // The comment's disable-next-line suppresses the first BAD; allowlist suppresses SKIP.
+        let source = "<!-- tzlint-disable-next-line rewrite-bad -->\nBAD\n\nSKIP\n\nBAD\n";
+        let rr = RegionRules::base_only(vec![Box::new(RewriteBad::new())]).with_filters(
+            crate::FilterConfig {
+                allowlist: vec!["SKIP".to_string()],
+                ..crate::FilterConfig::default()
+            },
+        );
+        let fixed = crate::try_fix(
+            Some("md"),
+            source,
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fixed,
+            "<!-- tzlint-disable-next-line rewrite-bad -->\nBAD\n\nSKIP\n\nok\n"
+        );
     }
 }

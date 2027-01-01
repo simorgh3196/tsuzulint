@@ -12,9 +12,13 @@ use std::fmt;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
+use tzlint_ast::NodeKind;
 use tzlint_pdk::{RuleId, Severity};
 
-use super::{Config, ConfigError, DictSource, MorphologyConfig, PluginConfig};
+use super::{
+    Config, ConfigError, DictSource, FilterConfig, MorphologyConfig, MorphologySetting,
+    PluginConfig,
+};
 
 /// The on-disk config shape. Kebab-case keys, no unknown keys.
 #[derive(Debug, Deserialize)]
@@ -24,6 +28,10 @@ pub(super) struct RawConfig {
     language: Option<String>,
     #[serde(default)]
     message_language: Option<String>,
+    /// Whether built-in default-on rules run automatically. Absent/`true` keeps the opt-out
+    /// model; `false` selects opt-in mode (only rules enabled via `extends` or `rules` run).
+    #[serde(default = "default_rules_enabled")]
+    default_rules: bool,
     #[serde(default)]
     rules: BTreeMap<String, RuleSetting>,
     /// Preset(s) to extend: a base rule layer this file's own `rules` override. A bare string
@@ -38,18 +46,183 @@ pub(super) struct RawConfig {
     /// under `header: false` is rejected in [`into_config`](RawConfig::into_config).
     #[serde(default)]
     formats: std::collections::BTreeMap<String, RawFormat>,
-    /// Optional morphology-dictionary source for morphology-dependent rules (e.g.
-    /// `no-doubled-joshi`). Absent (the default) means no tokenizer is wired and those rules stay
-    /// inert. Resolved + validated into [`Config::morphology`](super::Config::morphology).
+    /// Morphology-dictionary setting: absent/`null` means auto, `false` disables, and an object
+    /// `{ path | url, pin, lang? }` configures a custom dictionary. `true` is rejected as ambiguous.
+    /// Resolved + validated into [`Config::morphology`](super::Config::morphology).
     #[serde(default)]
-    morphology: Option<RawMorphology>,
+    morphology: RawMorphologySetting,
     /// Configured WebAssembly lint plugins. Each entry is either a bare path string or an object
     /// `{ path, pin? }`. Resolved + validated into [`Config::plugins`](super::Config::plugins).
     #[serde(default)]
     plugins: Vec<RawPlugin>,
+    /// Diagnostic filtering settings. Absent (the default) enables comment directives with no
+    /// node-type or allowlist suppression. Resolved + validated into
+    /// [`Config::filters`](super::Config::filters).
+    #[serde(default)]
+    filters: RawFilters,
 }
 
-/// The on-disk shape of the `morphology` section. Exactly one of `path`/`url` must be set, and
+/// The on-disk shape of the `filters` section.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawFilters {
+    /// Whether inline HTML comment directives suppress diagnostics. Defaults to `true`.
+    #[serde(default = "default_comments_filter")]
+    comments: bool,
+    /// AST node kinds (canonical kebab-case or common textlint PascalCase aliases) whose spans
+    /// suppress diagnostics.
+    #[serde(default)]
+    node_types: Vec<String>,
+    /// Literal strings or `/source/flags` regexes whose matched spans suppress diagnostics.
+    #[serde(default)]
+    allowlist: Vec<String>,
+}
+
+impl Default for RawFilters {
+    fn default() -> Self {
+        Self {
+            comments: true,
+            node_types: Vec::new(),
+            allowlist: Vec::new(),
+        }
+    }
+}
+
+fn default_comments_filter() -> bool {
+    true
+}
+
+fn default_rules_enabled() -> bool {
+    true
+}
+
+impl RawFilters {
+    /// Resolve and validate the raw filter settings into a [`FilterConfig`].
+    fn resolve(self) -> Result<FilterConfig, ConfigError> {
+        let node_types = self
+            .node_types
+            .iter()
+            .map(|name| {
+                resolve_filter_node_type(name)
+                    .ok_or_else(|| ConfigError::UnknownFilterNodeType(name.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(FilterConfig {
+            comments: self.comments,
+            node_types,
+            allowlist: self.allowlist,
+        })
+    }
+}
+
+/// Resolve one `filters.node-types` spelling to its frozen AST node kind.
+///
+/// Accepts the canonical kebab-case names plus the standard textlint PascalCase aliases listed in
+/// the published schema. An unrecognized spelling is rejected at config parse time.
+fn resolve_filter_node_type(name: &str) -> Option<NodeKind> {
+    Some(match name {
+        "blockquote" | "BlockQuote" => NodeKind::BLOCKQUOTE,
+        "code" | "code-block" | "CodeBlock" => NodeKind::CODE,
+        "inline-code" | "Code" => NodeKind::INLINE_CODE,
+        "link" | "Link" => NodeKind::LINK,
+        "link-reference" => NodeKind::LINK_REFERENCE,
+        "heading" | "Header" => NodeKind::HEADING,
+        "html" | "Html" => NodeKind::HTML,
+        "table" => NodeKind::TABLE,
+        "emphasis" | "Emphasis" => NodeKind::EMPHASIS,
+        "strong" | "Strong" => NodeKind::STRONG,
+        "list" | "List" => NodeKind::LIST,
+        "list-item" | "ListItem" => NodeKind::LIST_ITEM,
+        "image" | "Image" => NodeKind::IMAGE,
+        "yaml" => NodeKind::YAML,
+        "toml" => NodeKind::TOML,
+        "math" => NodeKind::MATH,
+        "inline-math" => NodeKind::INLINE_MATH,
+        "footnote-definition" => NodeKind::FOOTNOTE_DEFINITION,
+        "delete" => NodeKind::DELETE,
+        _ => return None,
+    })
+}
+
+/// The on-disk spelling of the `morphology` value: absent/`null` ⇒ auto, `false` ⇒ disabled, or an
+/// object with a custom dictionary source. `true` is rejected as ambiguous (no boolean `true`
+/// spelling).
+#[derive(Debug, Default)]
+enum RawMorphologySetting {
+    #[default]
+    Auto,
+    Disabled,
+    Custom(RawMorphology),
+}
+
+impl<'de> Deserialize<'de> for RawMorphologySetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RawMorphologySettingVisitor;
+
+        impl<'de> Visitor<'de> for RawMorphologySettingVisitor {
+            type Value = RawMorphologySetting;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`false`, `null`, or a `{ path | url, pin, lang? }` object")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawMorphologySetting::Auto)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(RawMorphologySetting::Auto)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                Deserialize::deserialize(deserializer)
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if value {
+                    Err(de::Error::invalid_value(
+                        de::Unexpected::Bool(true),
+                        &"`false`, `null`, or a morphology object",
+                    ))
+                } else {
+                    Ok(RawMorphologySetting::Disabled)
+                }
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let raw = RawMorphology::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(RawMorphologySetting::Custom(raw))
+            }
+        }
+
+        deserializer.deserialize_any(RawMorphologySettingVisitor)
+    }
+}
+
+impl RawMorphologySetting {
+    /// Resolve the raw setting into the typed [`MorphologySetting`].
+    fn resolve(self) -> Result<MorphologySetting, ConfigError> {
+        match self {
+            RawMorphologySetting::Auto => Ok(MorphologySetting::Auto),
+            RawMorphologySetting::Disabled => Ok(MorphologySetting::Disabled),
+            RawMorphologySetting::Custom(raw) => Ok(MorphologySetting::Custom(raw.resolve()?)),
+        }
+    }
+}
+
+/// The on-disk shape of a custom `morphology` object. Exactly one of `path`/`url` must be set, and
 /// `pin` is the 64-hex BLAKE3 over the COMPRESSED container; both are validated in
 /// [`resolve`](RawMorphology::resolve).
 #[derive(Debug, Deserialize)]
@@ -211,11 +384,14 @@ impl RawConfig {
             .into_iter()
             .map(RawPlugin::resolve)
             .collect::<Result<Vec<_>, _>>()?;
+        let filters = self.filters.resolve()?;
         let user = Config {
             language: self.language,
             message_language: self.message_language,
+            default_rules: self.default_rules,
             rules,
             plugins,
+            filters,
             ..Default::default()
         };
 
@@ -294,9 +470,9 @@ impl RawConfig {
             .fold(user, |acc, preset| super::resolve(Some(preset), acc));
         // Attach the resolved formats to the FINAL folded config (formats are not preset-layered).
         result.formats = formats;
-        // Likewise the morphology source: it is this file's own setting (presets never supply one),
+        // Likewise the morphology setting: it is this file's own setting (presets never supply one),
         // validated here (exactly one source, a well-formed pin, a supported language).
-        result.morphology = self.morphology.map(RawMorphology::resolve).transpose()?;
+        result.morphology = self.morphology.resolve()?;
         Ok(result)
     }
 }
@@ -585,12 +761,14 @@ mod tests {
 
     #[test]
     fn morphology_parses_a_local_path_and_decodes_the_pin() {
-        let m = morphology(&format!(
+        let config = morphology(&format!(
             r#"{{ "morphology": {{ "path": "dict/ja.dict.zst", "pin": "{PIN}" }} }}"#
         ))
-        .unwrap()
-        .morphology
-        .expect("morphology present");
+        .unwrap();
+        let m = config
+            .morphology
+            .custom()
+            .expect("custom morphology present");
         assert_eq!(m.source, DictSource::Path("dict/ja.dict.zst".to_string()));
         assert_eq!(m.lang, "ja"); // defaults to ja
         assert_eq!(m.pin[0], 0x01);
@@ -599,12 +777,14 @@ mod tests {
 
     #[test]
     fn morphology_parses_a_url_source() {
-        let m = morphology(&format!(
+        let config = morphology(&format!(
             r#"{{ "morphology": {{ "url": "https://example.com/ja.dict.zst", "pin": "{PIN}", "lang": "ja" }} }}"#
         ))
-        .unwrap()
-        .morphology
-        .expect("morphology present");
+        .unwrap();
+        let m = config
+            .morphology
+            .custom()
+            .expect("custom morphology present");
         assert_eq!(
             m.source,
             DictSource::Url("https://example.com/ja.dict.zst".to_string())
@@ -653,15 +833,46 @@ mod tests {
     }
 
     #[test]
-    fn config_without_morphology_resolves_to_none() {
-        // The load-bearing invariant: no `morphology` key ⇒ `None` ⇒ an empty registry ⇒ a
-        // byte-identical pre-morphology cache key.
-        assert!(
-            morphology(r#"{ "rules": {} }"#)
+    fn config_without_morphology_resolves_to_auto() {
+        // Absent `morphology` selects the automatic default-dictionary mode.
+        let config = morphology(r#"{ "rules": {} }"#).unwrap();
+        assert_eq!(config.morphology, MorphologySetting::Auto);
+        assert!(!config.morphology.is_disabled());
+        assert!(config.morphology.custom().is_none());
+    }
+
+    #[test]
+    fn morphology_null_is_auto_and_false_is_disabled() {
+        let null = morphology(r#"{ "morphology": null }"#).unwrap();
+        assert_eq!(null.morphology, MorphologySetting::Auto);
+        assert!(null.morphology.custom().is_none());
+
+        let disabled = morphology(r#"{ "morphology": false }"#).unwrap();
+        assert_eq!(disabled.morphology, MorphologySetting::Disabled);
+        assert!(disabled.morphology.is_disabled());
+        assert!(disabled.morphology.custom().is_none());
+
+        // YAML null / false behave identically to JSON.
+        assert_eq!(
+            crate::Config::parse("morphology: null\n", crate::ConfigFormat::Yaml)
                 .unwrap()
-                .morphology
-                .is_none()
+                .morphology,
+            MorphologySetting::Auto
         );
+        assert_eq!(
+            crate::Config::parse("morphology: false\n", crate::ConfigFormat::Yaml)
+                .unwrap()
+                .morphology,
+            MorphologySetting::Disabled
+        );
+    }
+
+    #[test]
+    fn morphology_true_is_rejected_by_both_json_and_yaml() {
+        let json = crate::Config::parse(r#"{ "morphology": true }"#, crate::ConfigFormat::Json);
+        assert!(matches!(json, Err(ConfigError::Parse { .. })), "{json:?}");
+        let yaml = crate::Config::parse("morphology: true\n", crate::ConfigFormat::Yaml);
+        assert!(matches!(yaml, Err(ConfigError::Parse { .. })), "{yaml:?}");
     }
 
     #[test]
@@ -928,5 +1139,118 @@ mod formats_parsing {
         )
         .unwrap();
         assert_eq!(c.formats.get("csv").unwrap().delimiter, Some(';'));
+    }
+}
+
+#[cfg(test)]
+mod filters_parsing {
+    use crate::config::{Config, ConfigError, ConfigFormat, FilterConfig};
+    use tzlint_ast::NodeKind;
+
+    fn parse(json: &str) -> Result<Config, ConfigError> {
+        Config::parse(json, ConfigFormat::Json)
+    }
+
+    #[test]
+    fn filters_default_to_comments_on_and_empty_lists() {
+        let config = parse("{}").unwrap();
+        assert_eq!(config.filters, FilterConfig::default());
+        assert!(config.filters.comments);
+        assert!(config.filters.node_types.is_empty());
+        assert!(config.filters.allowlist.is_empty());
+        assert!(config.filters.is_default());
+
+        let explicit = parse(r#"{"filters":{}}"#).unwrap();
+        assert_eq!(explicit.filters, FilterConfig::default());
+        assert_eq!(config, explicit);
+    }
+
+    #[test]
+    fn parses_all_filter_sections_and_aliases() {
+        let config = parse(
+            r#"{
+                "filters": {
+                    "comments": false,
+                    "node-types": ["blockquote", "BlockQuote", "code", "code-block", "CodeBlock", "inline-code", "Code", "link", "Link", "link-reference", "heading", "Header", "html", "Html", "table", "emphasis", "Emphasis", "strong", "Strong", "list", "List", "list-item", "ListItem", "image", "Image", "yaml", "toml", "math", "inline-math", "footnote-definition", "delete"],
+                    "allowlist": ["固有表現", "/https?:\\/\\/\\S+/"]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(!config.filters.comments);
+        assert!(!config.filters.is_default());
+        assert_eq!(
+            config.filters.node_types,
+            vec![
+                NodeKind::BLOCKQUOTE,
+                NodeKind::BLOCKQUOTE,
+                NodeKind::CODE,
+                NodeKind::CODE,
+                NodeKind::CODE,
+                NodeKind::INLINE_CODE,
+                NodeKind::INLINE_CODE,
+                NodeKind::LINK,
+                NodeKind::LINK,
+                NodeKind::LINK_REFERENCE,
+                NodeKind::HEADING,
+                NodeKind::HEADING,
+                NodeKind::HTML,
+                NodeKind::HTML,
+                NodeKind::TABLE,
+                NodeKind::EMPHASIS,
+                NodeKind::EMPHASIS,
+                NodeKind::STRONG,
+                NodeKind::STRONG,
+                NodeKind::LIST,
+                NodeKind::LIST,
+                NodeKind::LIST_ITEM,
+                NodeKind::LIST_ITEM,
+                NodeKind::IMAGE,
+                NodeKind::IMAGE,
+                NodeKind::YAML,
+                NodeKind::TOML,
+                NodeKind::MATH,
+                NodeKind::INLINE_MATH,
+                NodeKind::FOOTNOTE_DEFINITION,
+                NodeKind::DELETE,
+            ]
+        );
+        assert_eq!(config.filters.allowlist.len(), 2);
+    }
+
+    #[test]
+    fn unknown_filter_node_type_is_rejected() {
+        let err = parse(r#"{"filters":{"node-types":["bogus"]}}"#).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::UnknownFilterNodeType(ref name) if name == "bogus"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("bogus"));
+    }
+
+    #[test]
+    fn filters_reject_unknown_keys_and_wrong_types() {
+        for json in [
+            r#"{"filters":{"comment":true}}"#,
+            r#"{"filters":{"comments":"true"}}"#,
+            r#"{"filters":{"comments":null}}"#,
+            r#"{"filters":{"node-types":"blockquote"}}"#,
+            r#"{"filters":{"node-types":[5]}}"#,
+            r#"{"filters":{"allowlist":[5]}}"#,
+            r#"{"filters":5}"#,
+        ] {
+            assert!(parse(json).is_err(), "{json} should be rejected");
+        }
+    }
+
+    #[test]
+    fn filters_are_preserved_when_resolving_a_preset() {
+        let user = parse(
+            r#"{"extends":"ja-basic","filters":{"comments":false,"node-types":["link"],"allowlist":["foo"]}}"#,
+        )
+        .unwrap();
+        assert!(!user.filters.comments);
+        assert_eq!(user.filters.node_types, vec![NodeKind::LINK]);
+        assert_eq!(user.filters.allowlist, vec!["foo"]);
     }
 }

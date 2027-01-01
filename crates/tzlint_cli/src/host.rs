@@ -8,10 +8,13 @@
 //! stay wasm-clean.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tzlint_core::io::{DirEntry, Host, IoError, NativeHost};
+
+/// Maximum number of redirect hops `CliHost::fetch` will follow before erroring out.
+const MAX_REDIRECTS: usize = 5;
 use ureq::config::Config as UreqConfig;
 use ureq::http::Uri;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
@@ -55,6 +58,52 @@ impl CliHost {
     }
 }
 
+/// Resolve the user-level shared dictionary cache directory from the environment.
+///
+/// Priority: explicit `TZLINT_DICT_CACHE_DIR` (when non-empty) → `XDG_CACHE_HOME/tzlint/dict` →
+/// `HOME/.cache/tzlint/dict` (Unix) or `LOCALAPPDATA%/tzlint/dict` (Windows) → `None` (caller
+/// falls back to `<cwd>/.tzlint/dict`).
+fn default_dict_cache_dir_from_env() -> Option<PathBuf> {
+    let non_empty = |value: Option<std::ffi::OsString>| {
+        value
+            .filter(|v| !v.as_os_str().is_empty())
+            .map(PathBuf::from)
+    };
+    cache_dir_from_paths(
+        non_empty(std::env::var_os("TZLINT_DICT_CACHE_DIR")).as_deref(),
+        non_empty(std::env::var_os("XDG_CACHE_HOME")).as_deref(),
+        non_empty(std::env::var_os("HOME")).as_deref(),
+        non_empty(std::env::var_os("LOCALAPPDATA")).as_deref(),
+    )
+}
+
+/// Pure path-priority resolver split from the environment lookup so its precedence is unit-testable
+/// without mutating process-global environment variables.
+#[cfg_attr(not(test), allow(dead_code))]
+fn cache_dir_from_paths(
+    explicit: Option<&Path>,
+    xdg_cache_home: Option<&Path>,
+    home: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return Some(dir.to_path_buf());
+    }
+    if let Some(xdg) = xdg_cache_home {
+        return Some(xdg.join("tzlint").join("dict"));
+    }
+    #[cfg(windows)]
+    if let Some(local) = local_app_data {
+        return Some(local.join("tzlint").join("dict"));
+    }
+    #[cfg(unix)]
+    if let Some(home) = home {
+        return Some(home.join(".cache").join("tzlint").join("dict"));
+    }
+    let _ = (home, local_app_data);
+    None
+}
+
 impl Host for CliHost {
     fn read_to_string(&self, path: &Path, limit: usize) -> Result<String, IoError> {
         self.fs.read_to_string(path, limit)
@@ -80,14 +129,23 @@ impl Host for CliHost {
         self.fs.create_dir_all(dir)
     }
 
+    fn supports_default_dict_fetch(&self) -> bool {
+        true
+    }
+
+    fn default_dict_cache_dir(&self) -> Option<PathBuf> {
+        default_dict_cache_dir_from_env()
+    }
+
     /// Fetch `url` over HTTPS, capping the response at `limit` bytes.
     ///
     /// `url` is expected to have already passed `tzlint_core::net::validate_dictionary_url`. The
     /// client adds defense in depth on top of that guard:
     /// - **`https_only`** — the client itself refuses any non-`https` request.
-    /// - **`max_redirects(0)`** — redirects are *not* followed. A redirect target is not re-checked
-    ///   by the SSRF guard, so following a `3xx` to an internal address would bypass it; operators
-    ///   pin the final URL instead.
+    /// - **`max_redirects(0)`** — ureq never follows redirects itself; `fetch_with_redirects`
+    ///   handles each `301`/`302`/`303`/`307`/`308` manually up to [`MAX_REDIRECTS`] hops, resolving
+    ///   relative `Location` values against the current URL, re-running the SSRF URL guard on every
+    ///   target, and re-dialing through [`SafeResolver`] so DNS rebinding is checked on every hop.
     /// - **per-phase timeouts** — DNS resolve, TCP+TLS connect, response-header receipt, and body
     ///   receipt are each bounded, so a server that stalls at *any* phase (including one that
     ///   accepts the connection but never sends headers) cannot hang provisioning.
@@ -104,6 +162,7 @@ impl Host for CliHost {
         let config = ureq::Agent::config_builder()
             .https_only(true)
             .max_redirects(0)
+            .http_status_as_error(false)
             .timeout_resolve(Some(Duration::from_secs(30)))
             .timeout_connect(Some(Duration::from_secs(30)))
             // `timeout_recv_body` only bounds the *body* phase; header receipt needs its own bound
@@ -112,14 +171,90 @@ impl Host for CliHost {
             .timeout_recv_body(Some(Duration::from_secs(300)))
             .build();
         let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), SafeResolver);
-        let mut response = agent
-            .get(url)
-            .call()
-            .map_err(|e| IoError::Other(format!("dictionary fetch failed: {e}")))?;
-        // `as_reader()` is itself unbounded; the size cap lives in `read_to_limit` so it is
-        // unit-testable without a network.
-        read_to_limit(response.body_mut().as_reader(), limit)
+        fetch_with_redirects(url, |target| {
+            let mut response = agent
+                .get(target)
+                .call()
+                .map_err(|e| IoError::Other(format!("dictionary fetch failed: {e}")))?;
+            let status = response.status().as_u16();
+            match status {
+                301 | 302 | 303 | 307 | 308 => {
+                    let location = response
+                        .headers()
+                        .get(ureq::http::header::LOCATION)
+                        .ok_or_else(|| {
+                            IoError::Other(format!(
+                                "dictionary fetch redirect {status} is missing a Location header"
+                            ))
+                        })?
+                        .to_str()
+                        .map_err(|_| {
+                            IoError::Other(
+                                "dictionary fetch redirect Location is not valid ASCII".to_string(),
+                            )
+                        })?
+                        .to_string();
+                    Ok(FetchStep::Redirect(location))
+                }
+                200..=299 => Ok(FetchStep::Done(read_to_limit(
+                    response.body_mut().as_reader(),
+                    limit,
+                )?)),
+                _ => Err(IoError::Other(format!(
+                    "dictionary fetch failed with HTTP status {status}"
+                ))),
+            }
+        })
     }
+}
+
+/// One step of the manual redirect loop: either a completed body or a redirect `Location` value.
+enum FetchStep {
+    Done(Vec<u8>),
+    Redirect(String),
+}
+
+/// Resolve a redirect `Location` against `current_url` and re-validate the resulting target with
+/// the SSRF URL guard. Relative references are resolved via `url::Url::join`; a scheme downgrade
+/// (`https` → `http`) or any target the guard blocks is rejected.
+fn resolve_redirect_target(current_url: &str, location: &str) -> Result<String, IoError> {
+    let base = tzlint_core::net::validate_dictionary_url(current_url)
+        .map_err(|e| IoError::Other(format!("dictionary URL rejected: {e}")))?;
+    let joined = base
+        .join(location)
+        .map_err(|e| IoError::Other(format!("invalid redirect Location `{location}`: {e}")))?;
+    let validated = tzlint_core::net::validate_dictionary_url(joined.as_str())
+        .map_err(|e| IoError::Other(format!("redirect target rejected: {e}")))?;
+    Ok(validated.as_str().to_string())
+}
+
+/// Run `step` over `initial_url`, following at most [`MAX_REDIRECTS`] redirects. Each next target
+/// is resolved and SSRF-validated before `step` is invoked for it. Split from the ureq client so
+/// the hop limit and redirect-chain logic are unit-testable offline.
+fn fetch_with_redirects<F>(initial_url: &str, mut step: F) -> Result<Vec<u8>, IoError>
+where
+    F: FnMut(&str) -> Result<FetchStep, IoError>,
+{
+    let mut current = tzlint_core::net::validate_dictionary_url(initial_url)
+        .map_err(|e| IoError::Other(format!("dictionary URL rejected: {e}")))?
+        .as_str()
+        .to_string();
+    for hop in 0..=MAX_REDIRECTS {
+        match step(&current)? {
+            FetchStep::Done(bytes) => return Ok(bytes),
+            FetchStep::Redirect(location) => {
+                if hop == MAX_REDIRECTS {
+                    return Err(IoError::Other(format!(
+                        "dictionary fetch exceeded the maximum of {MAX_REDIRECTS} redirects"
+                    )));
+                }
+                current = resolve_redirect_target(&current, &location)?;
+            }
+        }
+    }
+    Err(IoError::Other(format!(
+        "dictionary fetch exceeded the maximum of {MAX_REDIRECTS} redirects"
+    )))
 }
 
 /// Read `reader` fully into a `Vec`, rejecting more than `limit` bytes.
@@ -229,12 +364,118 @@ mod tests {
 
     #[test]
     fn fetch_refuses_a_non_https_url_without_touching_the_network() {
-        // `https_only` makes the client reject a cleartext URL up front (no connection attempt),
-        // so this is deterministic and offline. It surfaces as an `Other` I/O error, never a panic.
+        // The URL guard rejects a cleartext URL up front (no connection attempt), so this is
+        // deterministic and offline. It surfaces as an `Other` I/O error, never a panic.
         let host = CliHost::new();
         let err = host
             .fetch("http://dict.example.com/d.zst", MAX_DICT)
             .unwrap_err();
         assert!(matches!(err, IoError::Other(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn cli_host_supports_default_dict_fetch() {
+        assert!(CliHost::new().supports_default_dict_fetch());
+    }
+
+    #[test]
+    fn cache_dir_priority_prefers_explicit_then_xdg_then_home() {
+        let explicit = Path::new("/explicit");
+        let xdg = Path::new("/xdg");
+        let home = Path::new("/home/user");
+        let local = Path::new("C:/Users/user/AppData/Local");
+        assert_eq!(
+            cache_dir_from_paths(Some(explicit), Some(xdg), Some(home), Some(local)),
+            Some(PathBuf::from("/explicit"))
+        );
+        assert_eq!(
+            cache_dir_from_paths(None, Some(xdg), Some(home), Some(local)),
+            Some(PathBuf::from("/xdg/tzlint/dict"))
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            cache_dir_from_paths(None, None, Some(home), Some(local)),
+            Some(PathBuf::from("/home/user/.cache/tzlint/dict"))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            cache_dir_from_paths(None, None, Some(home), Some(local)),
+            Some(PathBuf::from("C:/Users/user/AppData/Local/tzlint/dict"))
+        );
+        assert_eq!(cache_dir_from_paths(None, None, None, None), None);
+    }
+
+    #[test]
+    fn redirect_target_resolves_relative_locations() {
+        let target = resolve_redirect_target(
+            "https://github.com/simorgh3196/tsuzulint/releases/download/v1/ipadic.dict.zst",
+            "/simorgh3196/tsuzulint/releases/download/v2/ipadic.dict.zst",
+        )
+        .unwrap();
+        assert_eq!(
+            target,
+            "https://github.com/simorgh3196/tsuzulint/releases/download/v2/ipadic.dict.zst"
+        );
+        let sibling =
+            resolve_redirect_target("https://github.com/a/b/c/file.zst", "other.zst").unwrap();
+        assert_eq!(sibling, "https://github.com/a/b/c/other.zst");
+    }
+
+    #[test]
+    fn redirect_target_rejects_scheme_downgrade() {
+        let err = resolve_redirect_target(
+            "https://github.com/simorgh3196/tsuzulint/ipadic.dict.zst",
+            "http://github.com/simorgh3196/tsuzulint/ipadic.dict.zst",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, IoError::Other(ref m) if m.contains("https")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn redirect_target_rejects_private_and_local_targets() {
+        for location in [
+            "https://127.0.0.1/ipadic.dict.zst",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5/dict.zst",
+            "https://localhost/dict.zst",
+            "https://[::1]/dict.zst",
+        ] {
+            let err = resolve_redirect_target(
+                "https://github.com/simorgh3196/tsuzulint/ipadic.dict.zst",
+                location,
+            )
+            .unwrap_err();
+            assert!(matches!(err, IoError::Other(_)), "{location}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn redirect_chain_follows_up_to_five_hops_then_errors() {
+        let mut calls = 0usize;
+        let result = fetch_with_redirects("https://github.com/start", |_target| {
+            calls += 1;
+            if calls <= MAX_REDIRECTS {
+                Ok(FetchStep::Redirect("/next".to_string()))
+            } else {
+                Ok(FetchStep::Done(b"body".to_vec()))
+            }
+        });
+        assert_eq!(result.unwrap(), b"body");
+        assert_eq!(calls, MAX_REDIRECTS + 1);
+
+        let mut calls = 0usize;
+        let result = fetch_with_redirects("https://github.com/start", |_target| {
+            calls += 1;
+            Ok(FetchStep::Redirect("/loop".to_string()))
+        });
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, IoError::Other(ref m) if m.contains("maximum of 5 redirects")),
+            "{err:?}"
+        );
+        assert_eq!(calls, MAX_REDIRECTS + 1);
     }
 }

@@ -22,7 +22,9 @@ use tzlint_pdk::MorphologyError;
 use tzlint_pdk::{Rule, RuleId, Severity};
 use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
 
-pub use tzlint_core::{Config, PluginRule, PluginRuleConfig};
+pub use tzlint_core::{
+    Config, DEFAULT_JA_DICT, DefaultDict, PluginRule, PluginRuleConfig, default_dictionary,
+};
 pub use tzlint_pdk::Diagnostic;
 
 /// Why building or running a [`Linter`] failed.
@@ -148,11 +150,27 @@ pub fn merge_rule_settings(
     merged
 }
 
-/// Build the boxed rule set for an explicit rule-settings map: every built-in rule on by
-/// default, minus those turned off, each with its configured options/severity. Rule ids and
-/// their markdownlint aliases (`MD001`, …) resolve to the canonical id.
+/// Build the boxed rule set for an explicit rule-settings map in opt-out mode (the default):
+/// every built-in default-on rule is on unless turned off, and each rule uses its configured
+/// options/severity. Rule ids and their markdownlint aliases (`MD001`, …) resolve to the
+/// canonical id.
 #[must_use]
 pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<dyn Rule>> {
+    resolve_rules_from_map_with_default(rules, true)
+}
+
+/// Build the boxed rule set for an explicit rule-settings map under the given `default_rules`
+/// activation mode.
+///
+/// When `default_rules` is `true`, every built-in default-on rule is on unless a setting turns
+/// it off. When `false` (opt-in mode), only rules present as [`RuleSetting::On`] are constructed;
+/// absent rules stay off. Rule ids and their markdownlint aliases (`MD001`, …) resolve to the
+/// canonical id.
+#[must_use]
+pub fn resolve_rules_from_map_with_default(
+    rules: &BTreeMap<RuleId, RuleSetting>,
+    default_rules: bool,
+) -> Vec<Box<dyn Rule>> {
     let canonical = canonicalize_rule_settings(rules);
     RULE_IDS
         .iter()
@@ -163,7 +181,7 @@ pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<
                 Some(RuleSetting::Off) => None,
                 Some(RuleSetting::On { severity, options }) => build_rule(id, options, *severity),
                 None => {
-                    if is_default_off(id) {
+                    if !default_rules || is_default_off(id) {
                         None
                     } else {
                         build_rule(id, &Value::Null, None)
@@ -174,13 +192,14 @@ pub fn resolve_rules_from_map(rules: &BTreeMap<RuleId, RuleSetting>) -> Vec<Box<
         .collect()
 }
 
-/// Build the boxed rule set to run for `config`: every built-in rule (in [`RULE_IDS`] order)
-/// except those a `config.rules` entry turns off, each constructed with its configured options
-/// and severity. This is the unscoped set; callers that lint a document scope it to the
-/// document language (see [`Linter`]).
+/// Build the boxed rule set to run for `config` (in [`RULE_IDS`] order): every built-in rule
+/// except those a `config.rules` entry turns off when `default_rules` is `true`, or only the
+/// rules enabled through `config.rules`/presets when `default_rules` is `false`. Each is
+/// constructed with its configured options and severity. This is the unscoped set; callers that
+/// lint a document scope it to the document language (see [`Linter`]).
 #[must_use]
 pub fn resolve_rules(config: &Config) -> Vec<Box<dyn Rule>> {
-    resolve_rules_from_map(&config.rules)
+    resolve_rules_from_map_with_default(&config.rules, config.default_rules)
 }
 
 /// The embeddable linter: a resolved [`Config`] plus the built-in rule/processor registries,
@@ -302,7 +321,10 @@ impl Linter {
             .filter(|rule| rule.meta().applies_to(lang))
             .collect();
         let plugins = resolve_plugins(&self.config.rules, lang, &self.plugins);
-        RegionRules::base_only(rules).with_plugins(plugins)
+        RegionRules::base_only(rules)
+            .with_plugins(plugins)
+            .with_filters(self.config.filters.clone())
+            .with_rule_id_resolver(tzlint_rules::resolve_rule_id)
     }
 
     #[cfg(feature = "morphology")]
@@ -334,7 +356,7 @@ impl Linter {
         pin_hex: &str,
     ) -> Result<(), Error> {
         use tzlint_core::DictId;
-        if lang != "ja" {
+        if default_dictionary(lang).is_none() {
             return Err(Error::UnsupportedLanguage(lang.to_string()));
         }
         let pin = decode_pin(pin_hex)?;
@@ -583,6 +605,85 @@ mod tests {
                 .iter()
                 .any(|id| id == "no-trailing-spaces")
         );
+    }
+
+    #[test]
+    fn default_rules_false_runs_no_builtins_with_empty_rules() {
+        let config = Config::parse(r#"{"default-rules":false}"#, ConfigFormat::Json).unwrap();
+        assert!(resolve_rules(&config).is_empty());
+        let linter = Linter::from_config_json(r#"{"default-rules":false}"#).unwrap();
+        assert!(
+            rule_ids(&linter, "本文だけの文です。\n").is_empty(),
+            "opt-in mode with no enabled rules must run nothing"
+        );
+    }
+
+    #[test]
+    fn default_rules_false_runs_only_explicitly_enabled_rules() {
+        let json = r#"{
+            "default-rules": false,
+            "language": "ja",
+            "rules": {
+                "ja-prh": {
+                    "options": {
+                        "terms": [{ "expected": "JavaScript", "pattern": "Javascript" }]
+                    }
+                }
+            }
+        }"#;
+        let config = Config::parse(json, ConfigFormat::Json).unwrap();
+        let ids: Vec<String> = resolve_rules(&config)
+            .iter()
+            .map(|r| r.meta().id.as_str().to_string())
+            .collect();
+        assert_eq!(ids, vec!["ja-prh"]);
+        let linter = Linter::from_config_json(json).unwrap();
+        let diagnostics = linter.lint_text("Javascriptを使う。\n").unwrap();
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|d| d.rule_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ja-prh"],
+            "only the explicitly enabled rule should run"
+        );
+    }
+
+    #[test]
+    fn default_rules_false_with_selected_presets_runs_only_their_rules() {
+        let technical = Config::parse(
+            r#"{"default-rules":false,"extends":"ja-technical-writing"}"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        let technical_ids: BTreeMap<String, ()> = resolve_rules(&technical)
+            .iter()
+            .map(|r| (r.meta().id.as_str().to_string(), ()))
+            .collect();
+        assert_eq!(technical_ids.len(), 24, "ja-technical-writing has 24 rules");
+
+        let combined = Config::parse(
+            r#"{"default-rules":false,"extends":["ja-technical-writing","ja-spacing"]}"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        let combined_ids: BTreeMap<String, ()> = resolve_rules(&combined)
+            .iter()
+            .map(|r| (r.meta().id.as_str().to_string(), ()))
+            .collect();
+        assert_eq!(combined_ids.len(), 31, "24 technical + 7 spacing rules");
+        for id in [
+            "sentence-length",
+            "ja-space-between-half-and-full-width",
+            "ja-space-around-code",
+            "ja-space-around-link",
+            "ja-space-after-exclamation",
+            "ja-space-after-question",
+            "ja-no-space-between-full-width",
+            "ja-no-space-around-parentheses",
+        ] {
+            assert!(combined_ids.contains_key(id), "missing {id}");
+        }
     }
 
     #[test]
@@ -923,5 +1024,94 @@ mod tests {
             .register_dictionary("ja", b"not a real dictionary", &"0".repeat(64))
             .unwrap_err();
         assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn facade_applies_filters_to_lint_and_fix() {
+        let config_json = r#"{
+            "default-rules": false,
+            "language": "ja",
+            "rules": { "ja-no-space-between-full-width": true },
+            "filters": {
+                "comments": true,
+                "node-types": ["blockquote"],
+                "allowlist": ["SKIPこれは "]
+            }
+        }"#;
+        let linter = Linter::from_config_json(config_json).unwrap();
+        let line = "これは ダメです。";
+        let source = format!(
+            "# 見出し\n\n{line}\n\n> {line}\n\n<!-- tzlint-disable-next-line ja-no-space-between-full-width -->\n{line}\n\nSKIP{line}\n\n{line}\n"
+        );
+        let diagnostics = linter.lint_text(&source).unwrap();
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.rule_id.as_str() == "ja-no-space-between-full-width")
+        );
+
+        let fixed = linter.fix_text(&source).unwrap();
+        let expected = format!(
+            "# 見出し\n\nこれはダメです。\n\n> {line}\n\n<!-- tzlint-disable-next-line ja-no-space-between-full-width -->\n{line}\n\nSKIP{line}\n\nこれはダメです。\n"
+        );
+        assert_eq!(fixed, expected);
+
+        // Disabling comment filtering lets the disable-next-line diagnostic and fix through.
+        let unfiltered = Linter::from_config_json(
+            &config_json.replace("\"comments\": true", "\"comments\": false"),
+        )
+        .unwrap();
+        assert_eq!(unfiltered.lint_text(&source).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn facade_filtered_document_does_not_fix_suppressed_span() {
+        let linter = Linter::from_config_json(
+            r#"{
+                "default-rules": false,
+                "language": "ja",
+                "rules": { "ja-no-space-between-full-width": true },
+                "filters": { "comments": false, "allowlist": ["これは "] }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(linter.lint_text("これは ダメです。\n").unwrap(), vec![]);
+        assert_eq!(
+            linter.fix_text("これは ダメです。\n").unwrap(),
+            "これは ダメです。\n"
+        );
+    }
+
+    #[test]
+    fn comment_directive_md_alias_suppresses_canonical_rule() {
+        let linter = Linter::from_config_json(
+            r#"{
+                "default-rules": false,
+                "rules": { "heading-increment": true }
+            }"#,
+        )
+        .unwrap();
+        let source = "# Top\n\n<!-- tzlint-disable-next-line MD001 -->\n### Skipped\n";
+        assert!(linter.lint_text(source).unwrap().is_empty());
+    }
+
+    #[cfg(feature = "morphology")]
+    #[test]
+    fn register_dictionary_accepts_bcp47_ja_variants() {
+        let mut linter = Linter::default();
+        for tag in ["ja", "JA", "ja-JP", "ja_JP"] {
+            let err = linter
+                .register_dictionary(tag, b"x", "not-a-hex-pin")
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidPin(_)),
+                "tag {tag} should pass language normalization and fail on pin, got: {err:?}"
+            );
+        }
+        let err = linter
+            .register_dictionary("ko-KR", b"x", &"0".repeat(64))
+            .unwrap_err();
+        assert!(matches!(err, Error::UnsupportedLanguage(_)));
     }
 }

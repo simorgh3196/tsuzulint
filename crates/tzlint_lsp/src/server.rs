@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map};
+use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map_with_default};
 use tzlint_ast::Span;
 use tzlint_core::{
     ColumnSelector, Config, MorphologyRegistry, PluginRule, ProcessorConfig, RegionRules, Registry,
@@ -72,11 +72,16 @@ fn region_rules_for(
     let lang = config.document_lang();
     let base_plugins = resolve_plugins(&config.rules, lang, plugins);
     let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang))
-        .with_plugins(base_plugins);
+        .with_plugins(base_plugins)
+        .with_filters(config.filters.clone())
+        .with_rule_id_resolver(tzlint_rules::resolve_rule_id);
     if let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) {
         for col in &fmt.columns {
             let merged = merge_rule_settings(&config.rules, &col.rules);
-            let rules = scope_to_language(resolve_rules_from_map(&merged), lang);
+            let rules = scope_to_language(
+                resolve_rules_from_map_with_default(&merged, config.default_rules),
+                lang,
+            );
             let column_plugins = resolve_plugins(&merged, lang, plugins);
             match &col.selector {
                 ColumnSelector::Index(one_based) => {
@@ -1456,6 +1461,114 @@ mod tests {
         assert!(
             diagnostic_item_with_code(&reopened[0], "no-todo").is_some(),
             "{reopened:?}"
+        );
+    }
+
+    #[test]
+    fn default_rules_false_suppresses_builtins_and_column_overlay_still_applies() {
+        let mut server = initialized_server(r#"{"default-rules":false}"#);
+        let opened = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": "file:///tmp/a.md",
+                        "languageId": "markdown",
+                        "version": 1,
+                        "text": "本文だけの文です。\n"
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            opened[0]["params"]["diagnostics"],
+            json!([]),
+            "opt-in mode with no enabled rules must report nothing: {opened:?}"
+        );
+
+        let config = r#"{
+            "default-rules": false,
+            "formats": {
+                "csv": {
+                    "header": true,
+                    "columns": {"body": {"parse-mode": "plain", "rules": {"no-todo": true}}}
+                }
+            }
+        }"#;
+        let mut server = initialized_server(config);
+        let opened = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": "file:///tmp/data.csv",
+                        "languageId": "csv",
+                        "version": 1,
+                        "text": "id,body\n1,TODO fix\n"
+                    }
+                }
+            }),
+        );
+        let diagnostics = opened[0]["params"]["diagnostics"]
+            .as_array()
+            .expect("diagnostics array");
+        assert_eq!(diagnostics.len(), 1, "{opened:?}");
+        assert_eq!(diagnostics[0]["code"], "no-todo");
+    }
+
+    #[test]
+    fn plugins_remain_active_by_default_unless_turned_off_in_rules() {
+        use std::collections::BTreeMap;
+        use tzlint_core::RuleSetting;
+        use tzlint_pdk::{Diagnostic, RuleMeta, Severity};
+
+        struct StubPlugin(RuleMeta);
+        impl PluginRule for StubPlugin {
+            fn metas(&self) -> &[RuleMeta] {
+                std::slice::from_ref(&self.0)
+            }
+            fn lint_archive(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+            ) -> Result<Vec<Diagnostic>, String> {
+                Ok(Vec::new())
+            }
+            fn fingerprint(&self) -> &[u8] {
+                b"stub"
+            }
+        }
+        let plugin: Arc<dyn PluginRule> = Arc::new(StubPlugin(RuleMeta::new(
+            "acme/plugin",
+            Severity::Warning,
+            Vec::new(),
+        )));
+        let plugins = vec![plugin];
+
+        let active = resolve_plugins(&BTreeMap::new(), None, &plugins);
+        assert_eq!(active.len(), 1, "listed plugin is active by default");
+        let mut disabled = BTreeMap::new();
+        disabled.insert(tzlint_pdk::RuleId::from("acme/plugin"), RuleSetting::Off);
+        assert!(resolve_plugins(&disabled, None, &plugins).is_empty());
+        let mut enabled = BTreeMap::new();
+        enabled.insert(
+            tzlint_pdk::RuleId::from("acme/plugin"),
+            RuleSetting::On {
+                severity: None,
+                options: Value::Null,
+            },
+        );
+        assert_eq!(resolve_plugins(&enabled, None, &plugins).len(), 1);
+
+        // Opt-in built-in mode does not turn off configured plugins.
+        let opt_in = Config::parse(r#"{"default-rules":false}"#, ConfigFormat::Json).unwrap();
+        assert_eq!(
+            resolve_plugins(&opt_in.rules, opt_in.document_lang(), &plugins).len(),
+            1
         );
     }
 

@@ -64,6 +64,32 @@ const CORPUS: &[(&str, &str, Mode)] = &[
         r#"{"langauge":"ja"}"#,
         Mode::Reject,
     ),
+    // `default-rules` selects opt-in mode when false; boolean only.
+    (
+        "default-rules true",
+        r#"{"default-rules":true}"#,
+        Mode::Accept,
+    ),
+    (
+        "default-rules false",
+        r#"{"default-rules":false}"#,
+        Mode::Accept,
+    ),
+    (
+        "default-rules string",
+        r#"{"default-rules":"false"}"#,
+        Mode::Reject,
+    ),
+    (
+        "default-rules number",
+        r#"{"default-rules":1}"#,
+        Mode::Reject,
+    ),
+    (
+        "default-rules null",
+        r#"{"default-rules":null}"#,
+        Mode::Reject,
+    ),
     // `extends` selects preset(s): a known id (string or array) is accepted; null is a no-op;
     // an unknown id or a non-string/array value is rejected by both schema and loader.
     ("extends null", r#"{"extends":null}"#, Mode::Accept),
@@ -71,6 +97,16 @@ const CORPUS: &[(&str, &str, Mode)] = &[
     (
         "extends array",
         r#"{"extends":["ja-basic","ja-technical-writing"]}"#,
+        Mode::Accept,
+    ),
+    (
+        "extends ja-spacing",
+        r#"{"extends":"ja-spacing"}"#,
+        Mode::Accept,
+    ),
+    (
+        "extends ja-technical-writing and ja-spacing",
+        r#"{"extends":["ja-technical-writing","ja-spacing"]}"#,
         Mode::Accept,
     ),
     ("extends unknown id", r#"{"extends":"nope"}"#, Mode::Reject),
@@ -270,6 +306,11 @@ const CORPUS: &[(&str, &str, Mode)] = &[
     // (the pin pattern, the exactly-one-of-path/url `oneOf`, the lang enum, required pin,
     // additionalProperties:false), so every fixture is strict schema⇔loader parity. A 64-zero pin
     // is valid hex.
+    ("morphology null", r#"{"morphology":null}"#, Mode::Accept),
+    ("morphology false", r#"{"morphology":false}"#, Mode::Accept),
+    ("morphology true", r#"{"morphology":true}"#, Mode::Reject),
+    ("morphology string", r#"{"morphology":"ja"}"#, Mode::Reject),
+    ("morphology number", r#"{"morphology":1}"#, Mode::Reject),
     (
         "morphology path source",
         r#"{"morphology":{"path":"dict/ja.dict.zst","pin":"0000000000000000000000000000000000000000000000000000000000000000"}}"#,
@@ -378,6 +419,80 @@ const CORPUS: &[(&str, &str, Mode)] = &[
         Mode::Reject,
     ),
     ("plugins non-array", r#"{"plugins":5}"#, Mode::Reject),
+    // `filters`: diagnostic filtering. Every accepted spelling is shared by the loader and the
+    // schema enum, so all fixtures are strict schema↔loader parity.
+    ("filters empty", r#"{"filters":{}}"#, Mode::Accept),
+    (
+        "filters comments true",
+        r#"{"filters":{"comments":true}}"#,
+        Mode::Accept,
+    ),
+    (
+        "filters comments false",
+        r#"{"filters":{"comments":false}}"#,
+        Mode::Accept,
+    ),
+    (
+        "filters comments wrong type",
+        r#"{"filters":{"comments":"false"}}"#,
+        Mode::Reject,
+    ),
+    (
+        "filters comments null",
+        r#"{"filters":{"comments":null}}"#,
+        Mode::Reject,
+    ),
+    (
+        "filters node-types canonical",
+        r#"{"filters":{"node-types":["blockquote","code","code-block","inline-code","link","link-reference","heading","html","table","emphasis","strong","list","list-item","image","yaml","toml","math","inline-math","footnote-definition","delete"]}}"#,
+        Mode::Accept,
+    ),
+    (
+        "filters node-types textlint aliases",
+        r#"{"filters":{"node-types":["BlockQuote","CodeBlock","Code","Link","Header","Html","Emphasis","Strong","List","ListItem","Image"]}}"#,
+        Mode::Accept,
+    ),
+    (
+        "filters node-types unknown",
+        r#"{"filters":{"node-types":["bogus"]}}"#,
+        Mode::Reject,
+    ),
+    (
+        "filters node-types lowercase alias not accepted",
+        r#"{"filters":{"node-types":["blockquote2"]}}"#,
+        Mode::Reject,
+    ),
+    (
+        "filters node-types wrong item type",
+        r#"{"filters":{"node-types":[5]}}"#,
+        Mode::Reject,
+    ),
+    (
+        "filters node-types non-array",
+        r#"{"filters":{"node-types":"blockquote"}}"#,
+        Mode::Reject,
+    ),
+    (
+        "filters allowlist literal and regex",
+        r#"{"filters":{"allowlist":["固有表現","/https?:\\/\\/\\S+/","/foo/i"]}}"#,
+        Mode::Accept,
+    ),
+    (
+        "filters allowlist wrong item type",
+        r#"{"filters":{"allowlist":[5]}}"#,
+        Mode::Reject,
+    ),
+    (
+        "filters allowlist non-array",
+        r#"{"filters":{"allowlist":"foo"}}"#,
+        Mode::Reject,
+    ),
+    (
+        "filters unknown key",
+        r#"{"filters":{"comment":true}}"#,
+        Mode::Reject,
+    ),
+    ("filters non-object", r#"{"filters":5}"#, Mode::Reject),
 ];
 
 fn validator() -> Validator {
@@ -434,7 +549,26 @@ fn extends_distinguishes_unknown_preset_from_parse_error() {
     ));
     // A known preset resolves; `extends: null` is a no-op.
     assert!(Config::parse(r#"{"extends":"ja-basic"}"#, ConfigFormat::Json).is_ok());
+    assert!(Config::parse(r#"{"extends":"ja-spacing"}"#, ConfigFormat::Json).is_ok());
     assert!(Config::parse(r#"{"extends":null}"#, ConfigFormat::Json).is_ok());
+}
+
+#[test]
+fn default_rules_option_defaults_true_and_ja_spacing_resolves_seven_rules() {
+    assert!(
+        Config::parse("{}", ConfigFormat::Json)
+            .expect("empty config parses")
+            .default_rules
+    );
+    assert!(
+        !Config::parse(r#"{"default-rules":false}"#, ConfigFormat::Json)
+            .expect("opt-in config parses")
+            .default_rules
+    );
+    let spacing =
+        Config::parse(r#"{"extends":"ja-spacing"}"#, ConfigFormat::Json).expect("ja-spacing");
+    assert_eq!(spacing.language.as_deref(), Some("ja"));
+    assert_eq!(spacing.rules.len(), 7);
 }
 
 #[test]
@@ -540,4 +674,33 @@ fn schema_loader_invariant_over_wrapper_and_rule_cross_product() {
             }
         }
     }
+}
+
+#[test]
+fn schema_filter_node_type_enum_matches_loader() {
+    let schema: Value = serde_json::from_str(CONFIG_SCHEMA).expect("valid JSON");
+    let enum_values = schema["$defs"]["filterNodeType"]["enum"]
+        .as_array()
+        .expect("$defs.filterNodeType.enum is an array");
+    let in_schema: BTreeSet<&str> = enum_values
+        .iter()
+        .map(|v| v.as_str().expect("filterNodeType enum entries are strings"))
+        .collect();
+    assert!(!in_schema.is_empty());
+    for name in &in_schema {
+        let text = format!(r#"{{"filters":{{"node-types":["{name}"]}}}}"#);
+        assert!(
+            Config::parse(&text, ConfigFormat::Json).is_ok(),
+            "loader should accept filter node type {name}"
+        );
+    }
+    let bogus = r#"{"filters":{"node-types":["NotANodeKind"]}}"#;
+    assert!(Config::parse(bogus, ConfigFormat::Json).is_err());
+    assert!(
+        matches!(
+            Config::parse(bogus, ConfigFormat::Json),
+            Err(ConfigError::UnknownFilterNodeType(ref name)) if name == "NotANodeKind"
+        ),
+        "unknown node type should report UnknownFilterNodeType"
+    );
 }

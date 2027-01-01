@@ -1,8 +1,10 @@
 //! Resolving a [`Config`] to the set of [`Rule`]s the engine should run.
 //!
-//! Activation model: **every built-in rule is on by default**; a `config.rules` entry set to
-//! `false` (→ [`RuleSetting::Off`]) disables that rule. So a bare `tzlint lint` runs the full
-//! built-in set, and a config narrows it.
+//! Activation model: **every built-in default-on rule is on by default** (`default-rules: true`,
+//! the default); a `config.rules` entry set to `false` (→ [`RuleSetting::Off`]) disables that
+//! rule. With `default-rules: false` (opt-in mode), only rules enabled via `extends` or `rules`
+//! run. So a bare `tzlint lint` runs the full default-on set, and a config narrows or opts into
+//! rules.
 //!
 //! For an enabled rule, the config's per-rule `options` and optional severity override are
 //! routed into construction through [`tzlint_rules::build_rule`] (which applies each rule's
@@ -10,9 +12,10 @@
 //! with default options and its default severity. Unknown rule ids in config are surfaced via
 //! [`unknown_rule_ids`] so a typo'd setting is not silently ignored.
 //!
-//! The resolver itself ([`resolve_rules`]/[`resolve_rules_from_map`]) lives in the `tzlint`
-//! facade, re-exported here: the CLI-specific layering (language scoping, column overlays) is
-//! built on top of it in this module, and library/wasm embedders share the same resolution.
+//! The resolver itself ([`resolve_rules`]/[`resolve_rules_from_map_with_default`], and
+//! `tzlint::resolve_rules_from_map`) lives in the `tzlint` facade, re-exported here: the
+//! CLI-specific layering (language scoping, column overlays) is built on top of it in this
+//! module, and library/wasm embedders share the same resolution.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -27,7 +30,7 @@ use tzlint_rules::{RULE_IDS, build_rule, is_default_off};
 
 use crate::plugins::PluginRuleEntrySource;
 
-pub use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map};
+pub use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map_with_default};
 
 /// Whether **any** rule runs anywhere under `config`: the base set, or any column overlay
 /// (`formats.*.columns.*.rules`). A column overlay can re-enable a rule the base turned off, so a
@@ -43,7 +46,7 @@ pub fn any_effective_rules(config: &Config) -> bool {
             // base ⊕ column overlay (column wins, aliases canonicalized per layer) — same
             // layering as `region_rules_for`.
             let merged = merge_rule_settings(&config.rules, &col.rules);
-            !resolve_rules_from_map(&merged).is_empty()
+            !resolve_rules_from_map_with_default(&merged, config.default_rules).is_empty()
         })
     })
 }
@@ -117,12 +120,17 @@ fn scope_to_language(rules: Vec<Box<dyn Rule>>, lang: Option<Lang>) -> Vec<Box<d
 #[must_use]
 pub fn region_rules_for(config: &Config, ext: Option<&str>) -> RegionRules {
     let lang = config.document_lang();
-    let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang));
+    let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang))
+        .with_filters(config.filters.clone())
+        .with_rule_id_resolver(tzlint_rules::resolve_rule_id);
     if let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) {
         for col in &fmt.columns {
             // base ⊕ column overlay (column wins, aliases canonicalized per layer).
             let merged = merge_rule_settings(&config.rules, &col.rules);
-            let rules = scope_to_language(resolve_rules_from_map(&merged), lang);
+            let rules = scope_to_language(
+                resolve_rules_from_map_with_default(&merged, config.default_rules),
+                lang,
+            );
             match &col.selector {
                 tzlint_core::processor::ColumnSelector::Index(one_based) => {
                     rr.push_column(one_based.checked_sub(1), None, rules);
@@ -154,11 +162,16 @@ pub fn region_rules_for_with_plugins(
     let lang = config.document_lang();
     let base_plugins = plugins.rules_for_settings(&config.rules, lang)?;
     let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang))
-        .with_plugins(base_plugins);
+        .with_plugins(base_plugins)
+        .with_filters(config.filters.clone())
+        .with_rule_id_resolver(tzlint_rules::resolve_rule_id);
     if let Some(fmt) = ext.and_then(|e| config.formats.get(&e.to_ascii_lowercase())) {
         for col in &fmt.columns {
             let merged = merge_rule_settings(&config.rules, &col.rules);
-            let rules = scope_to_language(resolve_rules_from_map(&merged), lang);
+            let rules = scope_to_language(
+                resolve_rules_from_map_with_default(&merged, config.default_rules),
+                lang,
+            );
             let column_plugins = plugins.rules_for_settings(&merged, lang)?;
             match &col.selector {
                 tzlint_core::processor::ColumnSelector::Index(one_based) => {
@@ -186,7 +199,8 @@ pub fn region_rules_for_with_plugins(
 pub struct RuleInfo {
     /// The rule id (built-in or plugin).
     pub id: Cow<'static, str>,
-    /// Whether the rule runs under the current config.
+    /// Whether the rule runs under the current config (false when `config.rules` turns it off,
+    /// or when `default-rules: false` and the built-in rule is absent from `config.rules`).
     pub enabled: bool,
     /// The effective severity: the config override if set, otherwise the rule's default.
     pub severity: Severity,
@@ -296,7 +310,7 @@ fn rule_info_for(config: &Config, id: &'static str) -> RuleInfo {
     let enabled = match setting {
         Some(RuleSetting::Off) => false,
         Some(RuleSetting::On { .. }) => true,
-        None => !is_default_off(id),
+        None => config.default_rules && !is_default_off(id),
     };
     let (override_severity, options) = match setting {
         Some(RuleSetting::On { severity, options }) => {
@@ -394,6 +408,73 @@ mod tests {
             !remaining.contains(&target.to_string()),
             "{target} should be disabled"
         );
+    }
+
+    #[test]
+    fn default_rules_false_with_no_rules_runs_and_reports_nothing_enabled() {
+        let config = Config {
+            default_rules: false,
+            ..Default::default()
+        };
+        assert!(resolve_rules(&config).is_empty());
+        assert!(!any_effective_rules(&config));
+        let infos = rule_infos(&config);
+        assert!(infos.iter().all(|info| !info.enabled));
+        assert!(!rule_info(&config, RULE_IDS[0]).unwrap().enabled);
+    }
+
+    #[test]
+    fn default_rules_false_reports_and_runs_only_explicit_rules() {
+        use tzlint_core::ConfigFormat;
+        let config = Config::parse(
+            r#"{"default-rules":false,"rules":{"ja-prh":true}}"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        let ids: Vec<String> = resolve_rules(&config)
+            .iter()
+            .map(|r| r.meta().id.as_str().to_string())
+            .collect();
+        assert_eq!(ids, vec!["ja-prh"]);
+        let infos = rule_infos(&config);
+        let enabled: Vec<&str> = infos
+            .iter()
+            .filter(|info| info.enabled)
+            .map(|info| info.id.as_ref())
+            .collect();
+        assert_eq!(enabled, vec!["ja-prh"]);
+        assert!(any_effective_rules(&config));
+    }
+
+    #[test]
+    fn default_rules_false_with_presets_reports_only_preset_rules() {
+        use tzlint_core::ConfigFormat;
+        let technical = Config::parse(
+            r#"{"default-rules":false,"extends":"ja-technical-writing"}"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(resolve_rules(&technical).len(), 24);
+        assert_eq!(
+            rule_infos(&technical)
+                .iter()
+                .filter(|info| info.enabled)
+                .count(),
+            24
+        );
+        let combined = Config::parse(
+            r#"{"default-rules":false,"extends":["ja-technical-writing","ja-spacing"]}"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(resolve_rules(&combined).len(), 31);
+        assert!(
+            rule_info(&combined, "ja-space-around-code")
+                .unwrap()
+                .enabled
+        );
+        assert!(rule_info(&combined, "sentence-length").unwrap().enabled);
+        assert!(!rule_info(&combined, "no-todo").unwrap().enabled);
     }
 
     #[test]
@@ -833,6 +914,54 @@ mod processing_builders {
     fn any_effective_rules_false_when_base_off_and_no_overlay() {
         let config = Config {
             rules: all_base_off(),
+            ..Default::default()
+        };
+        assert!(!any_effective_rules(&config));
+    }
+
+    #[test]
+    fn default_rules_false_column_overlay_runs_only_overlay_rules() {
+        use tzlint_core::ConfigFormat;
+        use tzlint_core::RegionTag;
+        let has = |rules: &[&dyn Rule], id: &str| rules.iter().any(|r| r.meta().id.as_str() == id);
+        // Opt-in base runs no built-ins, but the csv column overlay enables `no-todo`.
+        let config = Config::parse(
+            r#"{
+                "default-rules": false,
+                "formats": {
+                    "csv": {
+                        "header": true,
+                        "columns": {
+                            "body": {"parse-mode": "plain", "rules": {"no-todo": true}}
+                        }
+                    },
+                    "tsv": {
+                        "header": true,
+                        "columns": {"body": {"parse-mode": "plain", "rules": {}}}
+                    }
+                }
+            }"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        assert!(any_effective_rules(&config));
+        let csv = region_rules_for(&config, Some("csv"));
+        assert!(csv.for_tag(&RegionTag::whole()).is_empty());
+        let column = csv.for_tag(&RegionTag::column(1, Some("body".into())));
+        assert_eq!(column.len(), 1, "only the overlay rule should run");
+        assert!(has(&column, "no-todo"));
+        let tsv = region_rules_for(&config, Some("tsv"));
+        assert!(tsv.for_tag(&RegionTag::whole()).is_empty());
+        assert!(
+            tsv.for_tag(&RegionTag::column(1, Some("body".into())))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn any_effective_rules_false_when_opt_in_without_rules_or_overlays() {
+        let config = Config {
+            default_rules: false,
             ..Default::default()
         };
         assert!(!any_effective_rules(&config));
