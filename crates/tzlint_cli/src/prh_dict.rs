@@ -407,7 +407,8 @@ pub fn migrate_prh_text(path: &Path, text: &str) -> Result<Migrated, String> {
             warnings: Vec::new(),
         });
     }
-    if detect_yaml_dictionary_kind(text) == YamlDictionaryKind::TermDictionary {
+    let detected = detect_yaml_dictionary_kind(text);
+    if detected == YamlDictionaryKind::TermDictionary {
         return Err(already_extended_error());
     }
     let name = path
@@ -419,7 +420,7 @@ pub fn migrate_prh_text(path: &Path, text: &str) -> Result<Migrated, String> {
     let kind = if explicit_prh {
         YamlDictionaryKind::Prh
     } else {
-        detect_yaml_dictionary_kind(text)
+        detected
     };
     match kind {
         YamlDictionaryKind::TermDictionary => Err(already_extended_error()),

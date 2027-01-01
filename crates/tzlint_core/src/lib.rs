@@ -51,7 +51,9 @@ pub use dict::{
     provision_dictionary, provision_dictionary_from_url,
 };
 pub use engine::{Engine, EnginePlan, EngineScratch};
-pub use filter::apply_filters;
+pub use filter::{
+    CompiledFilterConfig, apply_filters, apply_filters_with_resolver, invalid_allowlist_patterns,
+};
 pub use fix::{FixPass, MAX_FIX_PASSES, apply_fixes, fix, try_fix};
 pub use io::{DirEntry, EntryKind, Host, IoError};
 pub use morphology::{DictId, MorphologyRegistry};

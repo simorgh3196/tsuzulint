@@ -436,7 +436,16 @@ fn build_morphology_registry(
                 };
                 match decompress_dictionary(&compressed, &pin) {
                     Ok(bytes) => bytes,
-                    Err(_) => return Ok(None),
+                    Err(error) => {
+                        if !allow_default_network_fetch && host.supports_default_dict_fetch() {
+                            let _ = writeln!(
+                                stderr,
+                                "note: cached default morphology dictionary is corrupt or invalid ({}); re-run `tzlint dict fetch` to repair it",
+                                output::sanitize_terminal_text(&error.to_string())
+                            );
+                        }
+                        return Ok(None);
+                    }
                 }
             };
             return match registry_from_dictionary_bytes(&bytes, pin) {
@@ -586,6 +595,7 @@ fn lint(
     let stdout: &mut dyn Write = &mut *streams.stdout;
     let stderr: &mut dyn Write = &mut *streams.stderr;
     let (mut config, base_dir) = load_config(cli, host, cwd, stderr)?;
+    warn_invalid_allowlist_patterns(&config, stderr);
     prh_dict::apply_prh_dictionaries(&mut config, host, &base_dir, stderr);
     let loaded_plugins = crate::plugins::load_plugins_detailed(host, &base_dir, &config)?;
     note_if_no_rules(&config, &loaded_plugins, stderr);
@@ -929,6 +939,7 @@ fn fix(
     let stdout: &mut dyn Write = &mut *streams.stdout;
     let stderr: &mut dyn Write = &mut *streams.stderr;
     let (mut config, base_dir) = load_config(cli, host, cwd, stderr)?;
+    warn_invalid_allowlist_patterns(&config, stderr);
     prh_dict::apply_prh_dictionaries(&mut config, host, &base_dir, stderr);
     let loaded_plugins = crate::plugins::load_plugins_detailed(host, &base_dir, &config)?;
     note_if_no_rules(&config, &loaded_plugins, stderr);
@@ -1310,6 +1321,7 @@ fn lsp(
     let stdout: &mut dyn Write = &mut *streams.stdout;
     let stderr: &mut dyn Write = &mut *streams.stderr;
     let (mut config, base_dir) = load_config(cli, host, cwd, stderr)?;
+    warn_invalid_allowlist_patterns(&config, stderr);
     prh_dict::apply_prh_dictionaries(&mut config, host, &base_dir, stderr);
     let loaded_plugins = crate::plugins::load_plugins_detailed(host, &base_dir, &config)?;
     note_if_no_rules(&config, &loaded_plugins, stderr);
@@ -1431,6 +1443,18 @@ fn note_if_no_rules(
         let _ = writeln!(
             stderr,
             "note: every built-in rule is disabled by config; the pipeline runs but reports nothing"
+        );
+    }
+}
+
+/// Emit a best-effort stderr warning for each allowlist regex that compiles on neither engine,
+/// so an ignored allowlist entry is never silent (mirrors `ja-prh`'s regex warning).
+fn warn_invalid_allowlist_patterns(config: &Config, stderr: &mut dyn Write) {
+    for pattern in tzlint_core::invalid_allowlist_patterns(&config.filters.allowlist) {
+        let _ = writeln!(
+            stderr,
+            "warning: filters.allowlist: pattern '{}' is not a valid regex; entry ignored",
+            output::sanitize_terminal_text(pattern)
         );
     }
 }
@@ -3163,6 +3187,61 @@ mod tests {
         );
         let err = String::from_utf8(stderr).unwrap();
         assert!(err.contains("tzlint dict fetch"), "{err}");
+    }
+
+    #[test]
+    fn lsp_notes_corrupt_cached_default_dictionary_without_fetching() {
+        let host = MockHost::new();
+        host.put("c.json", r#"{ "language": "ja" }"#);
+        host.enable_default_fetch(Err("slow network".to_string()));
+        let default_cache_file = format!("/work/.tzlint/dict/{}.dict", DEFAULT_JA_DICT.pin_hex);
+        host.put_bytes(&default_cache_file, b"corrupt-cached-blob");
+        let mut c = cli(Command::Lsp);
+        c.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture_stdin(&c, &host, &lsp_parity_input());
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+        assert!(host.fetched_urls().is_empty());
+        assert!(
+            err.contains("note: cached default morphology dictionary is corrupt or invalid"),
+            "{err}"
+        );
+        assert!(err.contains("tzlint dict fetch"), "{err}");
+    }
+
+    #[test]
+    fn invalid_allowlist_regex_warns_on_stderr_for_lint_fix_and_lsp() {
+        let host = MockHost::new();
+        host.put("a.md", "# 見出し\n\n本文。\n");
+        host.put(
+            "c.json",
+            r#"{ "filters": { "allowlist": ["/[unclosed/", "/foo/"] } }"#,
+        );
+        for command in [
+            Command::Lint {
+                paths: vec![PathBuf::from("a.md")],
+                format: OutputFormat::Text,
+            },
+            Command::Fix {
+                paths: vec![PathBuf::from("a.md")],
+                dry_run: true,
+            },
+        ] {
+            let mut c = cli(command);
+            c.config = Some(PathBuf::from("c.json"));
+            let (status, _out, err) = run_capture(&c, &host);
+            assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+            assert!(err.contains("warning: filters.allowlist"), "{err}");
+            assert!(err.contains("/[unclosed/"), "{err}");
+            assert!(!err.contains("/foo/"), "{err}");
+        }
+
+        let mut lsp_cli = cli(Command::Lsp);
+        lsp_cli.config = Some(PathBuf::from("c.json"));
+        let (status, _out, err) = run_capture_stdin(&lsp_cli, &host, &lsp_parity_input());
+        assert_eq!(status, ExitStatus::Clean, "err=<{err}>");
+        assert!(err.contains("warning: filters.allowlist"), "{err}");
+        assert!(err.contains("/[unclosed/"), "{err}");
+        assert!(!err.contains("/foo/"), "{err}");
     }
 
     #[test]

@@ -85,6 +85,11 @@ const CORPUS: &[(&str, &str, Mode)] = &[
         r#"{"default-rules":1}"#,
         Mode::Reject,
     ),
+    (
+        "default-rules null",
+        r#"{"default-rules":null}"#,
+        Mode::Reject,
+    ),
     // `extends` selects preset(s): a known id (string or array) is accepted; null is a no-op;
     // an unknown id or a non-string/array value is rejected by both schema and loader.
     ("extends null", r#"{"extends":null}"#, Mode::Accept),

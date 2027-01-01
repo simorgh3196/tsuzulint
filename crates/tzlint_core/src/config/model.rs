@@ -30,8 +30,8 @@ pub(super) struct RawConfig {
     message_language: Option<String>,
     /// Whether built-in default-on rules run automatically. Absent/`true` keeps the opt-out
     /// model; `false` selects opt-in mode (only rules enabled via `extends` or `rules` run).
-    #[serde(default)]
-    default_rules: Option<bool>,
+    #[serde(default = "default_rules_enabled")]
+    default_rules: bool,
     #[serde(default)]
     rules: BTreeMap<String, RuleSetting>,
     /// Preset(s) to extend: a base rule layer this file's own `rules` override. A bare string
@@ -89,6 +89,10 @@ impl Default for RawFilters {
 }
 
 fn default_comments_filter() -> bool {
+    true
+}
+
+fn default_rules_enabled() -> bool {
     true
 }
 
@@ -384,7 +388,7 @@ impl RawConfig {
         let user = Config {
             language: self.language,
             message_language: self.message_language,
-            default_rules: self.default_rules.unwrap_or(true),
+            default_rules: self.default_rules,
             rules,
             plugins,
             filters,

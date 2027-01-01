@@ -41,12 +41,45 @@ pub fn identity_rule_id(id: &str) -> &str {
     id
 }
 
+/// Precompiled filter configuration.
+///
+/// [`CompiledFilterConfig::new`] compiles every `/source/flags` allowlist regex once, so the
+/// shared document dispatch can reuse the compiled matchers across every file and CSV/TSV cell
+/// instead of recompiling them for each document or cell.
+pub struct CompiledFilterConfig {
+    config: FilterConfig,
+    allow_matchers: Vec<AllowMatcher>,
+}
+
+impl CompiledFilterConfig {
+    /// Precompile `config.allowlist` into reusable matchers.
+    #[must_use]
+    pub fn new(config: &FilterConfig) -> Self {
+        let allow_matchers = config
+            .allowlist
+            .iter()
+            .filter_map(|entry| compile_allowlist_entry(entry))
+            .collect();
+        Self {
+            config: config.clone(),
+            allow_matchers,
+        }
+    }
+
+    /// The filter settings these compiled matchers were built from.
+    #[must_use]
+    pub fn config(&self) -> &FilterConfig {
+        &self.config
+    }
+}
+
 /// Filter `diagnostics` in place according to `config` and the text/AST of `ast`.
 ///
 /// Returns immediately when there are no diagnostics. All span comparisons are in `ast.text`
 /// (pre-BOM-rebase, pre-cell-offset) coordinates.
 pub fn apply_filters(ast: &ArchivedAst, config: &FilterConfig, diagnostics: &mut Vec<Diagnostic>) {
-    apply_filters_with_resolver(ast, config, identity_rule_id, diagnostics);
+    let compiled = CompiledFilterConfig::new(config);
+    apply_compiled_filters_with_resolver(ast, &compiled, identity_rule_id, diagnostics);
 }
 
 /// Filter `diagnostics` in place, canonicalizing comment directive rule names through
@@ -57,20 +90,33 @@ pub fn apply_filters_with_resolver(
     resolve_rule_id: RuleIdResolver,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let compiled = CompiledFilterConfig::new(config);
+    apply_compiled_filters_with_resolver(ast, &compiled, resolve_rule_id, diagnostics);
+}
+
+/// Filter `diagnostics` in place using precompiled allowlist matchers, canonicalizing comment
+/// directive rule names through `resolve_rule_id` (e.g. `MD001` → `heading-increment`).
+pub fn apply_compiled_filters_with_resolver(
+    ast: &ArchivedAst,
+    compiled: &CompiledFilterConfig,
+    resolve_rule_id: RuleIdResolver,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     if diagnostics.is_empty() {
         return;
     }
 
+    let config = compiled.config();
     let comments = config.comments.then(|| CommentRules::from_ast(ast));
     let node_spans = if config.node_types.is_empty() {
         Vec::new()
     } else {
         collect_node_spans(ast, &config.node_types)
     };
-    let allow_spans = if config.allowlist.is_empty() {
+    let allow_spans = if compiled.allow_matchers.is_empty() {
         Vec::new()
     } else {
-        collect_allowlist_spans(ast.text(), &config.allowlist)
+        collect_allowlist_spans(ast.text(), &compiled.allow_matchers)
     };
 
     diagnostics.retain(|diagnostic| {
@@ -354,23 +400,50 @@ enum AllowMatcher {
     Fancy(fancy_regex::Regex),
 }
 
+/// Return every `/source/flags` regex entry in `allowlist` that fails to compile on both the
+/// linear `regex` engine and the bounded `fancy-regex` fallback.
+///
+/// Literal entries (and strings that are not valid `/source/flags` regex literals) are never
+/// reported. Returned slices borrow the original allowlist entries so callers can echo them in
+/// diagnostics.
+#[must_use]
+pub fn invalid_allowlist_patterns(allowlist: &[String]) -> Vec<&str> {
+    allowlist
+        .iter()
+        .filter(|entry| is_invalid_allowlist_regex(entry))
+        .map(String::as_str)
+        .collect()
+}
+
+fn is_invalid_allowlist_regex(raw: &str) -> bool {
+    let Some((source, flags)) = split_regex_literal(raw) else {
+        return false;
+    };
+    let pattern = regex_pattern_string(source, flags);
+    compile_allowlist_regex(&pattern).is_none()
+}
+
 fn compile_allowlist_entry(raw: &str) -> Option<AllowMatcher> {
     if let Some((source, flags)) = split_regex_literal(raw) {
         let pattern = regex_pattern_string(source, flags);
-        if let Ok(regex) = regex::Regex::new(&pattern) {
-            return Some(AllowMatcher::Linear(regex));
-        }
-        return fancy_regex::RegexBuilder::new(&pattern)
-            .backtrack_limit(FANCY_BACKTRACK_LIMIT)
-            .build()
-            .ok()
-            .map(AllowMatcher::Fancy);
+        return compile_allowlist_regex(&pattern);
     }
     if raw.is_empty() {
         None
     } else {
         Some(AllowMatcher::Literal(raw.to_string()))
     }
+}
+
+fn compile_allowlist_regex(pattern: &str) -> Option<AllowMatcher> {
+    if let Ok(regex) = regex::Regex::new(pattern) {
+        return Some(AllowMatcher::Linear(regex));
+    }
+    fancy_regex::RegexBuilder::new(pattern)
+        .backtrack_limit(FANCY_BACKTRACK_LIMIT)
+        .build()
+        .ok()
+        .map(AllowMatcher::Fancy)
 }
 
 /// Split a `/source/flags` JS-style regex literal into its source and flags, or `None` when the
@@ -400,13 +473,9 @@ fn regex_pattern_string(source: &str, flags: &str) -> String {
     }
 }
 
-fn collect_allowlist_spans(text: &str, allowlist: &[String]) -> Vec<(usize, usize)> {
-    let matchers: Vec<AllowMatcher> = allowlist
-        .iter()
-        .filter_map(|entry| compile_allowlist_entry(entry))
-        .collect();
+fn collect_allowlist_spans(text: &str, matchers: &[AllowMatcher]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
-    for matcher in &matchers {
+    for matcher in matchers {
         match matcher {
             AllowMatcher::Literal(literal) => {
                 let mut cursor = 0usize;
@@ -422,13 +491,20 @@ fn collect_allowlist_spans(text: &str, allowlist: &[String]) -> Vec<(usize, usiz
             }
             AllowMatcher::Linear(regex) => {
                 for matched in regex.find_iter(text) {
-                    spans.push((matched.start(), matched.end()));
+                    // Zero-width matches would suppress diagnostics anywhere across the document,
+                    // so only non-empty allowlist spans suppress.
+                    if matched.start() < matched.end() {
+                        spans.push((matched.start(), matched.end()));
+                    }
                 }
             }
             AllowMatcher::Fancy(regex) => {
                 for result in regex.find_iter(text) {
                     match result {
-                        Ok(matched) => spans.push((matched.start(), matched.end())),
+                        Ok(matched) if matched.start() < matched.end() => {
+                            spans.push((matched.start(), matched.end()));
+                        }
+                        Ok(_) => {}
                         Err(_) => break,
                     }
                 }
@@ -775,6 +851,61 @@ mod tests {
         let out = run(source, &filters, vec![diag("r", foobar), diag("r", baz)]);
         assert_eq!(rule_ids(&out), vec!["r"]);
         assert_eq!(out[0].span, baz);
+    }
+
+    #[test]
+    fn allowlist_zero_width_regexes_never_suppress_diagnostics() {
+        let source = "xfoox\n";
+        let whole = span_of(source, "xfoox");
+        for pattern in ["/z*/", "/(?=foo)/"] {
+            let filters = FilterConfig {
+                allowlist: vec![pattern.to_string()],
+                ..FilterConfig::default()
+            };
+            let out = run(source, &filters, vec![diag("r", whole)]);
+            assert_eq!(rule_ids(&out), vec!["r"], "pattern {pattern}");
+        }
+    }
+
+    #[test]
+    fn invalid_allowlist_patterns_reports_only_uncompilable_regex_literals() {
+        let allowlist = vec![
+            "literal".to_string(),
+            "/foo/i".to_string(),
+            "/[unclosed/".to_string(),
+            "/(/".to_string(),
+            "/usr/bin".to_string(),
+        ];
+        assert_eq!(
+            invalid_allowlist_patterns(&allowlist),
+            vec!["/[unclosed/", "/(/"]
+        );
+    }
+
+    #[test]
+    fn compiled_filter_config_reuses_allowlist_matchers_across_documents() {
+        let filters = FilterConfig {
+            allowlist: vec![
+                "SKIP".to_string(),
+                "/foo(?=bar)/".to_string(),
+                "/baz/i".to_string(),
+            ],
+            ..FilterConfig::default()
+        };
+        let compiled = CompiledFilterConfig::new(&filters);
+        for (source, needle) in [("SKIP it\n", "SKIP"), ("foobar\n", "foo"), ("BAZ\n", "BAZ")] {
+            let ast = crate::parse(source).expect("parse");
+            let bytes = tzlint_ast::to_archive(&ast).expect("archive");
+            let archived = tzlint_ast::access(&bytes).expect("access");
+            let mut diagnostics = vec![diag("r", span_of(source, needle))];
+            apply_compiled_filters_with_resolver(
+                archived,
+                &compiled,
+                identity_rule_id,
+                &mut diagnostics,
+            );
+            assert!(diagnostics.is_empty(), "source: {source:?}");
+        }
     }
 
     #[test]

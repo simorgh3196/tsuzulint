@@ -162,14 +162,12 @@ impl JaPrh {
             return rule;
         };
         for entry in entries {
-            let autofix = entry
-                .get("autofix")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let expected = match entry.get("expected").and_then(Value::as_str) {
-                Some(expected) => expected.to_string(),
-                None if !autofix => String::new(),
-                None => continue,
+            let raw_autofix = entry.get("autofix").and_then(Value::as_bool);
+            let raw_expected = entry.get("expected").and_then(Value::as_str);
+            let (expected, autofix) = match (raw_expected, raw_autofix) {
+                (Some(expected), autofix) => (expected.to_string(), autofix.unwrap_or(true)),
+                (None, Some(true)) => continue,
+                (None, None | Some(false)) => (String::new(), false),
             };
             let mut literals: Vec<String> = Vec::new();
             let mut regexes: Vec<CompiledRegex> = Vec::new();
@@ -745,6 +743,11 @@ pub fn normalize_js_regex(source: &str) -> String {
                     continue;
                 }
                 Some('u') => {
+                    if let Some((rewritten, end)) = rewrite_bare_high_with_low_class(&chars, i) {
+                        out.push_str(&rewritten);
+                        i = end;
+                        continue;
+                    }
                     if let Some((scalar, end)) = parse_bare_surrogate_pair(&chars, i) {
                         out.push_str(&format!("\\u{{{scalar:X}}}"));
                         i = end;
@@ -768,12 +771,17 @@ pub fn normalize_js_regex(source: &str) -> String {
                 }
             }
         }
-        if c == '['
-            && let Some((rewritten, end)) = rewrite_surrogate_class_pair(&chars, i)
-        {
-            out.push_str(&rewritten);
-            i = end;
-            continue;
+        if c == '[' {
+            if let Some((rewritten, end)) = rewrite_surrogate_class_pair(&chars, i) {
+                out.push_str(&rewritten);
+                i = end;
+                continue;
+            }
+            if let Some((rewritten, end)) = rewrite_high_class_with_bare_low(&chars, i) {
+                out.push_str(&rewritten);
+                i = end;
+                continue;
+            }
         }
         out.push(c);
         i += 1;
@@ -814,6 +822,33 @@ fn parse_hex4(chars: &[char], start: usize) -> Option<u32> {
         value = value * 16 + digit;
     }
     Some(value)
+}
+
+/// Rewrite a bare high surrogate followed by a low-surrogate character class
+/// (`\uD83D[\uDE00-\uDE4F]`) into a Rust Unicode scalar range.
+fn rewrite_bare_high_with_low_class(chars: &[char], start: usize) -> Option<(String, usize)> {
+    if chars.get(start) != Some(&'\\') || chars.get(start + 1) != Some(&'u') {
+        return None;
+    }
+    let high = parse_hex4(chars, start + 2)?;
+    if !(0xD800..=0xDBFF).contains(&high) {
+        return None;
+    }
+    let ((l_start, l_end), end) = parse_surrogate_class(chars, start + 6)?;
+    if !(0xDC00..=0xDFFF).contains(&l_start)
+        || !(0xDC00..=0xDFFF).contains(&l_end)
+        || l_start > l_end
+    {
+        return None;
+    }
+    let range_start = 0x10000 + ((high - 0xD800) << 10) + (l_start - 0xDC00);
+    let range_end = 0x10000 + ((high - 0xD800) << 10) + (l_end - 0xDC00);
+    let rewritten = if range_start == range_end {
+        format!("\\u{{{range_start:X}}}")
+    } else {
+        format!("[\\u{{{range_start:X}}}-\\u{{{range_end:X}}}]")
+    };
+    Some((rewritten, end))
 }
 
 /// Parse a bare `\uD840\uDC00` surrogate pair at `start` into one Unicode scalar.
@@ -904,6 +939,42 @@ fn rewrite_surrogate_class_pair(chars: &[char], start: usize) -> Option<(String,
         alternatives.push_str(&format!("[\\u{{{range_start:X}}}-\\u{{{range_end:X}}}]"));
     }
     Some((format!("(?:{alternatives})"), low_end))
+}
+
+/// Rewrite a high-surrogate character class followed by a bare low surrogate
+/// (`[\uD840-\uD87F]\uDC00`) into alternated Rust Unicode scalars.
+fn rewrite_high_class_with_bare_low(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let ((h_start, h_end), high_end) = parse_surrogate_class(chars, start)?;
+    if !(0xD800..=0xDBFF).contains(&h_start)
+        || !(0xD800..=0xDBFF).contains(&h_end)
+        || h_start > h_end
+    {
+        return None;
+    }
+    if chars.get(high_end) != Some(&'\\') || chars.get(high_end + 1) != Some(&'u') {
+        return None;
+    }
+    let low = parse_hex4(chars, high_end + 2)?;
+    if !(0xDC00..=0xDFFF).contains(&low) {
+        return None;
+    }
+    let end = high_end + 6;
+    if h_start == h_end {
+        let scalar = 0x10000 + ((h_start - 0xD800) << 10) + (low - 0xDC00);
+        return Some((format!("\\u{{{scalar:X}}}"), end));
+    }
+    if h_end - h_start >= 64 {
+        return None;
+    }
+    let mut alternatives = String::new();
+    for high in h_start..=h_end {
+        let scalar = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+        if !alternatives.is_empty() {
+            alternatives.push('|');
+        }
+        alternatives.push_str(&format!("\\u{{{scalar:X}}}"));
+    }
+    Some((format!("(?:{alternatives})"), end))
 }
 
 /// Validate every regex pattern in `options.terms` — from `regexPatterns` or `/source/flags` in
@@ -1685,6 +1756,41 @@ mod tests {
     }
 
     #[test]
+    fn normalize_js_regex_converts_mixed_surrogate_pairs() {
+        assert_eq!(
+            normalize_js_regex(r"\uD83D[\uDE00-\uDE4F]"),
+            r"[\u{1F600}-\u{1F64F}]"
+        );
+        assert_eq!(normalize_js_regex(r"\uD83D[\uDE00]"), r"\u{1F600}");
+        let high_class = normalize_js_regex(r"[\uD840-\uD87F]\uDC00");
+        assert!(high_class.starts_with("(?:"), "{high_class}");
+        assert!(high_class.contains(r"\u{20000}"), "{high_class}");
+        assert!(high_class.contains(r"\u{2FC00}"), "{high_class}");
+        assert!(!high_class.contains(r"\uD840"), "{high_class}");
+        assert!(!high_class.contains(r"\uDC00"), "{high_class}");
+        assert_eq!(normalize_js_regex(r"[\uD83D]\uDE00"), r"\u{1F600}");
+    }
+
+    #[test]
+    fn mixed_surrogate_pair_patterns_compile_and_match() {
+        let options = json!({
+            "terms": [
+                {
+                    "patterns": [r"/\uD83D[\uDE00-\uDE4F]/", r"/[\uD840-\uD87F]\uDC00/"],
+                    "autofix": false
+                }
+            ]
+        });
+        assert!(validate_term_options(&options).is_empty());
+
+        assert!(regex_matches(r"\uD83D[\uDE00-\uDE4F]", "\u{1F600}"));
+        assert!(!regex_matches(r"\uD83D[\uDE00-\uDE4F]", "\u{1F650}"));
+        assert!(regex_matches(r"[\uD840-\uD87F]\uDC00", "\u{20000}"));
+        assert!(regex_matches(r"[\uD840-\uD87F]\uDC00", "\u{2FC00}"));
+        assert!(!regex_matches(r"[\uD840-\uD87F]\uDC00", "\u{20100}"));
+    }
+
+    #[test]
     fn smarthr_surrogate_and_lookbehind_patterns_compile_and_match() {
         let patterns = [
             r"(?<![々〇〻\u3400-\u9FFF\uF900-\uFAFF]|[\uD840-\uD87F][\uDC00-\uDFFF])側([にへが])",
@@ -1785,6 +1891,21 @@ mod tests {
                 .any(|d| d.message.contains("禁止表現") && d.message.contains("FIXME42")),
             "{diags:?}"
         );
+    }
+
+    #[test]
+    fn inline_term_without_expected_matches_raw_term_entry_semantics() {
+        let rule = rule_with(json!([{ "patterns": ["TODO"] }]));
+        let diags = diagnose(&rule, "TODO\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].fixes.is_empty(), "{diags:?}");
+        assert!(
+            diags[0].message.contains("禁止表現") && diags[0].message.contains("TODO"),
+            "{diags:?}"
+        );
+
+        let skipped = rule_with(json!([{ "patterns": ["TODO"], "autofix": true }]));
+        assert!(diagnose(&skipped, "TODO\n").is_empty());
     }
 
     #[test]

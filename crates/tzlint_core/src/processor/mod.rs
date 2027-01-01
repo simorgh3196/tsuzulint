@@ -11,6 +11,7 @@ use crate::ParseError;
 use crate::config::FilterConfig;
 use crate::coords::FileOffset;
 use crate::engine::{EnginePlan, EngineScratch};
+use crate::filter::CompiledFilterConfig;
 use crate::plugin::PluginRule;
 
 /// A format-specific parser. Adding a new format = implement this trait and register it in
@@ -144,8 +145,9 @@ pub struct RegionRules {
     columns: Vec<ColumnRuleSet>,
     /// Plugins dispatched once per linted AST (document or cell) alongside the native rules.
     plugins: Vec<Arc<dyn PluginRule>>,
-    /// Diagnostic filters applied by the single dispatch after native + plugin rules run.
-    filters: FilterConfig,
+    /// Precompiled diagnostic filters applied by the single dispatch after native + plugin rules
+    /// run, reused across every document and CSV/TSV cell.
+    filters: CompiledFilterConfig,
     /// Rule-id canonicalizer used by comment directives (e.g. `MD001` → `heading-increment`).
     rule_id_resolver: crate::filter::RuleIdResolver,
 }
@@ -170,15 +172,18 @@ impl RegionRules {
             base,
             columns: Vec::new(),
             plugins: Vec::new(),
-            filters: FilterConfig::default(),
+            filters: CompiledFilterConfig::new(&FilterConfig::default()),
             rule_id_resolver: crate::filter::identity_rule_id,
         }
     }
 
     /// Attach diagnostic filtering to every region (builder style).
+    ///
+    /// The allowlist matchers are compiled once here and reused across every document/cell linted
+    /// with this rule set.
     #[must_use]
     pub fn with_filters(mut self, filters: FilterConfig) -> Self {
-        self.filters = filters;
+        self.filters = CompiledFilterConfig::new(&filters);
         self
     }
 
@@ -192,7 +197,7 @@ impl RegionRules {
     /// The diagnostic filters applied by this rule set.
     #[must_use]
     pub fn filters(&self) -> &FilterConfig {
-        &self.filters
+        self.filters.config()
     }
 
     /// The rule-id alias resolver applied by comment directives.
@@ -439,7 +444,7 @@ pub fn lint_document(
     let processor = registry.for_ext(ext);
     let parsed = processor.parse(source, processor_cfg)?;
     let filter_ctx = FilterContext {
-        config: rules.filters(),
+        compiled: &rules.filters,
         resolve_rule_id: rules.rule_id_resolver(),
     };
     let mut diagnostics = Vec::new();
@@ -524,7 +529,7 @@ pub fn lint_document(
 /// reconciling that with the whole-`RegionRules` cache fingerprint is deferred (see design §16).
 #[derive(Clone, Copy)]
 struct FilterContext<'a> {
-    config: &'a FilterConfig,
+    compiled: &'a CompiledFilterConfig,
     resolve_rule_id: crate::filter::RuleIdResolver,
 }
 
@@ -612,9 +617,9 @@ fn lint_ast_into(
         out.extend(diagnostics);
     }
     let mut added = out.split_off(before);
-    crate::filter::apply_filters_with_resolver(
+    crate::filter::apply_compiled_filters_with_resolver(
         archived,
-        filter_ctx.config,
+        filter_ctx.compiled,
         filter_ctx.resolve_rule_id,
         &mut added,
     );

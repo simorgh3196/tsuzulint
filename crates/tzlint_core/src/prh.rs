@@ -163,7 +163,7 @@ pub struct TermEntry {
     pub message: Option<String>,
     /// Whether to emit autofix edits (default: `true` when `expected` is provided; `false` when
     /// `expected` is omitted).
-    #[serde(default = "default_autofix", skip_serializing_if = "is_true")]
+    #[serde(skip_serializing_if = "is_true")]
     pub autofix: bool,
     /// Test cases asserting that rewriting `from` produces `to`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -445,7 +445,27 @@ fn classify_yaml_mapping(map: &yaml_serde::Mapping) -> YamlDictionaryKind {
         return YamlDictionaryKind::Prh;
     }
     if let Some(rules_val) = yaml_map_get(map, "rules") {
+        // prh-exclusive top-level signals win over anything inside `rules`.
+        if has("imports") || has("version") {
+            return YamlDictionaryKind::Prh;
+        }
         if let Some(items) = rules_val.as_sequence() {
+            // prh-exclusive rule signals (shorthand strings and prh-only keys) win too, so a prh
+            // rule carrying an unknown `description:` or omitting `expected` stays Prh.
+            let has_prh_signal = items.iter().any(|item| {
+                if item.as_str().is_some() {
+                    return true;
+                }
+                let Some(entry) = item.as_mapping() else {
+                    return false;
+                };
+                ["prh", "options", "regexpMustEmpty"]
+                    .iter()
+                    .any(|k| yaml_map_has_key(entry, k))
+            });
+            if has_prh_signal {
+                return YamlDictionaryKind::Prh;
+            }
             let looks_proofdict = items.iter().any(|item| {
                 let Some(entry) = item.as_mapping() else {
                     return false;
@@ -1674,5 +1694,45 @@ mod tests {
             detect_yaml_dictionary_kind(bare_prohibited),
             YamlDictionaryKind::Proofdict
         );
+    }
+
+    #[test]
+    fn detect_yaml_dictionary_kind_keeps_legacy_prh_with_rules_wrapper() {
+        // A prh.yml with `version`/`imports` stays Prh even when a rule has a Proofdict-like field.
+        let with_description = "version: 1\nimports:\n  - ./base.yml\nrules:\n  - expected: JavaScript\n    pattern: Javascript\n    description: use JavaScript\n";
+        assert_eq!(
+            detect_yaml_dictionary_kind(with_description),
+            YamlDictionaryKind::Prh
+        );
+        let dict = parse_prh(with_description).expect("parses prh");
+        assert_eq!(dict.version, Some(1));
+        assert_eq!(dict.imports.len(), 1);
+        assert_eq!(dict.imports[0].path, "./base.yml");
+        assert_eq!(dict.rules.len(), 1);
+        assert_eq!(dict.rules[0].expected, "JavaScript");
+
+        // A prh rule missing `expected` under `version`/`imports` stays Prh (not Proofdict).
+        let missing_expected = "version: 1\nimports: [base.yml]\nrules:\n  - patterns: [TODO]\n";
+        assert_eq!(
+            detect_yaml_dictionary_kind(missing_expected),
+            YamlDictionaryKind::Prh
+        );
+
+        // prh-specific rule keys and bare string shorthand rules also classify as Prh.
+        let with_prh_key = "rules:\n  - expected: Foo\n    pattern: foo\n    prh: use Foo\n";
+        assert_eq!(
+            detect_yaml_dictionary_kind(with_prh_key),
+            YamlDictionaryKind::Prh
+        );
+        let options_and_shorthand = "rules:\n  - expected: Foo\n    pattern: foo\n    options:\n      wordBoundary: false\n  - Cookie\n";
+        assert_eq!(
+            detect_yaml_dictionary_kind(options_and_shorthand),
+            YamlDictionaryKind::Prh
+        );
+        let dict = parse_prh(options_and_shorthand).expect("parses prh");
+        assert_eq!(dict.rules.len(), 2);
+        assert_eq!(dict.rules[0].word_boundary, Some(false));
+        assert_eq!(dict.rules[1].expected, "Cookie");
+        assert!(dict.rules[1].derived_from_expected);
     }
 }
