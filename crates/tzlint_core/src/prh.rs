@@ -378,6 +378,31 @@ pub fn parse_proofdict(text: &str, is_json: bool) -> Result<TermDictionary, PrhE
     })
 }
 
+/// Whether a JSON/JSONC dictionary text declares the top-level keys of the extended TsuzuLint
+/// [`TermDictionary`] format (`terms`, or `imports`/`version` without a Proofdict `rules` key).
+///
+/// Inspecting top-level JSON keys before deserializing lets callers commit to
+/// [`parse_term_dictionary`] and surface its validation errors instead of silently falling back to
+/// [`parse_proofdict`] (which ignores unknown keys such as `terms`).
+#[must_use]
+pub fn is_json_term_dictionary(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.trim().is_empty() {
+        return false;
+    }
+    let stripped = crate::config::strip_jsonc(text);
+    if stripped.trim().is_empty() {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&stripped)
+    else {
+        return false;
+    };
+    map.contains_key("terms")
+        || ((map.contains_key("imports") || map.contains_key("version"))
+            && !map.contains_key("rules"))
+}
+
 /// Which YAML terminology dictionary format a document represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YamlDictionaryKind {

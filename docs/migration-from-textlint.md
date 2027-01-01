@@ -47,8 +47,8 @@ A typical Japanese `.textlintrc`:
   },
   "filters": {
     "comments": true,
-    "node-types": ["blockquote"],
-    "allowlist": ["固有表現", "/https?:\\/\\/\\S+/"]
+    "node-types": { "nodeTypes": ["BlockQuote"] },
+    "allowlist": { "allow": ["固有表現", "/https?:\\/\\/\\S+/"] }
   }
 }
 ```

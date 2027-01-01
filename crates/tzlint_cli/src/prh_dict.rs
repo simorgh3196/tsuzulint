@@ -19,9 +19,9 @@ use serde_json::{Value, json};
 use tzlint_core::io::MAX_CONFIG;
 use tzlint_core::{
     Config, Host, PrhDictionary, PrhIgnoreRule, PrhImport, PrhPattern, RuleSetting, TermDictionary,
-    TermEntry, YamlDictionaryKind, detect_yaml_dictionary_kind, parse_pattern_rules, parse_prh,
-    parse_prh_pattern_str, parse_proofdict, parse_term_dictionary, prh_rule_to_term_entry,
-    prh_to_term_dictionary,
+    TermEntry, YamlDictionaryKind, detect_yaml_dictionary_kind, is_json_term_dictionary,
+    parse_pattern_rules, parse_prh, parse_prh_pattern_str, parse_proofdict, parse_term_dictionary,
+    prh_rule_to_term_entry, prh_to_term_dictionary,
 };
 use tzlint_pdk::RuleId;
 use tzlint_rules::rules::ja_prh::validate_term_options;
@@ -243,20 +243,16 @@ fn parse_dictionary(path: &Path, text: &str) -> Result<LoadedDictionary, String>
     }
 }
 
-/// Parse a JSON/JSONC dictionary: extended terminology dictionary when it declares its own
-/// fields, otherwise Proofdict, with extended parsing as the final lenient fallback.
+/// Parse a JSON/JSONC dictionary: inspect top-level keys first so extended terminology
+/// dictionaries commit to [`parse_term_dictionary`] and surface validation errors instead of
+/// silently falling back to Proofdict (which ignores unknown keys like `terms`).
 fn parse_json_dictionary(text: &str) -> Result<LoadedDictionary, String> {
-    if let Ok(dict) = parse_term_dictionary(text, true)
-        && (!dict.terms.is_empty() || !dict.imports.is_empty() || dict.version.is_some())
-    {
+    if is_json_term_dictionary(text) {
+        let dict = parse_term_dictionary(text, true).map_err(|e| e.to_string())?;
         return term_dictionary_to_loaded(dict);
     }
-    match parse_proofdict(text, true) {
-        Ok(dict) => term_dictionary_to_loaded(dict),
-        Err(proof_error) => parse_term_dictionary(text, true)
-            .map_err(|_| proof_error.to_string())
-            .and_then(term_dictionary_to_loaded),
-    }
+    let dict = parse_proofdict(text, true).map_err(|e| e.to_string())?;
+    term_dictionary_to_loaded(dict)
 }
 
 /// Convert an extended term dictionary into the loader's common shape.
@@ -396,9 +392,7 @@ pub fn migrate_prh_text(path: &Path, text: &str) -> Result<Migrated, String> {
         .and_then(OsStr::to_str)
         .map(str::to_ascii_lowercase);
     if matches!(ext.as_deref(), Some("json" | "jsonc")) {
-        if let Ok(dict) = parse_term_dictionary(text, true)
-            && (!dict.terms.is_empty() || !dict.imports.is_empty() || dict.version.is_some())
-        {
+        if is_json_term_dictionary(text) {
             return Err(already_extended_error());
         }
         let dictionary = parse_proofdict(text, true).map_err(|e| e.to_string())?;
@@ -1119,5 +1113,32 @@ mod tests {
         assert!(!had_error, "{}", String::from_utf8_lossy(&stderr));
         assert_eq!(terms.len(), 1);
         assert_eq!(terms[0]["autofix"], false);
+    }
+
+    #[test]
+    fn invalid_extended_json_dictionary_preserves_parse_error_without_proofdict_fallback() {
+        let bad_json = r#"{
+            "terms": [
+                { "expected": "JavaScript", "patterns": ["Javascript"] },
+                { "patterns": ["TODO"], "autofix": true }
+            ]
+        }"#;
+        let host = MapHost::new(&[("/work/terms.json", bad_json)]);
+        let mut stderr = Vec::new();
+        let (terms, had_error) = load_terms_from_paths(
+            &["terms.json".to_string()],
+            &host,
+            Path::new("/work"),
+            &mut stderr,
+        );
+        assert!(had_error, "validation error must not be swallowed");
+        assert!(terms.is_empty());
+        let note = String::from_utf8_lossy(&stderr);
+        assert!(note.contains("expected"), "{note}");
+
+        let err = migrate_prh_text(Path::new("/work/terms.json"), bad_json)
+            .err()
+            .expect("already extended JSON should be rejected");
+        assert!(err.contains("already uses the extended"), "{err}");
     }
 }

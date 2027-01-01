@@ -905,6 +905,16 @@ fn parse_hex4(chars: &[char], start: usize) -> Option<u32> {
     Some(value)
 }
 
+/// Whether a surrogate-pair expression ending at `end` is immediately followed by a regex
+/// quantifier (`*`, `+`, `?`, `{`).
+///
+/// In JavaScript regexes without `/u`, a quantifier attached directly to the trailing low
+/// surrogate applies only to the low surrogate, not to the whole surrogate pair; rewriting the
+/// pair to one scalar would change the quantifier's target.
+fn has_following_quantifier(chars: &[char], end: usize) -> bool {
+    matches!(chars.get(end), Some('*' | '+' | '?' | '{'))
+}
+
 /// Rewrite a bare high surrogate followed by a low-surrogate character class
 /// (`\uD83D[\uDE00-\uDE4F]`) into a Rust Unicode scalar range.
 fn rewrite_bare_high_with_low_class(chars: &[char], start: usize) -> Option<(String, usize)> {
@@ -919,6 +929,7 @@ fn rewrite_bare_high_with_low_class(chars: &[char], start: usize) -> Option<(Str
     if !(0xDC00..=0xDFFF).contains(&l_start)
         || !(0xDC00..=0xDFFF).contains(&l_end)
         || l_start > l_end
+        || has_following_quantifier(chars, end)
     {
         return None;
     }
@@ -949,8 +960,12 @@ fn parse_bare_surrogate_pair(chars: &[char], start: usize) -> Option<(u32, usize
     if !(0xDC00..=0xDFFF).contains(&low) {
         return None;
     }
+    let end = low_start + 6;
+    if has_following_quantifier(chars, end) {
+        return None;
+    }
     let scalar = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
-    Some((scalar, low_start + 6))
+    Some((scalar, end))
 }
 
 /// Parse one bracketed surrogate class `[\uHHHH]` / `[\uHHHH-\uLLLL]` starting at `start`.
@@ -996,6 +1011,7 @@ fn rewrite_surrogate_class_pair(chars: &[char], start: usize) -> Option<(String,
     if !(0xDC00..=0xDFFF).contains(&l_start)
         || !(0xDC00..=0xDFFF).contains(&l_end)
         || l_start > l_end
+        || has_following_quantifier(chars, low_end)
     {
         return None;
     }
@@ -1040,6 +1056,9 @@ fn rewrite_high_class_with_bare_low(chars: &[char], start: usize) -> Option<(Str
         return None;
     }
     let end = high_end + 6;
+    if has_following_quantifier(chars, end) {
+        return None;
+    }
     if h_start == h_end {
         let scalar = 0x10000 + ((h_start - 0xD800) << 10) + (low - 0xDC00);
         return Some((format!("\\u{{{scalar:X}}}"), end));
@@ -2131,5 +2150,34 @@ mod tests {
             }]
         });
         assert!(verify_term_specs(&options).is_empty());
+    }
+
+    #[test]
+    fn surrogate_pair_with_trailing_quantifier_is_not_rewritten_but_grouped_pair_is() {
+        for bad in [
+            r"/\uD83D[\uDE00]{2}/",
+            r"/[\uD83D]\uDE00{2}/",
+            r"/\uD83D\uDE00+/",
+            r"/[\uD840-\uD87F][\uDC00-\uDFFF]+/",
+        ] {
+            let options = json!({
+                "terms": [{ "expected": "X", "patterns": [bad] }]
+            });
+            assert_eq!(
+                validate_term_options(&options).len(),
+                1,
+                "{bad} must fail validation instead of changing quantifier semantics"
+            );
+            let rule = JaPrh::from_options(&options);
+            assert!(diagnose(&rule, "😀😀\n").is_empty(), "{bad}");
+        }
+
+        let grouped = rule_with(json!([{
+            "expected": "X",
+            "patterns": [r"/(?:\uD83D[\uDE00]){2}/"]
+        }]));
+        let diags = diagnose(&grouped, "😀😀\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].fixes[0].replacement, "X");
     }
 }
