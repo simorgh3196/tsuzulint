@@ -17,18 +17,23 @@
   configuration and enable alias-expansion ("billion laughs") memory-exhaustion that the
   config size cap cannot bound.
 - **Validation:** serde `deny_unknown_fields` — an unknown top-level key is an error. Accepted
-  top-level keys are: `language`, `message-language`, `rules`, `extends`, `formats`,
-  `morphology`, and `plugins` (see below). Keys in the dynamic `rules` map that are not built-in
-  rule ids (or configured plugin rule ids) are not an error but are **warned** by the CLI
-  (`note: config references unknown rule '…'`), so a typo is surfaced rather than silently
-  ignored.
-- **Activation model (opt-out):** every built-in rule is **on by default**, except the
-  deprecated markdownlint rules (`first-heading-h1`/MD002, `ul-start-left`/MD006) and the opt-in
-  Japanese spacing rules (`ja-space-*` / `ja-no-space-*`), which are **off** unless enabled. A bare
-  `tzlint lint` runs the default-enabled set; a `rules` entry set to `false` disables that rule and
-  `true` (or an options object) can enable a default-off one. Plugin rules use the same model with
-  their per-rule `default_enabled` metadata (`false` makes a plugin rule opt-in). So configuration
-  *narrows* the default set, or opts into a default-off rule.
+  top-level keys are: `language`, `message-language`, `default-rules`, `rules`, `extends`,
+  `formats`, `morphology`, `plugins`, and `filters` (see below). Keys in the dynamic `rules` map
+  that are not built-in rule ids (or configured plugin rule ids) are not an error but are
+  **warned** by the CLI (`note: config references unknown rule '…'`), so a typo is surfaced rather
+  than silently ignored.
+- **Activation model (opt-out by default; opt-in with `default-rules: false`):** every built-in
+  rule is **on by default**, except the deprecated markdownlint rules
+  (`first-heading-h1`/MD002, `ul-start-left`/MD006) and the opt-in Japanese spacing rules
+  (`ja-space-*` / `ja-no-space-*`), which are **off** unless enabled. A bare `tzlint lint` runs the
+  default-enabled set; a `rules` entry set to `false` disables that rule and `true` (or an options
+  object) can enable a default-off one. Setting `"default-rules": false` switches built-ins to
+  **opt-in** mode: only rules enabled via `extends` or `rules` run (see
+  [`default-rules`](#default-rules--opt-in-activation)). Plugin rules use their per-rule
+  `default_enabled` metadata (`false` makes a plugin rule opt-in), and explicitly configured
+  `plugins` entries remain active according to that metadata even in opt-in mode unless disabled
+  in `rules` (`"ns/rule": false`). So configuration *narrows* the default set, opts into a
+  default-off rule, or flips the whole built-in set to opt-in.
 - **Rules:** map of `rule-id` → `false` (off) | `true` (on, defaults) | `{ severity?, options? }`.
   `severity` is one of `error` | `warning` | `info` | `hint` (overrides the rule's default);
   `options` is arbitrary JSON routed into the rule (each rule reads the keys it understands and
@@ -42,6 +47,10 @@
   collision). Built-in presets:
   - `ja-basic` — `no-hankaku-kana`, `no-mixed-zenkaku-hankaku-alphabet`, `no-nfd`,
     `no-zero-width-spaces`, `ja-no-mixed-period`.
+  - `ja-spacing` — the seven opt-in Japanese spacing rules (`ja-space-between-half-and-full-width`,
+    `ja-space-around-code`, `ja-space-around-link`, `ja-space-after-exclamation`,
+    `ja-space-after-question`, `ja-no-space-between-full-width`, `ja-no-space-around-parentheses`),
+    all enabled with default options.
   - `ja-technical-writing` — full parity with the upstream 23-rule
     [`textlint-rule-preset-ja-technical-writing`](https://github.com/textlint-ja/textlint-rule-preset-ja-technical-writing),
     plus the tsuzulint-original `no-mixed-zenkaku-hankaku-alphabet` (no upstream counterpart) —
@@ -58,12 +67,17 @@
     the full rule-name mapping.
 
   The `ja-*` presets imply `language: ja` (your own `language` overrides it), so their Japanese
-  rules run out of the box. Because activation is opt-out, a preset does **not** restrict *which*
-  rules run — every default-enabled built-in rule is already on, so a preset effectively supplies
-  **options and severities** for the rules it names (default-off rules stay off unless you enable
-  them). To run a narrower set, disable the unwanted rules explicitly. The morphology-backed style rules `ja-technical-writing` enables are no-ops until a
-  [`morphology`](#morphology--dictionary-for-morphology-dependent-rules) dictionary is configured
-  (the engine skips them), so a preset never *silently requires* one.
+  rules run out of the box. Under the default opt-out mode (`default-rules: true`), a preset does
+  **not** restrict *which* rules run — every default-enabled built-in rule is already on, so a
+  preset effectively supplies **options and severities** for the rules it names (default-off
+  rules stay off unless you enable them). Under `default-rules: false`, the rules contributed by
+  `extends` (layered left to right, with this file's `rules` overriding by id) are the active built-in
+  set. To run a narrower set under the default opt-out mode, disable the unwanted rules explicitly.
+  The morphology-backed style rules `ja-technical-writing` enables are no-ops only when morphology
+  is unavailable: on the native CLI/LSP the built-in default IPADIC dictionary is provisioned
+  automatically when an active rule needs Japanese (see
+  [`morphology`](#morphology--dictionary-for-morphology-dependent-rules)); in wasm the host must
+  register a dictionary, or set `morphology: false` to skip morphology rules.
 - **Language:** `language` (e.g. `ja`) and `message-language` (the diagnostic locale,
   independent of the document language). Config keys are kebab-case (`message-language`).
   `language` also **scopes** which rules run: a JA-only rule (e.g. `sentence-length`, `max-ten`,
@@ -90,28 +104,53 @@
   } } } }
   ```
 
-  External dictionaries may be legacy [`prh`](https://github.com/prh/prh) `.prh.yml` files
-  (`version` / `imports` / `rules`) or the extended TsuzuLint terminology dictionary in YAML
-  (`terms:`) or JSONC (`terms`). A `.prh.yml` dictionary honors `imports` (including the object
-  form's `disableImports` and `ignoreRules`), shorthand / `expected`-only rules (deriving
-  case-/width-variant patterns), `pattern`/`patterns`, `options.wordBoundary`,
-  `regexpMustEmpty`, `specs`, and the optional `prh` message. The extended dictionary supports
-  `version` / `imports` / `terms` with the full term-entry fields above (`message`, `allow`,
-  `autofix`, `regexPatterns`, …).
+  External dictionaries are auto-detected from their extension/name and structure and may be any
+  of these formats (they can be mixed in one `dictionaries` list):
+
+  - **Legacy [`prh`](https://github.com/prh/prh)** `.prh.yml` / `.prh.yaml` files (`version` /
+    `imports` / `rules`). Honors `imports` (including object-form `disableImports` and
+    `ignoreRules`), shorthand / `expected`-only rules (deriving case-/width-variant patterns),
+    `pattern`/`patterns` (each accepting either a scalar or a list, including scalar
+    `patterns:`), `options.wordBoundary`, `regexpMustEmpty`, `specs`, and the optional `prh`
+    message. JavaScript regexes using UTF-16 surrogate-pair character classes (e.g.
+    `[\uD840-\uD87F][\uDC00-\uDFFF]`) are normalized to equivalent Unicode scalar ranges, and
+    JavaScript `\/` escapes are handled before compilation.
+  - **Extended TsuzuLint terminology** in YAML (`terms:`) or JSONC (`terms`, `.json`/`.jsonc`):
+    `version` / `imports` / `terms` with the full term-entry fields above (`message`, `allow`,
+    `autofix`, `regexPatterns`, …).
+  - **Proofdict** in YAML or JSON/JSONC: a YAML single entry, sequence, or multi-document
+    `---`/`...` stream; JSON/JSONC an object/single entry, array, or `{ "rules": [...] }`
+    wrapper. Maps Proofdict `description` → `message`, `allows` → `allow`, and `specs` → `specs`;
+    `pattern` / `patterns` / `allows` accept either a scalar or a list. An omitted `expected`
+    becomes a diagnostic-only entry (`autofix: false`).
+  - **`@textlint-rule/textlint-rule-pattern`** `pattern-rules.yml` files: a top-level `patterns`
+    list of `{ pattern, message }` entries, each loaded as a diagnostic-only term
+    (`expected: ""`, `autofix: false`).
 
   A term's `expected` is the replacement (a `$1`-style template for a regex match), and a pattern
-  written `/source/flags` is a regex. Regex matching uses a hybrid engine: standard patterns run on
-  `regex` (worst-case `O(m*n)` matching, so ReDoS is impossible, with full Unicode support
+  written `/source/flags` is a regex. A term's `allow` entries suppress matches: a literal string
+  suppresses a match contained in an occurrence of that string; a `/source/flags` regex suppresses
+  matches overlapping an allow match; and the Proofdict placeholder `{{COMBINATION_WORD}}`
+  suppresses matches immediately adjacent to `-` or `_` (e.g. `node-webkit`, `webkit-transform`).
+  Entries with `autofix: false`, or an omitted `expected` (which implies `autofix: false` in
+  dictionaries), are diagnostic-only: they report diagnostics with zero fixes, using `message` or a
+  prohibited-expression fallback message. In the extended dictionary format, omitting `expected`
+  together with `autofix: true` is rejected. Regex matching uses a hybrid engine: standard patterns
+  run on `regex` (worst-case `O(m*n)` matching, so ReDoS is impossible, with full Unicode support
   including `\p{…}` property classes), and patterns that need lookaround or backreferences fall
   back to `fancy-regex` bounded by a backtrack step limit. A pattern neither engine can compile is
   skipped and reported as a `warning:` on stderr rather than silently ignored. A dictionary that
   cannot be read or parsed is reported on stderr and skipped (lint still runs). Dictionaries are
   loaded at `lint`/`fix` time, not for `tzlint rules`.
 
-  Two helper subcommands cover migration and validation: `tzlint prh migrate <file.prh.yml>`
-  converts a legacy prh dictionary to the extended format (YAML by default, `--json` for JSONC, or
-  `--output` to a file), and `tzlint prh verify <paths…>` resolves imports and checks that every
-  regex compiles and every `specs` case passes (exit `1` on failures, `2` on read/parse errors).
+  Two helper subcommands cover migration and validation: `tzlint prh migrate <file>` converts a
+  legacy prh `.prh.yml`, a Proofdict dictionary, or a `pattern-rules.yml` file to the extended
+  format (YAML by default; `--json`, or an `--output` path ending in `.json`/`.jsonc`, writes JSON;
+  `--output <path>` writes to a file, refusing to overwrite without `--force`; import options the
+  extended format cannot express are reported as notes on stderr). `tzlint prh verify <paths…>`
+  resolves imports and checks that every regex compiles and every `specs` case passes across all
+  supported dictionary formats (exit `0` clean, `1` on regex/spec failures, `2` on read/parse
+  errors).
 - **JSON Schema:** a Draft 2020-12 schema is published as `tzlint_core::CONFIG_SCHEMA`
   (`$id` `https://tsuzulint.dev/schema/config/v1.json`) for editor completion/validation and
   CLI emission. It describes the **JSON-level** contract and is intentionally stricter than the
@@ -121,21 +160,51 @@
 - **Cache:** an in-memory document cache (skips re-linting unchanged content within a run) plus
   a persistent on-disk cache written to `.tzlintcache` in the working directory, so a repeat run
   over unchanged files skips parse+lint. `--no-cache` disables both. The cache key is
-  `blake3(content)` + the full config + rule versions + parser/engine version + a morphology
-  dictionary fingerprint (the pins of the dictionaries active for the run), so any change that
-  could alter diagnostics — including a dictionary upgrade — invalidates the entry. A cache
-  read/write failure only warns; results are unaffected.
+  `blake3(content)` + the full config (including `default-rules`, `plugins`, and non-default
+  `filters`) + rule versions + parser/engine version + a morphology dictionary fingerprint (the
+  pins of the dictionaries active for the run, or empty when morphology is unavailable/disabled),
+  so any change that could alter diagnostics — including a dictionary upgrade — invalidates the
+  entry. A cache read/write failure only warns; results are unaffected.
+
+## `default-rules` — opt-in activation
+
+Top-level boolean `default-rules` (default `true`) controls how built-in rules are activated:
+
+- **`true` (default) — opt-out:** built-in default-on rules run unless a `rules` entry sets them
+  to `false`. The deprecated markdownlint rules and the opt-in Japanese spacing rules stay off
+  unless enabled. This is the classic TsuzuLint behavior.
+- **`false` — opt-in:** built-in rules absent from the resolved `rules` map (after `extends`
+  preset layering) stay off. Only rules enabled via `extends` or `rules` run — useful when
+  migrating from textlint's opt-in model:
+
+  ```jsonc
+  {
+    "default-rules": false,
+    "extends": ["ja-technical-writing", "ja-spacing"],
+    "rules": {
+      "no-exclamation-question-mark": false,
+      "sentence-length": { "options": { "max": 120 } }
+    }
+  }
+  ```
+
+Explicit `plugins` entries stay active according to their per-rule `default_enabled` metadata in
+both modes unless disabled in `rules` (`"ns/rule": false`), since listing a `.wasm` path under
+`plugins` is already explicit opt-in. `default-rules` is folded into the config cache fingerprint,
+and applies identically to CLI `lint`/`fix`/`rules`, LSP, `tzlint::Linter`, `tzlint_wasm`, and
+CSV/TSV column overlays.
 
 ## Built-in rules
 
-Every built-in rule is **on by default** (opt-out), except the deprecated markdownlint rules and
-the opt-in Japanese spacing rules; disable one with `rule-id: false`, and enable a default-off one
-with `rule-id: true` or an options object. The rules are grouped by scoping (see *Language* above):
-**language-neutral** rules always run, while the **Japanese** rules run only when the document
-language is Japanese. The morphology-backed group is inert until a
-[`morphology`](#morphology--dictionary-for-morphology-dependent-rules) dictionary is configured
-(the engine skips those rules otherwise). Use `tzlint rules list` for the resolved on/off +
-severity and `tzlint rules explain <id>` for one rule's effective options.
+Every built-in rule is **on by default** (opt-out) unless `default-rules: false` makes built-ins
+opt-in, except the deprecated markdownlint rules and the opt-in Japanese spacing rules; disable
+one with `rule-id: false`, and enable a default-off one with `rule-id: true` or an options object.
+The rules are grouped by scoping (see *Language* above): **language-neutral** rules always run,
+while the **Japanese** rules run only when the document language is Japanese. The morphology-backed
+group requires a dictionary: on the native CLI/LSP the default IPADIC dictionary is auto-provisioned
+in Auto mode when an active rule needs Japanese; in wasm the host registers one; setting
+`morphology: false` (or `--no-default-dictionary`) skips the group. Use `tzlint rules list` for the
+resolved on/off + severity and `tzlint rules explain <id>` for one rule's effective options.
 
 This catalog lists **all** built-in rules, which is not the same as preset membership: `no-todo` is
 a standalone rule (not in `ja-technical-writing`, and not an upstream textlint-preset rule), `ja-prh`
@@ -178,8 +247,9 @@ tsuzulint-original that *is* bundled into the preset. See
 | `ja-no-space-between-full-width` | no half-width space between two full-width Japanese characters (autofix; opt-in) |
 | `ja-no-space-around-parentheses` | no spaces around/inside full-width parentheses `（` `）` (autofix; opt-in) |
 
-The seven Japanese spacing rules are disabled by default; enable them explicitly, for example
-`"ja-space-around-code": { "options": { "before": true, "after": true } }`.
+The seven Japanese spacing rules are disabled by default; enable all seven at once with
+`"extends": "ja-spacing"` (or add it to an `extends` array), or enable individual rules explicitly,
+for example `"ja-space-around-code": { "options": { "before": true, "after": true } }`.
 
 ### Japanese — morphology-backed (need a dictionary)
 
@@ -267,26 +337,96 @@ formats:
       "5": { parse-mode: plain, rules: { max-ten: { options: { max: 0 } } } }
 ```
 
+## `filters` — diagnostic suppression
+
+Top-level `filters` suppresses diagnostics without disabling rules. All keys are optional and
+unknown keys are rejected; an omitted block means `comments: true` with empty `node-types` and
+`allowlist`.
+
+```jsonc
+{
+  "filters": {
+    "comments": true,
+    "node-types": ["blockquote", "code", "link"],
+    "allowlist": ["固有表現", "/https?:\\/\\/\\S+/"]
+  }
+}
+```
+
+- **`comments`** (boolean, default `true`): enables inline HTML comment directives. Directives are
+  parsed only from AST `HTML` nodes, so directive-looking text inside fenced or inline code
+  examples never triggers suppression. Supported forms (comma- or whitespace-separated rule ids
+  are optional; omit them to target all rules; text after `--` is a note):
+  - `<!-- tzlint-disable [rules] -->` / `<!-- tzlint-enable [rules] -->` — range suppression taking
+    effect after the comment until the matching enable (or end of document).
+  - `<!-- tzlint-disable-line [rules] -->` — suppresses diagnostics on the comment's line.
+  - `<!-- tzlint-disable-next-line [rules] -->` — suppresses diagnostics on the line after the
+    comment ends.
+  - The equivalent `textlint-*` spellings (`textlint-disable`, `textlint-enable`,
+    `textlint-disable-line`, `textlint-disable-next-line`) are accepted for textlint migration.
+  - Rule ids are canonicalized, so aliases such as `MD001` match the canonical rule id. A
+    preset-qualified filter such as `ja-technical-writing/max-ten` also matches the built-in
+    rule `max-ten`; plugin rule ids containing `/` require an exact match.
+- **`node-types`** (array of strings, default empty): AST node kinds whose spans suppress
+  diagnostics contained within them. Names are validated at config load time and accept the
+  canonical kebab-case names plus the common textlint PascalCase aliases:
+  `blockquote`/`BlockQuote`, `code`/`code-block`/`CodeBlock`, `inline-code`/`Code`,
+  `link`/`Link`, `link-reference`, `heading`/`Header`, `html`/`Html`, `table`,
+  `emphasis`/`Emphasis`, `strong`/`Strong`, `list`/`List`, `list-item`/`ListItem`,
+  `image`/`Image`, `yaml`, `toml`, `math`, `inline-math`, `footnote-definition`, `delete`.
+  An unrecognized name is a config error.
+- **`allowlist`** (array of strings, default empty): each entry is either a literal substring or a
+  JS-style `/source/flags` regular expression (flags `i`, `m`, and `s` affect matching; other JS
+  flags are accepted and ignored). Literal entries suppress diagnostics contained within a
+  literal occurrence; regex entries
+  suppress diagnostics whose span is contained in or overlaps a regex match in the document text.
+  Regex entries use the same bounded hybrid engine as `ja-prh` (linear `regex` first, bounded
+  `fancy-regex` fallback).
+
+Filtering runs inside the shared dispatch after native and plugin diagnostics are collected and
+**before** fixes are applied, so suppressed diagnostics are never reported or autofixed, and the
+same behavior applies to CLI `lint`/`fix`, LSP, `tzlint::Linter`, and `tzlint_wasm`. Non-default
+filter settings are folded into the config fingerprint/cache key.
+
 ## `morphology` — dictionary for morphology-dependent rules
 
 Some rules (e.g. `no-doubled-joshi`) need a tokenized, part-of-speech-tagged view of the text,
 which comes from a **dynamic, hash-pinned dictionary** — never embedded in the binary. The
-`morphology` key points at one. It is provisioned at runtime **only when a rule active for the
-run needs its language**, so configuring it is free for runs that don't exercise such a rule. See
-[`docs/morphology.md`](morphology.md) for the full model and per-dictionary licenses.
+`morphology` key selects how that dictionary is provisioned. It is provisioned at runtime **only
+when a rule active for the run needs its language**, so runs that don't exercise such a rule do no
+network or disk work. See [`docs/morphology.md`](morphology.md) for the full model, cache
+locations, CLI controls, and per-dictionary licenses.
 
-- **`path`** / **`url`** (exactly one, required): the compressed container (`.dict.zst`). `path`
-  is resolved relative to the working directory; `url` must be `https` (SSRF-guarded, fetched on
-  a cache miss).
-- **`pin`** (required): a BLAKE3 hash over the **compressed** container, 64 hexadecimal
-  characters. The bytes are verified against it before decompression, and it is the cache key —
-  so a dictionary upgrade is simply a new pin.
-- **`lang`** (optional; default `"ja"`): the language the dictionary serves. **Only `"ja"` is
-  supported today**; any other value is a config error.
+The setting has three modes:
+
+- **Omitted or `null` (default) — automatic (`Auto`):** use the built-in default dictionary
+  (`DEFAULT_JA_DICT`, an IPADIC `.dict.zst` hosted release asset with a fixed BLAKE3 pin) when an
+  active rule needs Japanese. On the native CLI, a cache miss fetches it over HTTPS (SSRF-guarded),
+  verifies the pin before decompression, and caches it under the user-shared dictionary cache
+  (`TZLINT_DICT_CACHE_DIR` → `$XDG_CACHE_HOME/tzlint/dict` → `~/.cache/tzlint/dict` on Unix /
+  `%LOCALAPPDATA%\tzlint\dict` on Windows, falling back to `<cwd>/.tzlint/dict`). A verified cache
+  hit works offline with zero network I/O. If automatic fetching fails (e.g. offline/air-gapped),
+  the CLI prints a clear warning on stderr and continues linting with surface rules only. Pre-fetch
+  with `tzlint dict fetch`; disable automatic provisioning with the global
+  `--no-default-dictionary` flag or `TZLINT_NO_DEFAULT_DICT=1` (or `true`, case-insensitive).
+  `tzlint lsp` is cached-only at startup in this mode: it loads an already-cached verified
+  dictionary immediately, and on a cold cache falls back to surface rules with a stderr note
+  instead of blocking initialization on the network.
+- **`false` — disabled (`Disabled`):** never fetch or load a dictionary; morphology-dependent
+  rules are skipped silently.
+- **`{ path | url, pin, lang? }` — custom and strict (`Custom`):** exactly one of **`path`** /
+  **`url`** (required): the compressed container (`.dict.zst`). `path` is resolved relative to the
+  working directory; `url` must be `https` (SSRF-guarded, fetched on a cache miss). **`pin`**
+  (required): a BLAKE3 hash over the **compressed** container, 64 hexadecimal characters; the
+  bytes are verified against it before decompression, and it is the cache key — so a dictionary
+  upgrade is simply a new pin. **`lang`** (optional; default `"ja"`): the language the dictionary
+  serves — **only `"ja"` is supported today**, any other value is a config error. Provisioning
+  failure is a hard error (exit `2`), and the verified compressed blob is cached under
+  `.tzlint/dict/` in the working directory. `true` is rejected as ambiguous.
 
 ```jsonc
 {
-  // `no-doubled-joshi` is on by default (opt-out); it stays inert until this is set.
+  // Custom strict dictionary; omit `morphology` (or set `null`) to use the built-in default.
   "morphology": {
     "url": "https://example.com/ipadic.dict.zst",
     "pin": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -295,10 +435,14 @@ run needs its language**, so configuring it is free for runs that don't exercise
 }
 ```
 
-The verified, decompressed dictionary is cached under `.tzlint/dict/` (native CLI). In the
-browser the wasm build receives the bytes via `registerDictionary(...)` and the JS host owns the
-cache. Absent a `morphology` key, morphology rules are inert and the cache key is byte-identical
-to a pre-morphology run.
+`--no-default-dictionary` and `TZLINT_NO_DEFAULT_DICT` affect only `Auto` mode, not an explicit
+`Custom` dictionary. `tzlint dict fetch` explicitly provisions and verifies the default (or
+configured custom) dictionary (strict: exit `2` on failure; prints the cache path and pin). In the
+browser the wasm build never fetches automatically: the JS host fetches the bytes
+(`defaultDictionaryUrl` / `defaultDictionaryPin` are exported from `tzlint_wasm`), owns the cache,
+and passes them to `registerDictionary(...)`. The cache key folds the actual provisioned dictionary
+pin (or empty when morphology is unavailable/disabled), so an offline fallback run never poisons a
+warm-dictionary cache entry.
 
 ## `plugins` — WebAssembly lint plugins
 
