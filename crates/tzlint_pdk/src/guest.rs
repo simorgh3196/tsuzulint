@@ -363,7 +363,7 @@ fn run_rules_on_ast_with_message_language<'ast>(
         if let Some(options) = options_json {
             cx = cx.with_rule_options_json(options);
         }
-        if meta.needs_morphology()
+        if meta.uses_morphology()
             && let Some(table) = morphology
         {
             cx = cx.with_morphology(table);
@@ -644,11 +644,12 @@ unsafe fn lint_pack(
     }
 
     // Guest morphology gate: only read/validate the morphology entry when at least one
-    // active rule actually needs it. A malformed or unused table is otherwise ignored.
-    let needs_morphology = selected
+    // active rule uses morphology (required or optional). A malformed or unused table is
+    // otherwise ignored.
+    let uses_morphology = selected
         .iter()
-        .any(|(slot, _, _)| slot.as_rule().meta().needs_morphology());
-    let morphology = if needs_morphology {
+        .any(|(slot, _, _)| slot.as_rule().meta().uses_morphology());
+    let morphology = if uses_morphology {
         view.morphology_checked()
             .map_err(|error| format!("morphology interface error: {error}"))?
     } else {
@@ -1378,6 +1379,94 @@ mod tests {
                     minor: MORPHOLOGY_MINOR,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn handle_lint_dir_pack_forwards_optional_morphology_without_skipping_when_absent() {
+        struct OptionalMorphRule(RuleMeta);
+        impl Rule for OptionalMorphRule {
+            fn meta(&self) -> &RuleMeta {
+                &self.0
+            }
+            fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
+                let msg = if cx.morphology().is_some() {
+                    "with-morph"
+                } else {
+                    "without-morph"
+                };
+                cx.report(node.span(), msg);
+            }
+        }
+
+        let ast_bytes = to_archive(&sample_ast()).unwrap();
+        let morph_bytes = tzlint_ast::morphology::to_archive_morphology(
+            &tzlint_ast::morphology::MorphologyBuilder::new().finish(),
+        )
+        .unwrap();
+
+        let descriptors = [RuleDescriptor::from_factory(
+            |_| {
+                Ok(Box::new(OptionalMorphRule(
+                    RuleMeta::new("acme/opt", Severity::Warning, vec![NodeKind::TEXT])
+                        .with_optional_morphology(Lang::JA),
+                )) as Box<dyn Rule>)
+            },
+            true,
+        )];
+
+        // Without morphology in the request directory: rule still runs with cx.morphology() == None.
+        let mut without_builder = InterfaceDirectoryBuilder::new();
+        without_builder
+            .add(
+                IFACE_AST_CORE,
+                AST_CORE_MAJOR,
+                AST_CORE_MINOR,
+                ast_bytes.as_slice(),
+            )
+            .unwrap();
+        let dir_without = without_builder.finish_aligned().unwrap();
+        let encoded_without = unsafe { handle_lint_dir_pack(&descriptors, dir_without.as_slice()) };
+        let decoded_without = decode_diagnostics(encoded_without.as_slice());
+        assert!(decoded_without.error.is_none());
+        assert!(!decoded_without.diagnostics.is_empty());
+        assert!(
+            decoded_without
+                .diagnostics
+                .iter()
+                .all(|d| d.message == "without-morph")
+        );
+
+        // With morphology in the request directory: rule runs and receives the table.
+        let mut with_builder = InterfaceDirectoryBuilder::new();
+        with_builder
+            .add(
+                IFACE_AST_CORE,
+                AST_CORE_MAJOR,
+                AST_CORE_MINOR,
+                ast_bytes.as_slice(),
+            )
+            .unwrap()
+            .add(
+                IFACE_MORPHOLOGY,
+                MORPHOLOGY_MAJOR,
+                MORPHOLOGY_MINOR,
+                morph_bytes.as_slice(),
+            )
+            .unwrap();
+        let dir_with = with_builder.finish_aligned().unwrap();
+        let encoded_with = unsafe { handle_lint_dir_pack(&descriptors, dir_with.as_slice()) };
+        let decoded_with = decode_diagnostics(encoded_with.as_slice());
+        assert!(decoded_with.error.is_none());
+        assert_eq!(
+            decoded_with.diagnostics.len(),
+            decoded_without.diagnostics.len()
+        );
+        assert!(
+            decoded_with
+                .diagnostics
+                .iter()
+                .all(|d| d.message == "with-morph")
         );
     }
 

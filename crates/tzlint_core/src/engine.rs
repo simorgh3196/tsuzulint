@@ -163,7 +163,7 @@ impl<'a> EnginePlan<'a> {
                 let cx = Context::new(ast, meta.id.clone(), meta.default_severity)
                     .with_doc_index(&doc_index);
                 match morphology {
-                    Some(table) if meta.needs_morphology() => cx.with_morphology(table),
+                    Some(table) if meta.uses_morphology() => cx.with_morphology(table),
                     _ => cx,
                 }
             })
@@ -351,6 +351,35 @@ mod tests {
         fn check<'ast>(&self, _node: NodeRef<'ast>, _cx: &mut Context<'ast>) {}
         fn finish<'ast>(&self, cx: &mut Context<'ast>) {
             cx.report(Span::new(0, 0), "finished");
+        }
+    }
+
+    /// An optional-morphology rule: declares [`with_optional_morphology`](RuleMeta::with_optional_morphology)
+    /// and reports how many tokens it observes, while always running (even without a table).
+    struct OptionalMorphPeek {
+        meta: RuleMeta,
+    }
+    impl OptionalMorphPeek {
+        fn new(id: &str) -> Self {
+            OptionalMorphPeek {
+                meta: RuleMeta::new(id, Severity::Warning, vec![NodeKind::ROOT])
+                    .with_optional_morphology(Lang::JA),
+            }
+        }
+    }
+    impl Rule for OptionalMorphPeek {
+        fn meta(&self) -> &RuleMeta {
+            &self.meta
+        }
+        fn check<'ast>(&self, node: NodeRef<'ast>, cx: &mut Context<'ast>) {
+            cx.report(
+                node.span(),
+                format!(
+                    "optional morph={} tokens={}",
+                    cx.morphology().is_some(),
+                    cx.tokens_of(node.id()).count()
+                ),
+            );
         }
     }
 
@@ -595,6 +624,50 @@ mod tests {
         assert_eq!(without.len(), 2);
         assert_eq!(with.len(), without.len());
         assert!(with.iter().all(|d| d.message == "text"));
+    }
+
+    #[test]
+    fn optional_morphology_rule_runs_without_a_table_and_observes_none() {
+        let bytes = archive("word");
+        let ast = tzlint_ast::access(&bytes).unwrap();
+        let rule = OptionalMorphPeek::new("opt");
+
+        let diags = Engine::lint(ast, None, &[&rule]);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].message, "optional morph=false tokens=0");
+    }
+
+    #[test]
+    fn optional_morphology_rule_sees_the_table_when_present() {
+        let bytes = archive("word");
+        let ast = tzlint_ast::access(&bytes).unwrap();
+        let mbytes = morphology_on_root(2);
+        let morph = access_morphology(&mbytes).unwrap();
+        let rule = OptionalMorphPeek::new("opt");
+
+        let diags = Engine::lint(ast, Some(morph), &[&rule]);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].message, "optional morph=true tokens=2");
+    }
+
+    #[test]
+    fn optional_morphology_does_not_leak_to_unrelated_surface_rules() {
+        let bytes = archive("word");
+        let ast = tzlint_ast::access(&bytes).unwrap();
+        let mbytes = morphology_on_root(2);
+        let morph = access_morphology(&mbytes).unwrap();
+        let optional = OptionalMorphPeek::new("opt");
+        let plain = PlainObserver::new("plain");
+
+        let diags = Engine::lint(ast, Some(morph), &[&optional, &plain]);
+        let msg = |id: &str| {
+            diags
+                .iter()
+                .find(|d| d.rule_id.as_str() == id)
+                .map(|d| d.message.as_str())
+        };
+        assert_eq!(msg("opt"), Some("optional morph=true tokens=2"));
+        assert_eq!(msg("plain"), Some("observed morph=false tokens=0"));
     }
 
     #[test]

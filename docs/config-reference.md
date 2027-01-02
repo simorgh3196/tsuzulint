@@ -248,7 +248,7 @@ a standalone rule (not in `ja-technical-writing`, and not an upstream textlint-p
 | `no-hankaku-kana` | half-width katakana; prefer full-width (autofix) |
 | `ja-no-mixed-period` | mixed sentence-ending punctuation (`。` vs `.`) |
 | `sentence-length` | sentences longer than `max` (default 100) |
-| `max-ten` | more than `max` (default 3) 読点「、」 per sentence |
+| `max-ten` | more than `max` (default 3) 読点「、」 per sentence; options: `max` (flags `> max`), `strict` (default `false`; disables the `<名詞>、<名詞>` exception), `touten` (default `"、"`), `kuten` (default `"。"`); skips `BlockQuote` and non-prose subtrees (inline code, code, HTML, math, link URLs); applies the `<名詞>、<名詞>` exception when JA morphology is available (reverting to surface counting without it) |
 | `max-comma` | more than `max` (default 3) ASCII commas per sentence |
 | `max-kanji-continuous-len` | runs longer than `max` (default 6) continuous kanji (Japanese only, so Chinese Hanzi runs are not flagged) |
 | `arabic-kanji-numbers` | inconsistent Arabic vs. kanji numeral usage (JTF 2.2.2) |

@@ -106,17 +106,18 @@ impl MorphologyRegistry {
     }
 
     /// The cache-key fingerprint of the dictionaries active for `rules`: the intersection of the
-    /// registered languages and the languages `rules` require. Returns an **empty `Vec`** when that
-    /// intersection is empty (no providers, providers for unneeded languages, or needed languages
-    /// with no provider), which `document_cache_key` folds as "kind = none", keeping a byte-
-    /// identical cache key. Otherwise a 32-byte BLAKE3 digest.
+    /// registered languages and the languages `rules` use morphology for (required or optional).
+    /// Returns an **empty `Vec`** when that intersection is empty (no providers, providers for
+    /// unneeded languages, or needed languages with no provider), which `document_cache_key`
+    /// folds as "kind = none", keeping a byte-identical cache key. Otherwise a 32-byte BLAKE3
+    /// digest.
     ///
     /// The interface version is folded **inside** the non-empty branch, so a
     /// [`MORPHOLOGY_INTERFACE_VERSION`] bump invalidates keys only for morphology-active documents
     /// (an inactive document has no morphology behavior to invalidate, and keeps its pre-M2 key).
     #[must_use]
     pub fn fingerprint(&self, rules: &RegionRules) -> Vec<u8> {
-        let required = rules.required_langs();
+        let required = rules.morphology_langs();
         let mut active: Vec<(Lang, &DictId)> = self
             .entries
             .iter()
@@ -141,11 +142,12 @@ impl MorphologyRegistry {
     }
 
     /// The providers **active** for `rules`: the registered languages that some rule in `rules`
-    /// requires (`required_lang()`), each with its provider, in `Lang::as_u32()` order. This is the
-    /// analysis-pass counterpart of [`fingerprint`](Self::fingerprint)'s active set, but keyed off
-    /// the already-`for_tag`-resolved rule slice the engine will run (not a whole `RegionRules`).
-    /// Empty when no enabled rule needs a registered language — the analysis pass then builds no
-    /// table (`Engine::lint` runs with `None`, exactly as before morphology).
+    /// uses morphology for (`morphology_lang()`, required or optional), each with its provider, in
+    /// `Lang::as_u32()` order. This is the analysis-pass counterpart of
+    /// [`fingerprint`](Self::fingerprint)'s active set, but keyed off the already-`for_tag`-resolved
+    /// rule slice the engine will run (not a whole `RegionRules`). Empty when no enabled rule uses
+    /// a registered language — the analysis pass then builds no table (`Engine::lint` runs with
+    /// `None`, exactly as before morphology).
     #[cfg(test)]
     pub(crate) fn active_providers<'a>(
         &'a self,
@@ -156,16 +158,16 @@ impl MorphologyRegistry {
     }
 
     /// The providers active for a slice of rule metadata: the registered languages that some meta
-    /// requires (`required_lang()`), each with its provider, in `Lang::as_u32()` order. Shared by
-    /// native rules and plugin metadata so a plugin's morphology requirement gates tokenization
-    /// exactly like a native rule's.
+    /// uses (`morphology_lang()`, required or optional), each with its provider, in
+    /// `Lang::as_u32()` order. Shared by native rules and plugin metadata so a plugin's morphology
+    /// requirement gates tokenization exactly like a native rule's.
     fn active_providers_for_metas<'a>(
         &'a self,
         metas: &[&RuleMeta],
     ) -> Vec<(Lang, &'a dyn MorphologyProvider)> {
         let mut required: Vec<Lang> = metas
             .iter()
-            .filter_map(|meta| meta.required_lang())
+            .filter_map(|meta| meta.morphology_lang())
             .collect();
         required.sort_by_key(|l| l.as_u32());
         required.dedup();
@@ -216,7 +218,7 @@ impl MorphologyRegistry {
         // kinds >= 64 so future node kinds still match.
         let mut active_kind_mask: u64 = 0;
         let mut active_kinds_overflow: Vec<NodeKind> = Vec::new();
-        for meta in metas.iter().filter(|meta| meta.needs_morphology()) {
+        for meta in metas.iter().filter(|meta| meta.uses_morphology()) {
             for &kind in &meta.node_kinds {
                 let raw = kind.as_u32();
                 if raw < 64 {
@@ -368,11 +370,25 @@ mod tests {
             RuleMeta::new(id, Severity::Warning, vec![NodeKind::TEXT]).with_morphology(lang),
         ))
     }
+    fn optional_morph_rule(id: &str, lang: Lang) -> Box<dyn Rule> {
+        Box::new(MorphRule(
+            RuleMeta::new(id, Severity::Warning, vec![NodeKind::TEXT])
+                .with_optional_morphology(lang),
+        ))
+    }
     fn rules_needing(langs: &[Lang]) -> RegionRules {
         let base = langs
             .iter()
             .enumerate()
             .map(|(i, l)| morph_rule(&format!("r{i}"), *l))
+            .collect();
+        RegionRules::base_only(base)
+    }
+    fn rules_using_optional(langs: &[Lang]) -> RegionRules {
+        let base = langs
+            .iter()
+            .enumerate()
+            .map(|(i, l)| optional_morph_rule(&format!("r{i}"), *l))
             .collect();
         RegionRules::base_only(base)
     }
@@ -441,6 +457,69 @@ mod tests {
         let mut ko_only = MorphologyRegistry::new();
         ko_only.insert(provider(Lang::KO), DictId::from_pin([2; 32]));
         assert!(ko_only.fingerprint(&rules_needing(&[Lang::JA])).is_empty());
+    }
+
+    #[test]
+    fn optional_morphology_rule_fingerprints_when_provider_registered_only() {
+        let rules = rules_using_optional(&[Lang::JA]);
+        // No provider registered: optional morphology stays inactive → empty fingerprint.
+        assert!(MorphologyRegistry::new().fingerprint(&rules).is_empty());
+
+        // Registered JA provider: optional use folds the dictionary pin into the key, matching
+        // the fingerprint a required-morphology rule with the same pin produces.
+        let mut reg = MorphologyRegistry::new();
+        reg.insert(provider(Lang::JA), DictId::from_pin([0xAB; 32]));
+        let fp = reg.fingerprint(&rules);
+        assert_eq!(fp.len(), 32);
+        assert_eq!(fp, reg.fingerprint(&rules_needing(&[Lang::JA])));
+
+        // A provider for an unneeded language still contributes nothing.
+        let mut ko_only = MorphologyRegistry::new();
+        ko_only.insert(provider(Lang::KO), DictId::from_pin([0xCD; 32]));
+        assert!(ko_only.fingerprint(&rules).is_empty());
+    }
+
+    #[test]
+    fn optional_morphology_rule_activates_provider_and_builds_tokens() {
+        let rule_boxes = [optional_morph_rule("opt", Lang::JA)];
+        let rules = as_refs(&rule_boxes);
+
+        // No provider registered → no active provider and no table.
+        let empty = MorphologyRegistry::new();
+        assert!(empty.active_providers(&rules).is_empty());
+
+        // Provider registered → active and tokenized for the rule's visited TEXT node.
+        let mut reg = MorphologyRegistry::new();
+        reg.insert(provider(Lang::JA), DictId::from_pin([1; 32]));
+        let active = reg.active_providers(&rules);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].0, Lang::JA);
+
+        let ast = tzlint_ast::Ast {
+            nodes: vec![
+                tzlint_ast::Node {
+                    kind: NodeKind::ROOT,
+                    span: tzlint_ast::Span::new(0, 1),
+                    parent: tzlint_ast::NodeId(0),
+                    first_child: tzlint_ast::OptionNodeId::some(tzlint_ast::NodeId(1)),
+                    next_sibling: tzlint_ast::OptionNodeId::NONE,
+                },
+                tzlint_ast::Node {
+                    kind: NodeKind::TEXT,
+                    span: tzlint_ast::Span::new(0, 1),
+                    parent: tzlint_ast::NodeId(0),
+                    first_child: tzlint_ast::OptionNodeId::NONE,
+                    next_sibling: tzlint_ast::OptionNodeId::NONE,
+                },
+            ],
+            text: "x".to_string(),
+            root: tzlint_ast::NodeId(0),
+        };
+        let bytes = tzlint_ast::to_archive(&ast).unwrap();
+        let archived = tzlint_ast::access(&bytes).unwrap();
+        let table = reg.build_table(archived, &rules).unwrap().unwrap();
+        assert_eq!(table.tokens.len(), 1);
+        assert_eq!(table.tokens[0].node, tzlint_ast::NodeId(1));
     }
 
     // Test 7: determinism + order-invariance across insert order.
