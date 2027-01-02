@@ -125,7 +125,7 @@ rule, all bundled in the `ja-technical-writing` preset.
 | --- | --- | --- |
 | `sentence-length` | `sentence-length` | |
 | `max-comma` | `max-comma` | |
-| `max-ten` | `max-ten` | |
+| `max-ten` | `max-ten` | parity with `textlint-rule-max-ten` v4/v5: `max` (flags `> max`), `strict`, `touten`, `kuten`, blockquote/inline-code exclusion, and optional morphology `<名詞>、<名詞>` exception (surface counting when no dictionary is available) |
 | `max-kanji-continuous-len` | `max-kanji-continuous-len` | |
 | `arabic-kanji-numbers` | `arabic-kanji-numbers` | |
 | `no-mix-dearu-desumasu` | `no-mix-dearu-desumasu` | needs [morphology](morphology.md) |

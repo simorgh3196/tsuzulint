@@ -124,7 +124,7 @@ fn default_dictionary_disabled(cli: &Cli) -> bool {
 fn auto_default_for_plans(plans: &PlanMap) -> Option<&'static DefaultDict> {
     let needs_ja = plans
         .values()
-        .any(|plan| plan.region_rules.required_langs().contains(&Lang::JA));
+        .any(|plan| plan.region_rules.morphology_langs().contains(&Lang::JA));
     if !needs_ja {
         return None;
     }
@@ -165,7 +165,7 @@ fn lookup_morphology_fingerprint(
         MorphologySetting::Auto => match auto {
             None => Some(Vec::new()),
             Some(auto) => {
-                let needs_ja = plan.region_rules.required_langs().contains(&Lang::JA);
+                let needs_ja = plan.region_rules.morphology_langs().contains(&Lang::JA);
                 if !needs_ja {
                     return Some(Vec::new());
                 }
@@ -480,7 +480,7 @@ fn build_morphology_registry(
     // Provision only when a rule active for an input *in this run* needs that language.
     let needs_dict = plans
         .values()
-        .any(|plan| plan.region_rules.required_langs().contains(&dict_lang));
+        .any(|plan| plan.region_rules.morphology_langs().contains(&dict_lang));
     if !needs_dict {
         return Ok(None);
     }

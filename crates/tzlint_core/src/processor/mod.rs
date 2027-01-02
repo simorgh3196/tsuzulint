@@ -365,6 +365,41 @@ impl RegionRules {
     pub fn required_morphology_langs(&self) -> Vec<tzlint_ast::morphology::Lang> {
         self.required_langs()
     }
+
+    /// The dictionary languages every enabled base+column rule or plugin *uses* morphology for
+    /// (required or optional), sorted by `Lang::as_u32()` and deduplicated. Used for dictionary
+    /// provisioning and cache fingerprinting so an optional-morphology rule still pins its
+    /// dictionary when one is available.
+    #[must_use]
+    pub fn morphology_langs(&self) -> Vec<tzlint_ast::morphology::Lang> {
+        let mut langs: Vec<tzlint_ast::morphology::Lang> = self
+            .base
+            .iter()
+            .filter_map(|rule| rule.meta().morphology_lang())
+            .collect();
+        for set in &self.columns {
+            langs.extend(set.rules.iter().filter_map(|r| r.meta().morphology_lang()));
+        }
+        langs.extend(
+            self.plugins
+                .iter()
+                .flat_map(|plugin| plugin.metas().iter())
+                .filter_map(|meta| meta.morphology_lang()),
+        );
+        for set in &self.columns {
+            if let Some(plugins) = set.plugins.as_deref() {
+                langs.extend(
+                    plugins
+                        .iter()
+                        .flat_map(|plugin| plugin.metas().iter())
+                        .filter_map(|meta| meta.morphology_lang()),
+                );
+            }
+        }
+        langs.sort_by_key(|lang| lang.as_u32());
+        langs.dedup();
+        langs
+    }
 }
 
 mod markdown;

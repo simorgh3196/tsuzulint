@@ -21,6 +21,11 @@ use crate::{RuleId, Severity};
 /// `true`. The shape is kept open for a future language-agnostic morphology rule
 /// (morphology required, no pinned language); that would be added through a new builder, never by
 /// constructing this struct directly.
+///
+/// An **optional** morphology requirement ([`RuleMeta::with_optional_morphology`]) is recorded
+/// separately in [`optional_lang`](Self::optional_lang): the rule runs with or without a table,
+/// but uses tokens when a matching dictionary is available. It never implies
+/// [`needs_morphology`](Self::needs_morphology), so required-only invariants and gates stay intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Requirements {
     /// Whether the rule reads the morphology table for the nodes it visits.
@@ -28,6 +33,9 @@ pub struct Requirements {
     /// The dictionary language the morphology backend must provision for this rule, if pinned.
     /// Set together with `morphology`, so it is `Some` only when `morphology` is `true`.
     lang: Option<Lang>,
+    /// The dictionary language this rule can optionally use, if a provider is available. Does
+    /// not make the rule inactive when morphology is absent.
+    optional_lang: Option<Lang>,
 }
 
 impl Requirements {
@@ -42,6 +50,24 @@ impl Requirements {
     #[must_use]
     pub fn lang(&self) -> Option<Lang> {
         self.lang
+    }
+
+    /// The dictionary language this rule can optionally use, if a provider is available.
+    #[must_use]
+    pub fn optional_lang(&self) -> Option<Lang> {
+        self.optional_lang
+    }
+
+    /// Whether the rule uses morphology at all — either required or optional.
+    #[must_use]
+    pub fn uses_morphology(&self) -> bool {
+        self.morphology || self.optional_lang.is_some()
+    }
+
+    /// The language whose morphology this rule uses (required preferred, then optional).
+    #[must_use]
+    pub fn morphology_lang(&self) -> Option<Lang> {
+        self.lang.or(self.optional_lang)
     }
 }
 
@@ -140,9 +166,22 @@ impl RuleMeta {
         self.requires = Requirements {
             morphology: true,
             lang: Some(lang),
+            optional_lang: None,
         };
         self.applicability = Applicability::Languages(Vec::from([lang]));
         self
+    }
+
+    /// Declare that this rule can **optionally** use morphology pinned to `lang`.
+    ///
+    /// Unlike [`with_morphology`](Self::with_morphology), the rule is never skipped when
+    /// morphology is absent; the engine attaches a table when one is available so the rule can
+    /// refine its diagnostics, and otherwise the rule degrades gracefully. The rule is scoped to
+    /// `lang` through [`for_language`](Self::for_language), just like any other language rule.
+    #[must_use]
+    pub fn with_optional_morphology(mut self, lang: Lang) -> Self {
+        self.requires.optional_lang = Some(lang);
+        self.for_language(lang)
     }
 
     /// Scope this rule to documents written in `lang` (e.g. a JA-only typography rule).
@@ -186,6 +225,24 @@ impl RuleMeta {
     #[must_use]
     pub fn required_lang(&self) -> Option<Lang> {
         self.requires.lang()
+    }
+
+    /// The dictionary language this rule can optionally use, if any.
+    #[must_use]
+    pub fn optional_morphology_lang(&self) -> Option<Lang> {
+        self.requires.optional_lang()
+    }
+
+    /// Whether the rule uses morphology at all — either required or optional.
+    #[must_use]
+    pub fn uses_morphology(&self) -> bool {
+        self.requires.uses_morphology()
+    }
+
+    /// The language whose morphology this rule uses (required preferred, then optional).
+    #[must_use]
+    pub fn morphology_lang(&self) -> Option<Lang> {
+        self.requires.morphology_lang()
     }
 
     /// This rule's language [`Applicability`] (see [`for_language`](Self::for_language)).
@@ -328,6 +385,29 @@ mod tests {
             vec![NodeKind::PARAGRAPH],
         )
         .with_morphology(Lang::JA);
+        assert_eq!(
+            meta.applicability(),
+            &Applicability::Languages(vec![Lang::JA])
+        );
+        assert!(meta.applies_to(Some(Lang::JA)));
+        assert!(!meta.applies_to(Some(Lang::KO)));
+        assert!(!meta.applies_to(None));
+    }
+
+    #[test]
+    fn with_optional_morphology_is_additive_and_scopes_applicability() {
+        let meta = RuleMeta::new("max-ten", Severity::Warning, vec![NodeKind::PARAGRAPH])
+            .with_optional_morphology(Lang::JA);
+        assert!(!meta.needs_morphology());
+        assert_eq!(meta.required_lang(), None);
+        assert_eq!(meta.optional_morphology_lang(), Some(Lang::JA));
+        assert!(meta.uses_morphology());
+        assert_eq!(meta.morphology_lang(), Some(Lang::JA));
+        assert_eq!(meta.requires().optional_lang(), Some(Lang::JA));
+        assert!(meta.requires().uses_morphology());
+        assert_eq!(meta.requires().morphology_lang(), Some(Lang::JA));
+
+        // Scoped to the optional dictionary language, never to other or unset languages.
         assert_eq!(
             meta.applicability(),
             &Applicability::Languages(vec![Lang::JA])
