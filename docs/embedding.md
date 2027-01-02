@@ -58,10 +58,15 @@ and fixes agree with the native binary. The default build includes the morpholog
 **`parseDictionary(text, filename)`** parses dictionary text already loaded by the caller, without
 any filesystem or network I/O. `filename` supplies the extension/kind hint and mirrors the CLI's
 format detection: legacy prh `.prh.yml`/`.prh.yaml`, Proofdict (JSON/JSONC or YAML),
-`pattern-rules.yml`, and the extended TsuzuLint JSONC/YAML dictionary format. It returns
-`{ terms, imports }`, where `terms` is the normalized extended terminology entries array and
-`imports` is the list of relative dictionary paths declared by the source (the caller resolves,
-fetches, and parses those recursively if desired). Malformed or unsupported input throws.
+`pattern-rules.yml`, and the extended TsuzuLint JSONC/YAML dictionary format. It returns a JSON
+string (matching `lint` and `lintDetailed`) encoding `{ terms, imports }`, where `terms` is the
+normalized extended terminology entries array and `imports` is the list of relative dictionary
+paths declared by the source (the caller resolves, fetches, and parses those recursively if
+desired). Malformed or unsupported input throws. For example:
+
+```js
+const { terms, imports } = JSON.parse(parseDictionary(text, filename));
+```
 
 ### Dictionary default metadata
 
@@ -98,7 +103,8 @@ await init();
 
 const bytes = await (await fetch("/plugins/my-pack.wasm")).arrayBuffer();
 const { instance } = await WebAssembly.instantiate(bytes, {});
-const exports = instance.exports;
+let exports = instance.exports;
+let poisoned = false;
 
 if (abiVersion() !== Number(exports.tzlint_abi_version())) {
   throw new Error("plugin ABI mismatch");
@@ -122,18 +128,31 @@ try {
 
 const linter = new TsuzuLint(JSON.stringify({ language: "ja" }));
 linter.registerPlugin(metaDirBytes, (requestDirBytes) => {
-  const ptr = exports.tzlint_alloc(requestDirBytes.length);
-  try {
-    new Uint8Array(exports.memory.buffer, ptr, requestDirBytes.length).set(requestDirBytes);
-    const res = unpack(exports.tzlint_lint(ptr, requestDirBytes.length));
-    try {
-      return readMemory(res);
-    } finally {
-      exports.tzlint_free(res.ptr, res.len);
-    }
-  } finally {
-    exports.tzlint_free(ptr, requestDirBytes.length);
+  if (poisoned) {
+    throw new Error("plugin instance is poisoned; recreate the instance or Worker");
   }
+  const ptr = exports.tzlint_alloc(requestDirBytes.length);
+  if (requestDirBytes.length > 0 && ptr === 0) {
+    throw new Error("guest allocation failed");
+  }
+  new Uint8Array(exports.memory.buffer, ptr, requestDirBytes.length).set(requestDirBytes);
+
+  let res;
+  try {
+    res = unpack(exports.tzlint_lint(ptr, requestDirBytes.length));
+  } catch (error) {
+    // A trapped guest may be poisoned: never re-enter it (not even to call tzlint_free).
+    // Mark/discard this WebAssembly instance and recreate it (or its Worker) before further calls,
+    // matching the native wasmtime host.
+    poisoned = true;
+    throw error;
+  }
+
+  // Normal completion only: copy the response out, then free both guest buffers.
+  const response = readMemory(res);
+  exports.tzlint_free(res.ptr, res.len);
+  exports.tzlint_free(ptr, requestDirBytes.length);
+  return response;
 });
 ```
 

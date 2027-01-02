@@ -51,18 +51,21 @@
   | Request (`tzlint_lint` input) | `ast-core` | 1.0 | `AstCoreV1` |
   | Request (`tzlint_lint` input) | `morphology` | 1.0 | `MorphologyV1`; sent only when at least one active rule in the pack requires it |
   | Request (`tzlint_lint` input) | `run-config` | 1.0 | `RunConfigV1` carrying the active `rule_id`s, each rule's effective `severity`, and optional UTF-8 `options_json` per rule |
-  | Request (`tzlint_lint` input) | `locale` | 1.0 | `LocaleV1 { message_language: String }`; optional, sent only when the host resolved a non-blank `message-language` tag for the run |
+  | Request (`tzlint_lint` input) | `locale` | 1.0 | `LocaleV1 { message_language: String }`; additive, sent whenever the host has a non-blank language tag for the run (normal config resolution always resolves a default `"ja"`/`"en"` tag and sends it; omitted when a host API caller passes `None`/blank or an older host does not support it) |
   | Response (`tzlint_meta` output) | `plugin-meta` | 1.0 | `PluginMetaV1` |
   | Response (`tzlint_lint` output) | `lint-response` | 1.0 | `LintResponseV1` |
 
-  **Additive optional `locale` interface:** the host forwards the resolved diagnostic
-  `message-language` tag through the request directory as `IFACE_LOCALE = "locale"` (major `1`,
-  minor `0`) carrying `LocaleV1 { message_language: String }`. It is additive under
-  `ABI_VERSION = 1`: when no explicit `message-language` was resolved the host omits the entry,
-  and existing plugins continue to work unchanged because older guests ignore unknown `TZLD`
-  entries automatically. All existing v1 wire structs (`AstCoreV1`, `MorphologyV1`,
-  `PluginMetaV1`, `RunConfigV1`, and `LintResponseV1`) remain permanently frozen; `LocaleV1` is a
-  new additive payload rather than a field added to `RunConfigV1`.
+  **Additive optional `locale` interface:** the host forwards the resolved diagnostic language
+  tag through the request directory as `IFACE_LOCALE = "locale"` (major `1`, minor `0`) carrying
+  `LocaleV1 { message_language: String }`. The host includes `locale` whenever a non-blank
+  language tag is passed to the host API; normal config resolution
+  (`Config::resolved_message_language()`) always resolves a default tag (`"ja"` or `"en"`) and
+  sends it. The entry is omitted when a host API caller passes `None`/blank, or when an older host
+  does not support the interface. It is additive under `ABI_VERSION = 1`, and existing plugins
+  continue to work unchanged because older guests ignore unknown `TZLD` entries automatically.
+  All existing v1 wire structs (`AstCoreV1`, `MorphologyV1`, `PluginMetaV1`, `RunConfigV1`, and
+  `LintResponseV1`) remain permanently frozen; `LocaleV1` is a new additive payload rather than a
+  field added to `RunConfigV1`.
 
   **Forward compatibility works in both directions under `ABI_VERSION = 1`:** older guests
   ignore newer additive request entries (for example `locale`, or a future `lint-context`), and

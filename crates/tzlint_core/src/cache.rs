@@ -45,9 +45,12 @@ const PARSER_VERSION: &str = "markdown@1.0";
 /// the `NodeKind` mapping, or `parse_options` (GFM/frontmatter set).
 const AST_TRANSFORM_VERSION: &str = "v1";
 /// Engine traversal/dispatch, diagnostic filtering behavior (including default-on comment
-/// directives), and diagnostic sort order. Bump on any change to `Engine::lint`'s walk,
-/// post-lint filtering semantics, or `(span.start, span.end, rule_id, message)` ordering.
-const ENGINE_BEHAVIOR_VERSION: &str = "v3";
+/// directives), plugin `IFACE_LOCALE` forwarding behavior, and diagnostic sort order. Bump on
+/// any change to `Engine::lint`'s walk, post-lint filtering semantics, the locale forwarded to
+/// plugins, or `(span.start, span.end, rule_id, message)` ordering. The `v4` bump invalidates
+/// pre-locale cached diagnostics even for plugin-only runs (`default-rules: false`) because
+/// plugin output now depends on the forwarded diagnostic locale.
+const ENGINE_BEHAVIOR_VERSION: &str = "v4";
 /// The frozen `AstCoreV1` ABI tag.
 const ASTCORE_VERSION: &str = "v1";
 
@@ -2153,10 +2156,10 @@ mod filters_cache_tests {
     }
 
     #[test]
-    fn engine_behavior_version_invalidates_pre_filter_v2_cache_entries() {
-        assert_eq!(ENGINE_BEHAVIOR_VERSION, "v3");
-        // Verify the cache key embeds ENGINE_BEHAVIOR_VERSION ("v3") rather than the pre-filter
-        // "v2", so persisted v2 entries from before default-on comment filtering cannot be reused.
+    fn engine_behavior_version_invalidates_pre_locale_v3_cache_entries() {
+        assert_eq!(ENGINE_BEHAVIOR_VERSION, "v4");
+        // Verify the cache key embeds ENGINE_BEHAVIOR_VERSION ("v4") rather than the pre-locale
+        // "v3", so persisted v3 entries from before plugin locale forwarding cannot be reused.
         let content = "<!-- textlint-disable -->\nTODO\n";
         let config = Config::default();
         let current_key = document_cache_key(&CacheKeyInput {
@@ -2178,7 +2181,7 @@ mod filters_cache_tests {
         put(&mut legacy_hasher, &config_fingerprint(&config).unwrap());
         let legacy_blob = format!(
             "parser={PARSER_VERSION};transform={AST_TRANSFORM_VERSION};\
-             engine=v2;astcore={ASTCORE_VERSION}"
+             engine=v3;astcore={ASTCORE_VERSION}"
         );
         put(&mut legacy_hasher, legacy_blob.as_bytes());
         legacy_hasher.update(&0u64.to_le_bytes());

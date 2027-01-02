@@ -26,6 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::Serialize;
 use tzlint_abi::wire::{ArchivedWireApplicability, ArchivedWireSeverity};
@@ -172,44 +173,77 @@ fn severity_str(severity: Severity) -> &'static str {
     }
 }
 
-/// Line-start index using the same newline set as editors: `\n`, `\r\n`, and lone `\r`.
+/// Line index using the same newline set as editors: `\n`, `\r\n`, and lone `\r`.
+///
+/// Tracks each line's content end (excluding its terminator) so offsets landing inside a line
+/// terminator clamp to the end of that line's content, matching LSP position mapping.
 struct Utf16LineIndex {
     line_starts: Vec<usize>,
+    line_ends: Vec<usize>,
 }
 
 impl Utf16LineIndex {
     fn new(text: &str) -> Self {
-        let mut line_starts = Vec::new();
-        line_starts.push(0usize);
         let bytes = text.as_bytes();
+        let mut line_starts = Vec::new();
+        let mut line_ends = Vec::new();
+        line_starts.push(0usize);
         let mut index = 0usize;
         while let Some(&byte) = bytes.get(index) {
             match byte {
                 b'\r' => {
+                    line_ends.push(index);
                     let next = bytes.get(index.saturating_add(1)).copied();
                     let step = if next == Some(b'\n') { 2 } else { 1 };
                     index = index.saturating_add(step);
                     line_starts.push(index);
                 }
                 b'\n' => {
+                    line_ends.push(index);
                     index = index.saturating_add(1);
                     line_starts.push(index);
                 }
                 _ => index = index.saturating_add(1),
             }
         }
-        Self { line_starts }
+        line_ends.push(bytes.len());
+        Self {
+            line_starts,
+            line_ends,
+        }
+    }
+
+    /// Floor `offset` to a UTF-8 char boundary, then clamp it to its line's content end.
+    fn clamp_offset(&self, text: &str, offset: u32) -> usize {
+        let mut end = (offset as usize).min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        let line_idx = self
+            .line_starts
+            .partition_point(|&start| start <= end)
+            .saturating_sub(1);
+        let line_end = self
+            .line_ends
+            .get(line_idx)
+            .copied()
+            .unwrap_or(text.len())
+            .min(text.len());
+        end.min(line_end)
+    }
+
+    fn line_number(line_idx: usize) -> u32 {
+        u32::try_from(line_idx.saturating_add(1)).unwrap_or(u32::MAX)
     }
 
     /// Map an absolute byte offset to a 1-based `(line, UTF-16 column)`.
     ///
-    /// Out-of-range offsets clamp to the end of the text, and offsets landing inside a multibyte
-    /// UTF-8 character floor to its start, so this never panics.
+    /// Out-of-range offsets clamp to the end of the text, offsets inside a multibyte UTF-8
+    /// character floor to its start, and offsets inside a line terminator clamp to that line's
+    /// content end. Never panics.
+    #[cfg(test)]
     fn position(&self, text: &str, offset: u32) -> (u32, u32) {
-        let mut end = (offset as usize).min(text.len());
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = self.clamp_offset(text, offset);
         let line_idx = self
             .line_starts
             .partition_point(|&start| start <= end)
@@ -220,12 +254,63 @@ impl Utf16LineIndex {
             .copied()
             .unwrap_or(0)
             .min(end);
-        let units = text.get(line_start..end).map_or(0usize, |slice| {
-            slice.chars().map(char::len_utf16).sum::<usize>()
-        });
-        let line = u32::try_from(line_idx.saturating_add(1)).unwrap_or(u32::MAX);
+        let units = text
+            .get(line_start..end)
+            .map_or(0usize, |slice| slice.encode_utf16().count());
+        let line = Self::line_number(line_idx);
         let column = u32::try_from(units).unwrap_or(u32::MAX).saturating_add(1);
         (line, column)
+    }
+
+    /// Batch-map absolute byte offsets to 1-based `(line, UTF-16 column)` in
+    /// `O(text.len() + D log D)` time and `O(D)` memory.
+    ///
+    /// Every offset is clamped to a UTF-8 boundary and its line's content end first, sorted by
+    /// byte offset, then resolved in a single sweep over each line, accumulating UTF-16 code
+    /// units once instead of rescanning from the line start per query.
+    fn positions(&self, text: &str, offsets: &[u32]) -> Vec<(u32, u32)> {
+        if offsets.is_empty() {
+            return Vec::new();
+        }
+        let mut queries: Vec<(usize, usize)> = offsets
+            .iter()
+            .enumerate()
+            .map(|(slot, &offset)| (self.clamp_offset(text, offset), slot))
+            .collect();
+        queries.sort_unstable_by_key(|&(byte, slot)| (byte, slot));
+        let mut result = vec![(1u32, 1u32); offsets.len()];
+        let mut qi = 0usize;
+        for (line_idx, &line_start) in self.line_starts.iter().enumerate() {
+            let line_end = self
+                .line_ends
+                .get(line_idx)
+                .copied()
+                .unwrap_or(text.len())
+                .min(text.len());
+            let mut byte_pos = line_start;
+            let mut units = 0usize;
+            while let Some(&(target, slot)) = queries.get(qi) {
+                if target > line_end {
+                    break;
+                }
+                if target > byte_pos {
+                    if let Some(slice) = text.get(byte_pos..target) {
+                        units = units.saturating_add(slice.encode_utf16().count());
+                    }
+                    byte_pos = target;
+                }
+                let line = Self::line_number(line_idx);
+                let column = u32::try_from(units).unwrap_or(u32::MAX).saturating_add(1);
+                if let Some(entry) = result.get_mut(slot) {
+                    *entry = (line, column);
+                }
+                qi = qi.saturating_add(1);
+            }
+            if qi == queries.len() {
+                break;
+            }
+        }
+        result
     }
 }
 
@@ -243,11 +328,22 @@ impl Utf16LineIndex {
 pub fn lint_detailed_json(linter: &Linter, text: &str) -> Result<String, String> {
     let diagnostics = linter.lint_text(text).map_err(|error| error.to_string())?;
     let index = Utf16LineIndex::new(text);
+    let mut offsets = Vec::with_capacity(diagnostics.len().saturating_mul(2));
+    for diagnostic in &diagnostics {
+        offsets.push(diagnostic.span.start);
+        offsets.push(diagnostic.span.end);
+    }
+    let positions = index.positions(text, &offsets);
     let detailed: Vec<DetailedDiagnostic> = diagnostics
         .into_iter()
-        .map(|diagnostic| {
-            let (line, column) = index.position(text, diagnostic.span.start);
-            let (end_line, end_column) = index.position(text, diagnostic.span.end);
+        .enumerate()
+        .map(|(i, diagnostic)| {
+            let start_slot = i.saturating_mul(2);
+            let (line, column) = positions.get(start_slot).copied().unwrap_or((1, 1));
+            let (end_line, end_column) = positions
+                .get(start_slot.saturating_add(1))
+                .copied()
+                .unwrap_or((1, 1));
             DetailedDiagnostic {
                 rule_id: diagnostic.rule_id.as_str().to_owned(),
                 severity: severity_str(diagnostic.severity),
@@ -644,14 +740,34 @@ where
     }
 }
 
+/// Build a callback-backed [`CallbackPlugin`] from archived metadata and register it on
+/// `linter`, rejecting empty/duplicate rule ids and collisions with built-in rules.
+///
+/// Shared by the `wasm32` JS bindings and native tests so both enforce the same registration
+/// validation.
+///
+/// # Errors
+///
+/// Returns a message when metadata is invalid or the plugin's rule ids collide with a built-in
+/// rule or an already-registered plugin rule.
+pub fn register_callback_plugin<F>(
+    linter: &mut Linter,
+    meta_dir_bytes: &[u8],
+    invoke: F,
+) -> Result<(), String>
+where
+    F: Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+{
+    let plugin = CallbackPlugin::from_meta_bytes(meta_dir_bytes, invoke)?;
+    linter.try_register_plugin(Arc::new(plugin))
+}
+
 #[cfg(target_arch = "wasm32")]
 mod bindings {
-    use std::sync::Arc;
-
     use wasm_bindgen::JsCast;
     use wasm_bindgen::prelude::*;
 
-    use super::{CallbackPlugin, Linter, lint_detailed_json};
+    use super::{Linter, MAX_PLUGIN_RESPONSE_BYTES, lint_detailed_json, register_callback_plugin};
 
     /// Thin single-threaded wrapper carrying a JS callback inside a `Send + Sync` plugin.
     #[cfg(not(target_feature = "atomics"))]
@@ -746,12 +862,16 @@ mod bindings {
                 let array = result
                     .dyn_into::<js_sys::Uint8Array>()
                     .map_err(|_| String::from("plugin callback must return a Uint8Array"))?;
+                let length = array.length() as usize;
+                if length > MAX_PLUGIN_RESPONSE_BYTES {
+                    return Err(format!(
+                        "plugin response of {length} bytes exceeds the {MAX_PLUGIN_RESPONSE_BYTES} byte limit"
+                    ));
+                }
                 Ok(array.to_vec())
             };
-            let plugin = CallbackPlugin::from_meta_bytes(meta_dir_bytes, callback)
-                .map_err(|error| JsError::new(&error))?;
-            self.inner.register_plugin(Arc::new(plugin));
-            Ok(())
+            register_callback_plugin(&mut self.inner, meta_dir_bytes, callback)
+                .map_err(|error| JsError::new(&error))
         }
     }
 
@@ -862,6 +982,7 @@ mod tests {
     use super::{
         CallbackPlugin, Linter, MAX_PLUGIN_META_BYTES, abi_version, default_dictionary_pin,
         default_dictionary_url, lint_detailed_json, parse_dictionary_json,
+        register_callback_plugin,
     };
 
     fn wire_rule(
@@ -1137,6 +1258,140 @@ mod tests {
         assert_eq!(index.position("😀\n", 2), (1, 1));
         // Past the end clamps to the end of the text (line 2, column 1).
         assert_eq!(index.position("😀\n", 99), (2, 1));
+    }
+
+    #[test]
+    fn utf16_line_index_clamps_crlf_offsets_to_line_content_end() {
+        let index = super::Utf16LineIndex::new("a\r\nb");
+        assert_eq!(index.position("a\r\nb", 2), (1, 2));
+        assert_eq!(index.positions("a\r\nb", &[0, 2]), vec![(1, 1), (1, 2)]);
+        // Batch and single-offset paths agree on every boundary and out-of-range offset.
+        let text = "a\r\nb\n\r😀c";
+        let index = super::Utf16LineIndex::new(text);
+        let offsets: Vec<u32> = (0..=(text.len() as u32 + 2)).collect();
+        for &offset in &offsets {
+            assert_eq!(
+                index.position(text, offset),
+                index.positions(text, &[offset])[0]
+            );
+        }
+        let empty = super::Utf16LineIndex::new("");
+        assert_eq!(empty.position("", 0), (1, 1));
+        assert_eq!(empty.position("", 99), (1, 1));
+    }
+
+    #[test]
+    fn lint_detailed_json_clamps_crlf_offset_from_callback_plugin() {
+        let meta = meta_bytes_for(vec![wire_rule(
+            "acme/crlf",
+            WireSeverity::Warning,
+            WireApplicability::Universal,
+        )]);
+        let response = response_from_diagnostics(vec![WireDiagnostic {
+            rule_id: String::from("acme/crlf"),
+            severity: WireSeverity::Warning,
+            span: Span::new(0, 2),
+            message: String::from("crlf"),
+            fixes: Vec::new(),
+        }]);
+        let mut linter = Linter::from_config_json(
+            r#"{ "default-rules": false, "language": "ja", "rules": { "acme/crlf": true } }"#,
+        )
+        .unwrap();
+        register_callback_plugin(&mut linter, &meta, move |_| response.clone()).unwrap();
+        let json = lint_detailed_json(&linter, "a\r\nb").unwrap();
+        let entries: Value = serde_json::from_str(&json).unwrap();
+        let entry = &entries.as_array().unwrap()[0];
+        assert_eq!(entry["start"], 0);
+        assert_eq!(entry["end"], 2);
+        assert_eq!(entry["line"], 1);
+        assert_eq!(entry["column"], 1);
+        assert_eq!(entry["endLine"], 1);
+        assert_eq!(entry["endColumn"], 2);
+    }
+
+    #[test]
+    fn lint_detailed_json_reports_exact_utf16_columns_for_astral_long_line() {
+        let text = "😀 foo ".repeat(500);
+        let meta = meta_bytes_for(vec![wire_rule(
+            "acme/astral",
+            WireSeverity::Warning,
+            WireApplicability::Universal,
+        )]);
+        let mut linter = Linter::from_config_json(
+            r#"{ "default-rules": false, "language": "ja", "rules": { "acme/astral": true } }"#,
+        )
+        .unwrap();
+        register_callback_plugin(&mut linter, &meta, |request| {
+            let view = InterfaceDirView::parse(request).map_err(|error| error.to_string())?;
+            let ast = view.ast_core_checked().map_err(|error| error.to_string())?;
+            let diagnostics = ast
+                .text()
+                .match_indices("foo")
+                .filter_map(|(offset, matched)| {
+                    let start = u32::try_from(offset).ok()?;
+                    let len = u32::try_from(matched.len()).ok()?;
+                    let end = start.checked_add(len)?;
+                    Some(WireDiagnostic {
+                        rule_id: String::from("acme/astral"),
+                        severity: WireSeverity::Warning,
+                        span: Span::new(start, end),
+                        message: String::from("found foo"),
+                        fixes: Vec::new(),
+                    })
+                })
+                .collect();
+            response_from_diagnostics(diagnostics)
+        })
+        .unwrap();
+        let json = lint_detailed_json(&linter, &text).unwrap();
+        let entries: Value = serde_json::from_str(&json).unwrap();
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), 500);
+        for (k, entry) in entries.iter().enumerate() {
+            let expected_column = 4 + 7 * u32::try_from(k).unwrap();
+            assert_eq!(entry["line"], 1, "entry {k}");
+            assert_eq!(entry["column"], expected_column, "entry {k}");
+            assert_eq!(entry["endLine"], 1, "entry {k}");
+            assert_eq!(entry["endColumn"], expected_column + 3, "entry {k}");
+        }
+    }
+
+    #[test]
+    fn register_callback_plugin_rejects_duplicates_and_builtin_collisions() {
+        let meta = meta_bytes_for(vec![wire_rule(
+            "acme/unique",
+            WireSeverity::Warning,
+            WireApplicability::Universal,
+        )]);
+        let mut linter = Linter::default();
+        register_callback_plugin(&mut linter, &meta, |_| empty_response()).unwrap();
+        assert!(register_callback_plugin(&mut linter, &meta, |_| empty_response()).is_err());
+
+        let mut fresh = Linter::default();
+        register_callback_plugin(&mut fresh, &meta, |_| empty_response()).unwrap();
+        assert!(register_callback_plugin(&mut fresh, &meta, |_| empty_response()).is_err());
+
+        for id in ["prh", "no-hankaku-kana", "ja-prh", "MD001"] {
+            let mut linter = Linter::default();
+            let collision = meta_bytes_for(vec![wire_rule(
+                id,
+                WireSeverity::Warning,
+                WireApplicability::Universal,
+            )]);
+            let error = register_callback_plugin(&mut linter, &collision, |_| empty_response())
+                .unwrap_err();
+            assert!(error.contains("built-in"), "id={id}: {error}");
+        }
+
+        let blank = meta_bytes_for(vec![wire_rule(
+            "   ",
+            WireSeverity::Warning,
+            WireApplicability::Universal,
+        )]);
+        assert!(
+            register_callback_plugin(&mut Linter::default(), &blank, |_| empty_response()).is_err()
+        );
     }
 
     fn foo_plugin(
