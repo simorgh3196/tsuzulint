@@ -1,102 +1,212 @@
 # TsuzuLint
 
-**日本語** | [English](README.en.md)
+**English** | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
 
-> **ステータス: プレリリース（0.1.0 開発中）。** 日本語リントの中核は完成済みです — 23ルールの
-> `textlint-rule-preset-ja-technical-writing` と完全パリティ（同プリセットにはオリジナルの
-> `no-mixed-zenkaku-hankaku-alphabet` を加えた24ルール、組み込みルールは合計81）、形態素解析
-> ベースの文体ルール、`prh` 相当の表記ゆれ/用語ルールを搭載。残る 0.1.0 の作業は VSCode 拡張とリリース
-> パッケージングです。マイルストーンは [`docs/roadmap.md`](docs/roadmap.md) を参照してください。
+> **Status: pre-release (0.1.0 in progress).** The Japanese linting core, LSP server, and editor
+> integration are shipped, including **88 built-in rules** (79 default-on, 2 deprecated default-off,
+> and 7 opt-in `ja-spacing` rules; 24 rules in `ja-technical-writing`, matching all 23 upstream
+> rules plus `no-mixed-zenkaku-hankaku-alphabet`). Remaining 0.1.0 work is release packaging
+> (prebuilt binaries, npm packages, VS Code Marketplace publishing); see
+> [`docs/roadmap.md`](docs/roadmap.md).
 
-**TsuzuLint** は Rust 製の高速な自然言語リンターで、**日本語版 `textlint` の置き換え**を目指しています
-（韓国語・中国語も将来対応予定）。`ja-technical-writing` プリセット全体で Node 版 `textlint` の約 **15倍
-高速**、メモリ使用量も大幅に少なく動作します（[ベンチマーク](docs/benchmarks.md)）。さらに**移行しやすい**
-設計です: ルール名は textlint に意図的に揃えてあり、既存の `prh` `.prh.yml` 辞書をそのまま読み込めます
-（[textlint からの移行](docs/migration-from-textlint.md)）。
+- **88 built-in rules** — 79 enabled by default, plus full parity with
+  `textlint-rule-preset-ja-technical-writing`, the 7 opt-in `ja-spacing` rules, and `ja-basic`.
+- **Zero-config Japanese morphology** — the default IPADIC dictionary is auto-fetched and cached
+  on first use and is never embedded in the binary.
+- **Multilingual core** — the language-neutral `prh` rule loads `.prh.yml`, Proofdict,
+  `pattern-rules.yml`, and extended dictionaries; `prh verify` and `prh migrate` cover CI and
+  migration. Japanese ships full presets, while English, Chinese (`--lang zh`), and Korean
+  (`--lang ko`) work out of the box with `prh`, diagnostic `filters`, automatic English
+  diagnostics, Markdown rules, and custom WASM plugins (Chinese/Korean morphology and
+  language-specific presets are planned).
+- **Opt-in and filters** — `"default-rules": false` mirrors textlint's opt-in model; `filters`
+  suppress diagnostics via `comments`, `node-types`, and `allowlist`.
+- **Editor and plugins** — `tzlint lsp` and the VS Code extension in
+  [`editors/vscode/`](editors/vscode/README.md); Plugin ABI v1 with a native `wasmtime` host and a
+  browser/Node `tzlint_wasm` bridge.
+- **Fast and migration-friendly** — roughly **15× faster** than Node `textlint` on the full
+  `ja-technical-writing` preset with much lower memory use (see
+  [benchmarks](docs/benchmarks.md)); rule names, `.prh.yml` dictionaries, and suppression comments
+  carry over from textlint (see [migrating from textlint](docs/migration-from-textlint.md)).
 
-- **ブランド:** TsuzuLint。**コマンド / クレート:** `tzlint`（`tzlint_*`）。長いブランド名に短いコマンド
-  名を割り当てるのは一般的な慣習です（例: Visual Studio Code → `code`）。
-- **目標:** 実行速度（インデックスベース AST、ゼロコピーのプラグイン読み取り、単一走査スケジューラ）、
-  移植性（ネイティブ + `wasm32`、ブラウザを第一級の設計対象に）、容易なルール拡張（現在は Rust PDK、
-  将来は TS/AssemblyScript 向けの階層化 ABI）、安全な破壊的変更（凍結された AST コア + 追加専用テーブル
-  + `bytecheck`）、充実したテストとドキュメント。
+**TsuzuLint** is a high-performance natural-language linter written in Rust and a fast, embeddable
+Japanese `textlint` replacement with a multilingual core. **Brand:** TsuzuLint. **Command / crates:**
+`tzlint` (`tzlint_*`) — a short command name behind a longer brand (e.g. Visual Studio Code →
+`code`). **Goals:** execution speed (index-based AST, zero-copy plugin reads, single-traversal
+scheduler), portability (native + `wasm32`, browser as a first-class design target), easy rule
+extension (Rust PDK, layered Plugin ABI v1), safe breaking changes (frozen AST core, additive
+tables, `bytecheck`), and strong tests and docs.
 
-## 使い方
+## Usage
 
-[`tzlint` をインストール](docs/install.md)してください — 現時点ではソースからビルドします
-（`cargo install --git …` または `cargo build --release` → `target/release/tzlint`）。プリビルドバイナリ・
-npm ラッパー・エディタ拡張は 0.1.0 で提供予定です。その後:
+[Install `tzlint`](docs/install.md) — from source today (`cargo install --git …` or
+`cargo build --release` → `target/release/tzlint`). Prebuilt binaries, an npm wrapper, and VS Code
+Marketplace publishing ship with 0.1.0; the VS Code extension is already implemented in
+[`editors/vscode/`](editors/vscode/README.md). Then:
 
 ```sh
-# ファイル・ディレクトリ（Markdown は再帰探索）・glob をリント。`-` は標準入力を読む。
+# Write a starter .tzlintrc.json in the working directory (--lang ja|en|ko|zh|none; default ja).
+tzlint init
+# Or specify a language explicitly (e.g. for a fresh project):
+# tzlint init --lang en
+
+# Lint files, directories (recursed for Markdown), or globs; `-` reads stdin.
 tzlint lint README.md docs/ 'src/**/*.md'
 cat draft.md | tzlint lint -
 
-# 出力フォーマットを選択（text | json | sarif）。
+# Pick an output format (text | json | sarif).
 tzlint lint --format json docs/
-tzlint lint --format sarif docs/ > results.sarif   # 例: GitHub code scanning
+tzlint lint --format sarif docs/ > results.sarif   # e.g. GitHub code scanning
 
-# 自動修正をその場で適用（--dry-run でプレビュー）。`fix -` は標準入力→標準出力。
+# Apply autofixes in place (preview with --dry-run); `fix -` filters stdin to stdout.
 tzlint fix docs/
 tzlint fix --dry-run docs/
 cat draft.md | tzlint fix - > fixed.md
 
-# 作業ディレクトリに雛形 .tzlintrc.json を書き出す。
-tzlint init
-
-# 解決後のルールセットを確認（--config / 設定探索を尊重）。
+# Inspect the resolved rule set (honors --config / discovery).
 tzlint rules list
+tzlint rules list --format json
 tzlint rules explain max-ten
+
+# Validate and convert prh / extended terminology dictionaries.
+tzlint prh verify prh/web.prh.yml
+tzlint prh migrate .prh.yml --output terms.yaml
+
+# Fetch, verify, and cache the morphology dictionary (pre-warm for CI / offline runs).
+tzlint dict fetch
+tzlint dict fetch --lang ja
+
+# Run the Language Server Protocol server over stdio (used by the VS Code extension).
+tzlint lsp
 ```
 
-ディレクトリ引数は `.md`/`.markdown` を再帰的に探索します（隠しエントリとシンボリックリンクはスキップ）。
-glob（`*`, `?`, `[...]`, `**`）は厳密にマッチするため、シェルが先に展開しないようクォートしてください。
+`tzlint init` writes `.tzlintrc.json` with `"language": "ja"`, which activates the Japanese rules.
+Pass `--lang en`, `--lang ko`, `--lang zh`, or `--lang none` for other languages. A directory
+argument is searched recursively for `.md`/`.markdown` files (hidden entries and symlinks are
+skipped); globs (`*`, `?`, `[...]`, `**`) match exactly, so quote them to keep the shell from
+expanding them first.
 
-グローバルオプション: `-c/--config <PATH>`（上位探索の代わりに指定の設定ファイルを使用）、`-v/--verbose`
-（追加の注記を stderr へ）、`--no-cache`（ドキュメントキャッシュを無効化）。
+Global options:
 
-`lint` は問題なしで `0`、診断が1件以上で `1`、運用エラー（不正な設定、読み取り不能なファイルなど）で `2`
-を返します — CI 向けの慣例的な終了コードです。text フォーマットは `path:line:col: severity: message [rule]`
-で、`col` は診断開始位置の1始まりの桁です:
+- `-c/--config <PATH>` — use a specific config instead of upward discovery
+- `-v/--verbose` — print extra notes to stderr
+- `--no-cache` — disable the document cache
+- `-j/--jobs <N>` — worker threads for parallel file linting (default: available CPU cores;
+  `1` = single-threaded)
+- `--no-default-dictionary` — disable automatic provisioning of the built-in default morphology
+  dictionary
+
+`lint` exits `0` when clean, `1` when it reports one or more diagnostics, and `2` on an
+operational error (bad config, unreadable file, …) — the conventional codes for CI. The text
+format is `path:line:col: severity: message [rule]`, where `col` is the diagnostic's 1-based
+start column:
 
 ```text
-$ printf 'これはﾊﾛｰという文です。\n' | tzlint lint -
-<stdin>:1:4: warning: 半角カタカナは推奨されません。全角カタカナを使ってください。 [no-hankaku-kana]
+$ tzlint init
+$ printf '# 見出し\n\nこれはﾊﾛｰという文です。\n' | tzlint lint -
+<stdin>:3:4: warning: 半角カタカナは推奨されません。全角カタカナを使ってください。 [no-hankaku-kana]
 1 file(s) checked, 1 issue(s) found
 ```
 
-各ドキュメントへのリンク（いずれも英語）: 設定は [`docs/config-reference.md`](docs/config-reference.md)
-（全ルール一覧も）、textlint からの移行は [`docs/migration-from-textlint.md`](docs/migration-from-textlint.md)、
-インストール方法は [`docs/install.md`](docs/install.md)、`--format json` の仕様は
-[`docs/json-output.md`](docs/json-output.md)、CSV/TSV の列リントは [`docs/processors.md`](docs/processors.md)、
-textlint との性能比較は [`docs/benchmarks.md`](docs/benchmarks.md) を参照してください。
+`no-hankaku-kana` is scoped to Japanese, so the starter `"language": "ja"` config is what makes
+the diagnostic fire.
 
-## ワークスペース構成
+### Config quick start
+
+A minimal `.tzlintrc.jsonc` for a Japanese project that switches built-ins to opt-in mode and
+combines presets, terminology dictionaries, and diagnostic filters (see
+[`docs/config-reference.md`](docs/config-reference.md) for details):
+
+```jsonc
+{
+  // Make built-in rules opt-in (the textlint model).
+  "default-rules": false,
+  "language": "ja",
+  "message-language": "ja", // or "en"
+  "extends": ["ja-technical-writing", "ja-spacing"],
+  "rules": {
+    "sentence-length": { "options": { "max": 120 } },
+    "prh": {
+      "options": {
+        "dictionaries": ["./prh/web.prh.yml", "./terms.yaml"]
+      }
+    }
+  },
+  "filters": {
+    "comments": true,
+    "node-types": ["blockquote", "code"]
+  }
+}
+```
+
+For non-Japanese projects (`language: "en"`, `"zh"`, or `"ko"`), keep `"default-rules": false`
+and opt into the rules you need. `prh`, `filters`, Markdown rules, and custom WASM plugins work
+unchanged, and non-Japanese `language` values default built-in diagnostics to English. Chinese and
+Korean morphology and language-specific presets are planned; the Japanese presets remain available
+for bilingual or Japanese projects.
+
+## Documentation
+
+See [`docs/README.md`](docs/README.md) for the full documentation hub. Key guides:
+
+| Document | What it covers |
+| --- | --- |
+| [`docs/README.md`](docs/README.md) | Documentation hub (index by task/persona) |
+| [`docs/install.md`](docs/install.md) | Installation, prebuilt binaries/npm, morphology dictionary |
+| [`docs/config-reference.md`](docs/config-reference.md) | Config keys, presets, full rule list, filters, plugins, morphology |
+| [`docs/migration-from-textlint.md`](docs/migration-from-textlint.md) | Migrating from textlint and rule-name mapping |
+| [`docs/morphology.md`](docs/morphology.md) | Morphology model, dictionary provisioning, caching |
+| [`docs/processors.md`](docs/processors.md) | CSV/TSV column linting and `formats` config |
+| [`docs/json-output.md`](docs/json-output.md) | The `--format json` output contract |
+| [`docs/embedding.md`](docs/embedding.md) | Rust/wasm/Node embedding and LSP/editor setup |
+| [`docs/rule-development.md`](docs/rule-development.md) | Authoring rules and WASM plugins with the Rust PDK |
+| [`docs/security-model.md`](docs/security-model.md) | Centralized I/O, SSRF defense, hash pinning, WASM sandbox |
+| [`docs/benchmarks.md`](docs/benchmarks.md) | textlint performance comparison and reproduction |
+| [`docs/roadmap.md`](docs/roadmap.md) | Milestones and current progress |
+| [`docs/acknowledgments.md`](docs/acknowledgments.md) | Upstream projects, references, and license notes |
+| [`editors/vscode/README.md`](editors/vscode/README.md) | VS Code LSP extension settings and development |
+
+## Workspace layout
 
 ```
 crates/
-  tzlint_ast    凍結 ABI 型（インデックスベース AST、Span）
-  tzlint_core   パーサ + リントエンジン + 設定 + キャッシュ + io
-  tzlint_rules  組み込みネイティブルール
-  tzlint_pdk    ルール作成者向け SDK
-  tzlint_abi    共有メモリのプラグイン ABI
-  tzlint_cli    `tzlint` バイナリ
-  tzlint_lsp    LSP サーバ（v1 では雛形）
+  tzlint_ast                 frozen ABI types (index-based AST, Span)
+  tzlint_abi                 shared-memory plugin ABI
+  tzlint_pdk                 rule-author SDK (Rule / Context / Fix)
+  tzlint_core                parser + lint engine + config + cache + io + filters
+  tzlint_rules               built-in native rules
+  tzlint_morphology_native   lindera / IPADIC morphology backend
+  tzlint_plugin_host         native wasmtime plugin host
+  tzlint                     Rust embedding facade (`tzlint::Linter`)
+  tzlint_wasm                browser / Node wasm bindings (`wasm-bindgen`)
+  tzlint_lsp                 LSP server (synchronous JSON-RPC 2.0)
+  tzlint_cli                 the `tzlint` binary
 ```
 
-## ビルド
+## Acknowledgments & References
+
+TsuzuLint is built on the ideas and specifications of many open-source projects and standards. We
+gratefully acknowledge **textlint** and the **textlint-ja** rule ecosystem, **markdownlint**,
+**prh**, **Proofdict**, the **JTF Japanese Style Guide**, **Lindera** and **MeCab/IPADIC**,
+**markdown-rs**, **rkyv**, and **Wasmtime** — among the many others listed in
+[`docs/acknowledgments.md`](docs/acknowledgments.md). That page records the full upstream list,
+the clean-room boundary, and license notes for third-party dictionaries.
+
+## Build
 
 ```sh
-cargo build          # または: just build
-cargo test           # または: just test
-just check           # rustfmt + clippy + tests（CI と同等）
+cargo build          # or: just build
+cargo test           # or: just test
+just check           # rustfmt + clippy + tests (CI-equivalent)
 ```
 
-ビルド時間・ディスク・worktreeキャッシュの方針は [`docs/build-cache.md`](docs/build-cache.md) を参照してください。
+See [`docs/build-cache.md`](docs/build-cache.md) for build times, disk use, and worktree cache
+guidance.
 
-MSRV: Rust **1.98** — ローリングポリシー: **最新安定版 − 2**（wasmtime の「直近3つの安定版」に追従）。
-Rust のリリースごとに更新します。開発は最新安定版で行います。
-ライセンス: **Apache-2.0**。
+MSRV: Rust **1.98** — rolling policy: **latest stable − 2** (tracking wasmtime's "last 3
+stable releases"); bumped each Rust release. Development uses the latest stable.
+License: **Apache-2.0**.
 
-ドキュメント（[`docs/`](docs/)）と Rustdoc は英語で記述されています。この README の英語版は
-[README.en.md](README.en.md) を参照してください。
+Documentation under [`docs/`](docs/) is written in English. This README is available in
+[English](README.md), [Japanese](README.ja.md), [Simplified Chinese](README.zh-CN.md), and
+[Korean](README.ko.md).

@@ -15,6 +15,11 @@ cargo install --path crates/tzlint_cli
 # or use the release binary / npm wrapper
 ```
 
+`tzlint lsp` uses the cached default Japanese morphology dictionary and never blocks editor
+startup on a network fetch. Run `tzlint dict fetch` once to pre-warm the cache and enable
+morphology-backed rules (such as `no-doubled-joshi`) in VS Code; on a cold cache the server notes
+that the dictionary is not cached yet and runs surface rules until you fetch and restart it.
+
 ## Features
 
 - Starts `tzlint lsp` (with `--config <PATH>` when `tzlint.configPath` is set) and syncs

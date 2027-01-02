@@ -1,9 +1,10 @@
 # JSON output format
 
-`tzlint lint --format json` emits a stable, machine-readable report. It is the contract the
-`editors/vscode/` extension parses (over `tzlint lint - --format json`, feeding the document on
-stdin), so the shape below is treated as a stable interface: it evolves **additively** — new keys
-may appear, but existing keys and their meanings do not change within a `0.x` minor series.
+`tzlint lint --format json` emits a stable, machine-readable report. It is the stable
+machine-readable CLI contract for CI scripts, tooling, and custom integrations, so the shape
+below evolves **additively** — new keys may appear, but existing keys and their meanings do not
+change within a `0.x` minor series. The `editors/vscode/` extension communicates over LSP via
+`tzlint lsp` (using the same shared engine), not by invoking `--format json`.
 
 The text and SARIF formats (`--format text|sarif`) are documented separately; this page covers
 only `--format json`.
