@@ -1,6 +1,6 @@
 # Security model
 
-TsuzuLint treats files, downloaded dictionaries/plugins, and untrusted WASM plugins as boundary
+TsuzuLint treats files, downloaded dictionaries, local plugins, and untrusted WASM execution as boundary
 inputs. The controls below are shipped; see [`design/abi-spec.md`](design/abi-spec.md),
 [`morphology.md`](morphology.md), and [`embedding.md`](embedding.md) for the full contracts.
 

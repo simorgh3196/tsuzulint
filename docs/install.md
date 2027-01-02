@@ -63,19 +63,32 @@ release cut; until then, load `editors/vscode/` from source after `npm run build
 
 ## Verify
 
+`tzlint init` writes a starter `.tzlintrc.json` with `"language": "ja"`, which activates the
+Japanese rules so the `no-hankaku-kana` diagnostic fires:
+
 ```sh
 tzlint --version
-printf 'これはﾊﾛｰという文です。\n' | tzlint lint -
+tzlint init
+printf '# 見出し\n\nこれはﾊﾛｰという文です。\n' | tzlint lint -
+```
+
+Expected output includes:
+
+```text
+<stdin>:3:4: warning: 半角カタカナは推奨されません。全角カタカナを使ってください。 [no-hankaku-kana]
+1 file(s) checked, 1 issue(s) found
 ```
 
 ## Morphology dictionary
 
-The morphology-backed Japanese rules (e.g. `no-doubled-joshi`) work out of the box: when a
-Japanese morphology rule is active, the CLI automatically fetches and caches the hash-pinned
-default IPADIC dictionary into the user cache (`~/.cache/tzlint/dict` on Unix, or
-`%LOCALAPPDATA%\tzlint\dict` on Windows; override with `TZLINT_DICT_CACHE_DIR`). The dictionary is
-never embedded in the binary — it is verified against its BLAKE3 pin before decompression and
-reused offline on later runs.
+Japanese rules activate when `language: "ja"` is configured, either explicitly (for example
+via `tzlint init`, which writes `"language": "ja"`) or through a `ja-*` preset such as
+`ja-technical-writing`. The morphology-backed Japanese rules (e.g. `no-doubled-joshi`) then work
+out of the box: when a Japanese morphology rule is active, the CLI automatically fetches and
+caches the hash-pinned default IPADIC dictionary into the user cache (`~/.cache/tzlint/dict` on
+Unix, or `%LOCALAPPDATA%\tzlint\dict` on Windows; override with `TZLINT_DICT_CACHE_DIR`). The
+dictionary is never embedded in the binary — it is verified against its BLAKE3 pin before
+decompression and reused offline on later runs.
 
 For CI, Docker images, or air-gapped environments, pre-warm the cache once with:
 
@@ -85,7 +98,8 @@ tzlint dict fetch
 
 To opt out of automatic provisioning and stay fully offline, pass
 `--no-default-dictionary`, set `TZLINT_NO_DEFAULT_DICT=1`, or set `"morphology": false` in the
-config (morphology-dependent rules are then skipped silently). See
+config. Disabling morphology skips rules that require it (such as `no-doubled-joshi`), while
+optional-morphology rules such as `max-ten` fall back to surface counting. See
 [`docs/morphology.md`](morphology.md) and the
 [`morphology` config key](config-reference.md#morphology--dictionary-for-morphology-dependent-rules)
 for the full provisioning model, custom hash-pinned dictionaries, and cache locations.

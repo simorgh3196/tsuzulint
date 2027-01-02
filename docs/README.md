@@ -1,8 +1,9 @@
 # TsuzuLint Documentation
 
-Start here for user-facing guides. Every document in this hub is in English (the Japanese
-landing page is [`../README.md`](../README.md); its English mirror is
-[`../README.en.md`](../README.en.md)).
+Start here for user-facing guides. Every document in this hub is in English. Landing pages:
+[`../README.md`](../README.md) (English), [`../README.ja.md`](../README.ja.md) (Japanese),
+[`../README.zh-CN.md`](../README.zh-CN.md) (Simplified Chinese), and
+[`../README.ko.md`](../README.ko.md) (Korean).
 
 ## Getting Started
 

@@ -28,10 +28,13 @@ constraint from day one (the core compiles to `wasm32`, CI builds it); the first
   and [`research/plugin-abi-benchmarks.md`](research/plugin-abi-benchmarks.md).
 - **M4 — Browser** — **IN PROGRESS**: `tzlint_wasm` core (`lint`, `fix`, `lintDetailed`,
   `parseDictionary`, `registerDictionary`, `registerPlugin`) and the checked plugin bridge have
-  shipped. Remaining: npm package publishing and the public playground; shared-memory ABI,
-  COOP/COEP, and the AST-integrity posture are decided (see [`embedding.md`](embedding.md)).
+  shipped. Remaining: npm package publishing and the public playground. Browser/Node plugins
+  run via native `WebAssembly.instantiate` and the checked `TZLD` `registerPlugin` bridge (no
+  WASM-in-WASM or COOP/COEP required), with dedicated Worker timeout/`terminate()` isolation
+  recommended for untrusted plugins (see [`embedding.md`](embedding.md)).
 - **M5 — LSP** — **DONE**: full LSP over the shared engine with CLI parity; editing-latency
-  strategy (full reparse + debounce; block-level incremental cache, correctness-gated).
+  strategy (synchronous full reparse with no server-side debounce; block-level incremental
+  cache, correctness-gated).
   Shipped: `tzlint_lsp` / `tzlint lsp`, morphology wiring (cached-only startup, non-blocking),
   CLI parity tests, VS Code LSP client (`editors/vscode/`), and plugin diagnostics through the
   shared `lint_document` / `fix` dispatch (completed in M3g). See
