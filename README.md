@@ -162,6 +162,7 @@ See [`docs/README.md`](docs/README.md) for the full documentation hub. Key guide
 | [`docs/security-model.md`](docs/security-model.md) | Centralized I/O, SSRF defense, hash pinning, WASM sandbox |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | textlint performance comparison and reproduction |
 | [`docs/roadmap.md`](docs/roadmap.md) | Milestones and current progress |
+| [`docs/acknowledgments.md`](docs/acknowledgments.md) | Upstream projects, references, and license notes |
 | [`editors/vscode/README.md`](editors/vscode/README.md) | VS Code LSP extension settings and development |
 
 ## Workspace layout
@@ -180,6 +181,15 @@ crates/
   tzlint_lsp                 LSP server (synchronous JSON-RPC 2.0)
   tzlint_cli                 the `tzlint` binary
 ```
+
+## Acknowledgments & References
+
+TsuzuLint is built on the ideas and specifications of many open-source projects and standards. We
+gratefully acknowledge **textlint** and the **textlint-ja** rule ecosystem, **markdownlint**,
+**prh**, **Proofdict**, the **JTF Japanese Style Guide**, **Lindera** and **MeCab/IPADIC**,
+**markdown-rs**, **rkyv**, and **Wasmtime** — among the many others listed in
+[`docs/acknowledgments.md`](docs/acknowledgments.md). That page records the full upstream list,
+the clean-room boundary, and license notes for third-party dictionaries.
 
 ## Build
 

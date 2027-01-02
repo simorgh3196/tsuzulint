@@ -119,6 +119,7 @@ $ printf '# 見出し\n\nこれはﾊﾛｰという文です。\n' | tzlint lin
 | [`docs/security-model.md`](docs/security-model.md) | 集中 I/O、SSRF 防御、ハッシュ固定、WASM サンドボックス |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | textlint との性能比較と再現手順 |
 | [`docs/roadmap.md`](docs/roadmap.md) | マイルストーンと現在の進捗 |
+| [`docs/acknowledgments.md`](docs/acknowledgments.md) | 謝辞・参考資料、上流プロジェクト、ライセンス注記 |
 | [`editors/vscode/README.md`](editors/vscode/README.md) | VS Code LSP 拡張の設定と開発 |
 
 ## ワークスペース構成
@@ -137,6 +138,15 @@ crates/
   tzlint_lsp                 LSP サーバ（同期 JSON-RPC 2.0）
   tzlint_cli                 `tzlint` バイナリ
 ```
+
+## 謝辞・参考文献
+
+TsuzuLint は、多くのオープンソースプロジェクトと標準規格の知見に支えられています。
+
+- **textlint** と **textlint-ja** のルール群、**markdownlint**、**prh**、**Proofdict** に感謝します。
+- **JTF 日本語標準スタイルガイド**、**Lindera** と **MeCab/IPADIC** に感謝します。
+- **markdown-rs**、**rkyv**、**Wasmtime** などの Rust クレートにも感謝します。
+- 上流プロジェクトの一覧、クリーンルーム実装の境界、ライセンス注記は [`docs/acknowledgments.md`](docs/acknowledgments.md) にまとめています。
 
 ## ビルド
 

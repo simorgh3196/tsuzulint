@@ -122,6 +122,7 @@ tzlint init --lang zh
 | [`docs/security-model.md`](docs/security-model.md) | 集中 I/O、SSRF 防御、哈希固定、WASM 沙箱 |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | 与 textlint 的性能对比及复现步骤 |
 | [`docs/roadmap.md`](docs/roadmap.md) | 里程碑与当前进度 |
+| [`docs/acknowledgments.md`](docs/acknowledgments.md) | 致谢、参考资料、上游项目与许可证说明 |
 | [`editors/vscode/README.md`](editors/vscode/README.md) | VS Code LSP 扩展设置与开发 |
 
 ## 工作区结构
@@ -140,6 +141,10 @@ crates/
   tzlint_lsp                 LSP 服务器（同步 JSON-RPC 2.0）
   tzlint_cli                 `tzlint` 二进制
 ```
+
+## 致谢与参考资料
+
+TsuzuLint 建立在众多开源项目与标准的基础上。感谢 **textlint** 与 **textlint-ja** 规则生态、**markdownlint**、**prh**、**Proofdict**、**JTF 日语标准样式指南**、**Lindera** 与 **MeCab/IPADIC**、**markdown-rs**、**rkyv**、**Wasmtime** 等项目的启发与贡献。完整的上游项目列表、净室实现边界以及第三方词典的许可证说明见 [`docs/acknowledgments.md`](docs/acknowledgments.md)。
 
 ## 构建
 

@@ -122,6 +122,7 @@ tzlint init --lang ko
 | [`docs/security-model.md`](docs/security-model.md) | 중앙 집중 I/O, SSRF 방어, 해시 고정, WASM 샌드박스 |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | textlint 성능 비교와 재현 방법 |
 | [`docs/roadmap.md`](docs/roadmap.md) | 마일스톤과 현재 진행 상황 |
+| [`docs/acknowledgments.md`](docs/acknowledgments.md) | 감사의 글, 참고 자료, 업스트림 프로젝트와 라이선스 고지 |
 | [`editors/vscode/README.md`](editors/vscode/README.md) | VS Code LSP 확장 설정과 개발 |
 
 ## 워크스페이스 구성
@@ -140,6 +141,10 @@ crates/
   tzlint_lsp                 LSP 서버(동기 JSON-RPC 2.0)
   tzlint_cli                 `tzlint` 바이너리
 ```
+
+## 감사의 글 및 참고 자료
+
+TsuzuLint는 많은 오픈 소스 프로젝트와 표준 규격의 성과 위에 세워졌습니다. **textlint**와 **textlint-ja** 규칙 생태계, **markdownlint**, **prh**, **Proofdict**, **JTF 일본어 표준 스타일 가이드**, **Lindera**와 **MeCab/IPADIC**, **markdown-rs**, **rkyv**, **Wasmtime** 등에 깊이 감사드립니다. 전체 업스트림 프로젝트 목록, 클린룸 구현 경계, 제3자 사전의 라이선스 고지는 [`docs/acknowledgments.md`](docs/acknowledgments.md)에 정리되어 있습니다.
 
 ## 빌드
 

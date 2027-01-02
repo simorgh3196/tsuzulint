@@ -31,6 +31,11 @@ Start here for user-facing guides. Every document in this hub is in English. Lan
 - [`embedding.md`](embedding.md) — embed the Rust facade (`tzlint::Linter`), use the
   browser/Node `tzlint_wasm` bindings, and configure the LSP server in VS Code and Neovim.
 
+## References & Acknowledgments
+
+- [`acknowledgments.md`](acknowledgments.md) — upstream projects, rule ecosystems, dictionary
+  formats, style guides, Rust crates, standards, and license notes.
+
 ## Architecture, Performance & Security
 
 - [`benchmarks.md`](benchmarks.md) — the textlint performance comparison and how to reproduce
