@@ -29,7 +29,7 @@ use std::fmt;
 
 use tzlint_ast::NodeKind;
 use tzlint_ast::morphology::Lang;
-use tzlint_pdk::RuleId;
+use tzlint_pdk::{MessageLocale, RuleId};
 
 pub use discover::{DiscoveredConfig, ShadowedCandidate, discover};
 pub use format::ConfigFormat;
@@ -239,18 +239,17 @@ impl Config {
 
     /// Whether diagnostics should be emitted in English rather than Japanese.
     ///
-    /// An explicit [`message_language`](Config::message_language) wins: only a primary subtag of
-    /// `ja` (case-insensitively) selects Japanese, every other tag selects English. When no
-    /// message language is set, a document [`language`](Config::language) whose primary subtag is
-    /// not `ja` (for example `en`, `ko`, or `zh-Hans`) selects English; `ja` or an unset document
+    /// An explicit non-blank [`message_language`](Config::message_language) wins (surrounding
+    /// whitespace is trimmed): only a primary subtag of `ja` (case-insensitively) selects
+    /// Japanese, every other tag selects English. When no message language is set or it is blank,
+    /// a non-blank document [`language`](Config::language) whose primary subtag is not `ja` (for
+    /// example `en`, `ko`, or `zh-Hans`) selects English; `ja` or an unset/blank document
     /// language keeps Japanese for backwards compatibility.
     #[must_use]
     pub fn prefers_english_messages(&self) -> bool {
-        if let Some(tag) = self.message_language.as_deref() {
-            let primary = tag.split(['-', '_']).next().unwrap_or(tag);
-            return !primary.eq_ignore_ascii_case("ja");
-        }
-        match self.language.as_deref() {
+        let tag = non_blank_tag(self.message_language.as_deref())
+            .or_else(|| non_blank_tag(self.language.as_deref()));
+        match tag {
             Some(tag) => {
                 let primary = tag.split(['-', '_']).next().unwrap_or(tag);
                 !primary.eq_ignore_ascii_case("ja")
@@ -258,6 +257,33 @@ impl Config {
             None => false,
         }
     }
+
+    /// The resolved diagnostic message-language tag, trimmed of surrounding whitespace.
+    ///
+    /// An explicit non-empty [`message_language`](Config::message_language) is returned as-is.
+    /// Otherwise this resolves to `"en"` when [`prefers_english_messages`](Self::prefers_english_messages)
+    /// selects English and `"ja"` for the backwards-compatible Japanese default.
+    #[must_use]
+    pub fn resolved_message_language(&self) -> &str {
+        if let Some(tag) = non_blank_tag(self.message_language.as_deref()) {
+            return tag;
+        }
+        match MessageLocale::from_config(self) {
+            MessageLocale::En => "en",
+            MessageLocale::Ja => "ja",
+        }
+    }
+}
+
+impl tzlint_pdk::MessageLocalePreference for Config {
+    fn prefers_english_messages(&self) -> bool {
+        Config::prefers_english_messages(self)
+    }
+}
+
+/// Trim a language tag and treat empty/whitespace-only tags as unset.
+fn non_blank_tag(tag: Option<&str>) -> Option<&str> {
+    tag.map(str::trim).filter(|tag| !tag.is_empty())
 }
 
 /// A configuration failure: an I/O error, a parse/validation error, or an unknown preset id.
@@ -507,6 +533,54 @@ mod tests {
     }
 
     #[test]
+    fn resolved_message_language_uses_explicit_tag_or_english_ja_fallback() {
+        let config = |language: Option<&str>, message_language: Option<&str>| Config {
+            language: language.map(str::to_string),
+            message_language: message_language.map(str::to_string),
+            ..Default::default()
+        };
+
+        // Explicit non-empty message language wins, trimmed of surrounding whitespace.
+        assert_eq!(
+            config(Some("ja"), Some("en")).resolved_message_language(),
+            "en"
+        );
+        assert_eq!(
+            config(Some("en"), Some("ja")).resolved_message_language(),
+            "ja"
+        );
+        assert_eq!(
+            config(Some("ja"), Some(" ja-JP ")).resolved_message_language(),
+            "ja-JP"
+        );
+
+        // Blank message language falls through to the same fallback the rules use.
+        assert_eq!(config(None, Some("   ")).resolved_message_language(), "ja");
+        assert_eq!(
+            config(Some("en"), Some("   ")).resolved_message_language(),
+            "en"
+        );
+        assert_eq!(
+            config(Some("en"), Some("")).resolved_message_language(),
+            "en"
+        );
+
+        // No explicit message language: default Japanese, or English for non-JA documents.
+        assert_eq!(config(None, None).resolved_message_language(), "ja");
+        assert_eq!(config(Some("ja"), None).resolved_message_language(), "ja");
+        assert_eq!(
+            config(Some("ja-JP"), None).resolved_message_language(),
+            "ja"
+        );
+        assert_eq!(config(Some("en"), None).resolved_message_language(), "en");
+        assert_eq!(config(Some("ko"), None).resolved_message_language(), "en");
+        assert_eq!(
+            config(Some("zh-Hans"), None).resolved_message_language(),
+            "en"
+        );
+    }
+
+    #[test]
     fn prefers_english_messages_falls_back_to_document_language() {
         let config = |language: Option<&str>| Config {
             language: language.map(str::to_string),
@@ -524,6 +598,59 @@ mod tests {
         assert!(config(Some("ko-KR")).prefers_english_messages());
         assert!(config(Some("zh")).prefers_english_messages());
         assert!(config(Some("zh-Hans")).prefers_english_messages());
+    }
+
+    #[test]
+    fn message_language_normalization_agrees_across_entry_points() {
+        let config = |language: Option<&str>, message_language: Option<&str>| Config {
+            language: language.map(str::to_string),
+            message_language: message_language.map(str::to_string),
+            ..Default::default()
+        };
+        let cases = [
+            (
+                Some("en"),
+                Some(" ja-JP "),
+                false,
+                "ja-JP",
+                MessageLocale::Ja,
+            ),
+            (
+                Some("ja"),
+                Some(" en-US "),
+                true,
+                "en-US",
+                MessageLocale::En,
+            ),
+            (Some("en"), Some("   "), true, "en", MessageLocale::En),
+            (Some("ja"), Some("   "), false, "ja", MessageLocale::Ja),
+            (Some("   "), Some("   "), false, "ja", MessageLocale::Ja),
+            (Some(" en-US "), None, true, "en", MessageLocale::En),
+            (Some(" ja-JP "), None, false, "ja", MessageLocale::Ja),
+        ];
+        for (language, message_language, wants_english, resolved, locale) in cases {
+            let cfg = config(language, message_language);
+            assert_eq!(
+                cfg.prefers_english_messages(),
+                wants_english,
+                "prefers_english_messages({language:?}, {message_language:?})"
+            );
+            assert_eq!(
+                cfg.resolved_message_language(),
+                resolved,
+                "resolved_message_language({language:?}, {message_language:?})"
+            );
+            assert_eq!(
+                MessageLocale::from_config(&cfg),
+                locale,
+                "MessageLocale::from_config({language:?}, {message_language:?})"
+            );
+            assert_eq!(
+                cfg.prefers_english_messages(),
+                MessageLocale::from_config(&cfg) == MessageLocale::En,
+                "entry points disagree for ({language:?}, {message_language:?})"
+            );
+        }
     }
 }
 

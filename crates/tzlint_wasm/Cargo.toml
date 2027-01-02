@@ -17,15 +17,24 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
-# The pure-Rust lint pipeline now lives in the `tzlint` facade (`tzlint::Linter`); this crate is
-# only the `#[wasm_bindgen]` JS wrapper over it.
+# The pure-Rust lint pipeline now lives in the `tzlint` facade (`tzlint::Linter`); this crate
+# wraps that facade for `#[wasm_bindgen]` on wasm32 and exposes the pure helpers (dictionary
+# parsing, detailed diagnostics, and the dynamic plugin bridge) on every target.
 tzlint = { path = "../tzlint", version = "0.1.0" }
+tzlint_abi = { path = "../tzlint_abi", version = "0.1.0" }
+tzlint_ast = { path = "../tzlint_ast", version = "0.1.0" }
+tzlint_core = { path = "../tzlint_core", version = "0.1.0" }
+tzlint_pdk = { path = "../tzlint_pdk", version = "0.1.0" }
+blake3 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 # wasm-only glue: the `#[wasm_bindgen]` JS bindings + a panic→console.error hook. Native builds
-# compile an empty lib (the facade's `Linter` tests run on native in the facade crate).
+# compile the pure helpers and their unit tests; the JS boundary only exists on wasm32.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 console_error_panic_hook = "0.1"
+js-sys = "0.3"
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"

@@ -95,15 +95,7 @@ pub use rules::{
 };
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
-/// The locale for diagnostic messages emitted by language-neutral rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MessageLocale {
-    /// Japanese diagnostics (the backwards-compatible default).
-    #[default]
-    Ja,
-    /// English diagnostics.
-    En,
-}
+pub use tzlint_pdk::MessageLocale;
 
 /// The ids of every built-in rule, in [`builtin_rules`] order. Single source of truth — preset
 /// keys in `tzlint_core` must match these verbatim.

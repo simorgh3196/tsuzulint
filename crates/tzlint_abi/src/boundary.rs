@@ -18,12 +18,12 @@ use tzlint_ast::ArchivedAst;
 use tzlint_ast::morphology::ArchivedMorphologyV1;
 
 use crate::dir::{
-    DirError, IFACE_AST_CORE, IFACE_LINT_RESPONSE, IFACE_MORPHOLOGY, IFACE_PLUGIN_META,
-    IFACE_RUN_CONFIG, InterfaceDirView, InterfaceDirectoryBuilder,
+    DirError, IFACE_AST_CORE, IFACE_LINT_RESPONSE, IFACE_LOCALE, IFACE_MORPHOLOGY,
+    IFACE_PLUGIN_META, IFACE_RUN_CONFIG, InterfaceDirView, InterfaceDirectoryBuilder,
 };
 use crate::wire::{
-    AbiError, ArchivedLintResponseV1, ArchivedPluginMetaV1, ArchivedRunConfigV1, LintResponseV1,
-    PluginMetaV1,
+    AbiError, ArchivedLintResponseV1, ArchivedLocaleV1, ArchivedPluginMetaV1, ArchivedRunConfigV1,
+    LintResponseV1, PluginMetaV1,
 };
 
 /// Major version of the frozen `AstCoreV1` interface.
@@ -46,6 +46,10 @@ pub const PLUGIN_META_MINOR: u16 = 0;
 pub const LINT_RESPONSE_MAJOR: u16 = 1;
 /// Minor version of the lint-response interface.
 pub const LINT_RESPONSE_MINOR: u16 = 0;
+/// Major version of the diagnostic-locale interface.
+pub const LOCALE_MAJOR: u16 = 1;
+/// Minor version of the diagnostic-locale interface.
+pub const LOCALE_MINOR: u16 = 0;
 
 /// Errors produced by the checked plugin-boundary readers.
 #[non_exhaustive]
@@ -176,6 +180,11 @@ pub fn read_untrusted_response(bytes: &[u8]) -> Result<&ArchivedLintResponseV1, 
     crate::wire::access_response(bytes).map_err(BoundaryError::Abi)
 }
 
+/// Checked read of a diagnostic locale from untrusted bytes.
+pub fn read_untrusted_locale(bytes: &[u8]) -> Result<&ArchivedLocaleV1, BoundaryError> {
+    crate::wire::access_locale(bytes).map_err(BoundaryError::Abi)
+}
+
 /// Encode plugin metadata into a symmetric `"TZLD"` interface directory carrying the
 /// `plugin-meta` interface.
 ///
@@ -265,6 +274,15 @@ impl<'a> InterfaceDirView<'a> {
             RUN_CONFIG_MAJOR,
         )?;
         read_untrusted_run_config(payload).map(Some)
+    }
+
+    /// Read the optional `locale` payload with checked validation.
+    pub fn locale_checked(&self) -> Result<Option<&'a ArchivedLocaleV1>, BoundaryError> {
+        let Some((entry, payload)) = self.find(IFACE_LOCALE) else {
+            return Ok(None);
+        };
+        check_major(IFACE_LOCALE, entry.ver_major, entry.ver_minor, LOCALE_MAJOR)?;
+        read_untrusted_locale(payload).map(Some)
     }
 
     /// Read the required `plugin-meta` payload with checked validation.
@@ -561,6 +579,60 @@ mod tests {
     }
 
     #[test]
+    fn locale_checked_validates_archive_and_versions() {
+        use crate::wire::{LocaleV1, to_archive_locale};
+
+        let locale = LocaleV1 {
+            message_language: String::from("en"),
+        };
+        let payload = to_archive_locale(&locale).unwrap();
+        let valid = directory_with(IFACE_LOCALE, LOCALE_MAJOR, LOCALE_MINOR, payload.as_slice());
+        let view = InterfaceDirView::parse(valid.as_slice()).unwrap();
+        let archived = view.locale_checked().unwrap().unwrap();
+        assert_eq!(archived.message_language.as_ref(), "en");
+
+        let invalid = directory_with(
+            IFACE_LOCALE,
+            LOCALE_MAJOR,
+            LOCALE_MINOR,
+            &[0xC3, 0x28, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+        );
+        let view = InterfaceDirView::parse(invalid.as_slice()).unwrap();
+        assert!(matches!(
+            expect_err(view.locale_checked()),
+            BoundaryError::Abi(_)
+        ));
+
+        let truncated = directory_with(IFACE_LOCALE, LOCALE_MAJOR, LOCALE_MINOR, &payload[..3]);
+        let view = InterfaceDirView::parse(truncated.as_slice()).unwrap();
+        assert!(matches!(
+            expect_err(view.locale_checked()),
+            BoundaryError::Abi(_)
+        ));
+
+        let missing = InterfaceDirectoryBuilder::new().finish_aligned().unwrap();
+        let view = InterfaceDirView::parse(missing.as_slice()).unwrap();
+        assert!(view.locale_checked().unwrap().is_none());
+
+        let incompatible = directory_with(IFACE_LOCALE, 2, 5, payload.as_slice());
+        let view = InterfaceDirView::parse(incompatible.as_slice()).unwrap();
+        match expect_err(view.locale_checked()) {
+            BoundaryError::IncompatibleInterfaceVersion {
+                name,
+                expected_major,
+                found_major,
+                found_minor,
+            } => {
+                assert_eq!(name, IFACE_LOCALE);
+                assert_eq!(expected_major, LOCALE_MAJOR);
+                assert_eq!(found_major, 2);
+                assert_eq!(found_minor, 5);
+            }
+            other => panic!("expected IncompatibleInterfaceVersion, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn symmetric_meta_and_response_directories_roundtrip_and_ignore_unknown_entries() {
         use crate::wire::{
             LintResponseV1, PluginMetaV1, WireRuleMeta, WireSeverity, to_archive_meta,
@@ -671,6 +743,7 @@ mod tests {
         ));
         assert!(view.morphology_checked().unwrap().is_none());
         assert!(view.run_config_checked().unwrap().is_none());
+        assert!(view.locale_checked().unwrap().is_none());
         assert!(matches!(
             expect_err(view.plugin_meta_checked()),
             BoundaryError::MissingInterface(IFACE_PLUGIN_META)

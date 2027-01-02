@@ -14,6 +14,11 @@
   `run-config` interface. A configurable rule parses them in its `from_options` constructor
   (used with `rule_with_options`), or reads them during `check`/`finish` via
   `Context::rule_options_json()`.
+- **Localized messages:** the host forwards the resolved diagnostic `message-language` tag
+  through the additive optional `locale` interface. Rules read it with
+  `Context::message_language() -> Option<&str>` (a BCP-47 tag such as `"ja"`, `"en"`, `"en-US"`)
+  and `Context::prefers_english_messages() -> bool`, and can localize their own diagnostics
+  from the host config's `message-language` / `language` settings.
 - **Multi-rule packs:** one `.wasm` module may export one rule or a multi-rule pack. Inside
   the guest, `tzlint_pdk::guest` builds one `DocIndex` and walks the AST once for all active
   rules in the pack.
@@ -100,6 +105,43 @@ the guest module:
 ```sh
 cargo build --release --target wasm32-unknown-unknown
 ```
+
+## Localizing diagnostics
+
+Rules should choose diagnostic wording from the host's resolved message language rather than
+hard-coding a single locale. The host resolves `message-language` (or derives it from a
+non-Japanese `language` tag), and sends it in the additive `locale` request entry when present.
+Inside `check`/`finish`:
+
+- `Context::message_language() -> Option<&str>` returns the resolved BCP-47 tag (`"ja"`,
+  `"en"`, `"en-US"`, …), or `None` when the host omitted the optional `locale` interface.
+- `Context::prefers_english_messages() -> bool` returns `true` when a tag is present and its
+  primary subtag (the part before `-` or `_`, matched ASCII case-insensitively) is not `"ja"`.
+  It returns `false` when the tag is absent (the backwards-compatible Japanese default) or when
+  the primary subtag is `"ja"`.
+
+```rust
+let message = if cx.prefers_english_messages() {
+    "forbidden word"
+} else {
+    "禁止語が含まれています"
+};
+cx.report_with_fixes(span, message, [Fix::replace(span, "FIXED")]);
+```
+
+Rules that do not check these methods keep working unchanged: the `locale` entry is optional,
+older guests ignore unknown `TZLD` request entries automatically, and `prefers_english_messages()`
+defaults to `false` when the host supplies no tag.
+
+## Portability across hosts
+
+A standard `wasm32-unknown-unknown` plugin built against the Rust PDK is host-agnostic: the same
+`.wasm` artifact runs under the native `wasmtime` CLI/LSP plugin host **and** in browsers or Node
+through `tzlint_wasm`'s `registerPlugin` bridge. The browser/Node embedder instantiates the
+standard guest module directly with native `WebAssembly.instantiate` (no WASM-in-WASM) and bridges
+the guest's `TZLD` buffers into `tzlint_wasm`; plugin authors do not need a separate browser build,
+WASI, or host imports. See [`embedding.md`](embedding.md#browser-and-node-tzlint_wasm) for the
+embedder-side bridge and sandboxing notes.
 
 ## Publishing a multi-rule pack
 

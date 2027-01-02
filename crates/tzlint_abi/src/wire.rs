@@ -94,6 +94,13 @@ pub struct RunConfigV1 {
     pub active_rules: Vec<ActiveRuleConfig>,
 }
 
+/// Diagnostic locale supplied by the `locale` interface in a request directory.
+#[derive(Archive, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct LocaleV1 {
+    /// Resolved BCP-47 message-language tag (e.g. `"ja"`, `"en"`).
+    pub message_language: String,
+}
+
 /// A suggested replacement for a diagnostic span.
 #[derive(Archive, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct WireFix {
@@ -174,6 +181,16 @@ pub fn access_run_config(bytes: &[u8]) -> Result<&ArchivedRunConfigV1, AbiError>
     rkyv::access::<ArchivedRunConfigV1, rkyv::rancor::Error>(bytes).map_err(AbiError::Decode)
 }
 
+/// Serialize a diagnostic locale into its frozen archive layout.
+pub fn to_archive_locale(locale: &LocaleV1) -> Result<AlignedVec, AbiError> {
+    rkyv::to_bytes::<rkyv::rancor::Error>(locale).map_err(AbiError::Encode)
+}
+
+/// Checked in-place access to an archived diagnostic locale.
+pub fn access_locale(bytes: &[u8]) -> Result<&ArchivedLocaleV1, AbiError> {
+    rkyv::access::<ArchivedLocaleV1, rkyv::rancor::Error>(bytes).map_err(AbiError::Decode)
+}
+
 /// Serialize a lint response into its frozen archive layout.
 pub fn to_archive_response(response: &LintResponseV1) -> Result<AlignedVec, AbiError> {
     rkyv::to_bytes::<rkyv::rancor::Error>(response).map_err(AbiError::Encode)
@@ -208,6 +225,9 @@ const _: () = {
     // active_rules(8) = 8.
     assert!(size_of::<ArchivedRunConfigV1>() == 8);
     assert!(align_of::<ArchivedRunConfigV1>() == 4);
+    // message_language(8) = 8.
+    assert!(size_of::<ArchivedLocaleV1>() == 8);
+    assert!(align_of::<ArchivedLocaleV1>() == 4);
     // span(8) + replacement(8) = 16.
     assert!(size_of::<ArchivedWireFix>() == 16);
     assert!(align_of::<ArchivedWireFix>() == 4);
@@ -281,6 +301,12 @@ mod tests {
         }
     }
 
+    fn canonical_locale() -> LocaleV1 {
+        LocaleV1 {
+            message_language: String::from("ja"),
+        }
+    }
+
     fn canonical_response() -> LintResponseV1 {
         LintResponseV1 {
             diagnostics: vec![
@@ -348,6 +374,23 @@ mod tests {
     }
 
     #[test]
+    fn locale_roundtrips_through_checked_access() {
+        let locale = canonical_locale();
+        let bytes = to_archive_locale(&locale).unwrap();
+        let archived = access_locale(&bytes).unwrap();
+        assert_eq!(archived.message_language.as_ref(), "ja");
+
+        for tag in ["", "en", "en-US", "ko-KR", "日本語"] {
+            let locale = LocaleV1 {
+                message_language: String::from(tag),
+            };
+            let bytes = to_archive_locale(&locale).unwrap();
+            let archived = access_locale(&bytes).unwrap();
+            assert_eq!(archived.message_language.as_ref(), tag);
+        }
+    }
+
+    #[test]
     fn response_roundtrips_through_checked_access() {
         let response = canonical_response();
         let bytes = to_archive_response(&response).unwrap();
@@ -361,6 +404,7 @@ mod tests {
     fn checked_access_rejects_malformed_and_truncated_buffers() {
         assert!(access_meta(&[0xFFu8; 16]).is_err());
         assert!(access_run_config(&[0xFFu8; 16]).is_err());
+        assert!(access_locale(&[0xC3, 0x28, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).is_err());
         assert!(access_response(&[0xFFu8; 16]).is_err());
 
         let meta = canonical_meta();
@@ -374,6 +418,16 @@ mod tests {
         for cut in [0, 1, 4, 8, config_bytes.len() / 2, config_bytes.len() - 1] {
             assert!(access_run_config(&config_bytes[..cut]).is_err());
         }
+
+        let locale = canonical_locale();
+        let locale_bytes = to_archive_locale(&locale).unwrap();
+        for cut in [0, 1, 4, locale_bytes.len() / 2, locale_bytes.len() - 1] {
+            assert!(access_locale(&locale_bytes[..cut]).is_err());
+        }
+        let mut corrupted_locale = locale_bytes.to_vec();
+        corrupted_locale[0] = 0xC3;
+        corrupted_locale[1] = 0x28;
+        assert!(access_locale(&corrupted_locale).is_err());
 
         let response = canonical_response();
         let response_bytes = to_archive_response(&response).unwrap();
@@ -391,6 +445,26 @@ mod tests {
         let mut corrupted = response_bytes.to_vec();
         corrupted[0] = 0xAA;
         let _ = access_response(&corrupted);
+    }
+
+    #[test]
+    fn golden_locale_layout_is_frozen() {
+        let bytes = to_archive_locale(&canonical_locale()).unwrap();
+        // The frozen LocaleV1 wire image of `canonical_locale()` (`"ja"`).
+        // Regenerate ONLY on a deliberate ABI change; accidental layout drift fails here.
+        #[rustfmt::skip]
+        const EXPECTED: &[u8] = &[
+            // message_language: inline "ja" + 0xFF padding (8 bytes)
+            106, 97, 255, 255, 255, 255, 255, 255,
+        ];
+
+        assert_eq!(
+            bytes.as_slice(),
+            EXPECTED,
+            "LocaleV1 wire layout changed — actual ({} bytes) = {:?}",
+            bytes.len(),
+            bytes.as_slice(),
+        );
     }
 
     #[test]

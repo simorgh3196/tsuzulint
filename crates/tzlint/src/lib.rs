@@ -8,14 +8,14 @@
 //! the Japanese morphology backend and register a dictionary with
 //! [`Linter::register_dictionary`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 use serde_json::Value;
 use tzlint_core::{
     ConfigError, ConfigFormat, MorphologyRegistry, ParseError, ProcessorConfig, RegionRules,
-    Registry, RuleSetting, lint_document, resolve_plugins,
+    Registry, RuleSetting, lint_document, resolve_plugins_with_locale,
 };
 #[cfg(feature = "morphology")]
 use tzlint_pdk::MorphologyError;
@@ -155,11 +155,7 @@ pub fn merge_rule_settings(
 /// [`Config::prefers_english_messages`] says so, Japanese otherwise.
 #[must_use]
 pub fn message_locale_for(config: &Config) -> MessageLocale {
-    if config.prefers_english_messages() {
-        MessageLocale::En
-    } else {
-        MessageLocale::Ja
-    }
+    MessageLocale::from_config(config)
 }
 
 /// Build the boxed rule set for an explicit rule-settings map in opt-out mode (the default):
@@ -298,8 +294,49 @@ impl Linter {
     /// `lint_archive_with_config` execute only active rules with runtime options; adapters that
     /// rely on the default fallback post-filter diagnostics and apply severity overrides (with
     /// pre-baked options).
+    ///
+    /// This backwards-compatible method does not validate rule IDs. Use
+    /// [`try_register_plugin`](Self::try_register_plugin) to reject empty IDs, duplicate IDs, and
+    /// collisions with built-in rules.
     pub fn register_plugin(&mut self, plugin: Arc<dyn PluginRule>) {
         self.plugins.push(plugin);
+    }
+
+    /// Register a compiled [`PluginRule`] after validating every rule ID it declares.
+    ///
+    /// Mirrors the CLI plugin loader: rejects empty/whitespace-only rule IDs, any ID whose
+    /// canonical resolution (including built-in aliases such as `ja-prh` and `MD001`) matches a
+    /// built-in rule, and duplicate IDs either within the incoming plugin or colliding with an
+    /// already-registered plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message describing the first invalid or colliding rule ID. No state changes on
+    /// error.
+    pub fn try_register_plugin(&mut self, plugin: Arc<dyn PluginRule>) -> Result<(), String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        for existing in &self.plugins {
+            for meta in existing.metas() {
+                seen.insert(meta.id.as_str().to_owned());
+            }
+        }
+        for meta in plugin.metas() {
+            let id = meta.id.as_str();
+            if id.trim().is_empty() {
+                return Err(String::from("plugin has an empty rule id"));
+            }
+            let canonical = tzlint_rules::resolve_rule_id(id);
+            if RULE_IDS.contains(&canonical) {
+                return Err(format!(
+                    "plugin rule id `{id}` collides with a built-in rule"
+                ));
+            }
+            if !seen.insert(id.to_owned()) {
+                return Err(format!("duplicate plugin rule id `{id}`"));
+            }
+        }
+        self.plugins.push(plugin);
+        Ok(())
     }
 
     /// Lint a Markdown document, returning its diagnostics in the engine's stable order.
@@ -355,7 +392,12 @@ impl Linter {
             .into_iter()
             .filter(|rule| rule.meta().applies_to(lang))
             .collect();
-        let plugins = resolve_plugins(&self.config.rules, lang, &self.plugins);
+        let plugins = resolve_plugins_with_locale(
+            &self.config.rules,
+            lang,
+            &self.plugins,
+            Some(self.config.resolved_message_language()),
+        );
         RegionRules::base_only(rules)
             .with_plugins(plugins)
             .with_filters(self.config.filters.clone())
@@ -755,6 +797,75 @@ mod tests {
             _morphology_archive: Option<&[u8]>,
         ) -> Result<Vec<Diagnostic>, String> {
             Ok(self.diagnostics.clone())
+        }
+    }
+
+    #[test]
+    fn linter_forwards_resolved_message_language_to_plugins() {
+        struct LocaleRecordingPlugin {
+            meta: RuleMeta,
+            seen: std::sync::Mutex<Vec<Option<String>>>,
+        }
+        impl PluginRule for LocaleRecordingPlugin {
+            fn metas(&self) -> &[RuleMeta] {
+                std::slice::from_ref(&self.meta)
+            }
+            fn lint_archive(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+            ) -> Result<Vec<Diagnostic>, String> {
+                Err(String::from(
+                    "lint_archive fallback must not be called when lint_archive_with_options is overridden",
+                ))
+            }
+            fn lint_archive_with_options(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+                active: &[PluginRuleConfig],
+                message_language: Option<&str>,
+            ) -> Result<Vec<Diagnostic>, String> {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(message_language.map(str::to_owned));
+                let span = tzlint_core::parse("x\n")
+                    .unwrap()
+                    .nodes
+                    .first()
+                    .unwrap()
+                    .span;
+                Ok(active
+                    .iter()
+                    .map(|cfg| Diagnostic::new(cfg.rule_id.clone(), cfg.severity, span, "locale"))
+                    .collect())
+            }
+        }
+
+        for (config_json, expected) in [
+            (r#"{ "message-language": "en" }"#, "en"),
+            (r#"{ "language": "ko" }"#, "en"),
+            (r#"{ "language": "ja" }"#, "ja"),
+            (r#"{}"#, "ja"),
+        ] {
+            let plugin = Arc::new(LocaleRecordingPlugin {
+                meta: RuleMeta::new("acme/locale", Severity::Warning, Vec::new()),
+                seen: std::sync::Mutex::new(Vec::new()),
+            });
+            let mut linter = Linter::from_config_json(config_json).unwrap();
+            linter.register_plugin(Arc::clone(&plugin) as Arc<dyn PluginRule>);
+            let diags = linter.lint_text("x\n").unwrap();
+            assert!(
+                diags.iter().any(|d| d.rule_id.as_str() == "acme/locale"),
+                "config={config_json}: {diags:?}"
+            );
+            let seen = plugin.seen.lock().unwrap().clone();
+            assert_eq!(
+                seen,
+                vec![Some(String::from(expected))],
+                "config={config_json}"
+            );
         }
     }
 
@@ -1389,5 +1500,41 @@ mod tests {
             .register_dictionary("ko-KR", b"x", &"0".repeat(64))
             .unwrap_err();
         assert!(matches!(err, Error::UnsupportedLanguage(_)));
+    }
+    #[test]
+    fn try_register_plugin_rejects_duplicates_and_builtin_collisions() {
+        let plugin = |id: &str| -> Arc<dyn PluginRule> {
+            Arc::new(MockPlugin {
+                metas: vec![RuleMeta::new(id, Severity::Warning, Vec::new())],
+                diagnostics: Vec::new(),
+            })
+        };
+
+        let mut linter = Linter::new();
+        linter.try_register_plugin(plugin("acme/unique")).unwrap();
+        assert!(linter.try_register_plugin(plugin("acme/unique")).is_err());
+        assert!(linter.try_register_plugin(plugin("acme/other")).is_ok());
+
+        for id in ["prh", "no-hankaku-kana", "ja-prh", "MD001"] {
+            let mut fresh = Linter::new();
+            let error = fresh.try_register_plugin(plugin(id)).unwrap_err();
+            assert!(error.contains("built-in"), "id={id}: {error}");
+        }
+
+        let mut blank = Linter::new();
+        assert!(blank.try_register_plugin(plugin("   ")).is_err());
+
+        let duplicate_in_plugin = Arc::new(MockPlugin {
+            metas: vec![
+                RuleMeta::new("acme/dup", Severity::Warning, Vec::new()),
+                RuleMeta::new("acme/dup", Severity::Warning, Vec::new()),
+            ],
+            diagnostics: Vec::new(),
+        });
+        assert!(
+            Linter::new()
+                .try_register_plugin(duplicate_in_plugin)
+                .is_err()
+        );
     }
 }

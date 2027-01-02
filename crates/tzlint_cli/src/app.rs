@@ -3993,6 +3993,122 @@ mod tests {
         wat::parse_str(&wat).expect("compile WAT fixture")
     }
 
+    /// Author a minimal real `.wasm` plugin that asserts the host attached a `locale`
+    /// interface whose resolved `message_language` tag is `expected_locale` (two ASCII
+    /// bytes), then emits one diagnostic. The plugin declares the optional `locale`
+    /// interface requirement so host metadata validation covers acceptance as well.
+    fn make_locale_asserting_plugin_wasm(
+        rule_id: &str,
+        message: &str,
+        expected_locale: &str,
+    ) -> Vec<u8> {
+        use tzlint_abi::{
+            ABI_VERSION, AST_CORE_MAJOR, IFACE_AST_CORE, IFACE_LOCALE, InterfaceRequirement,
+            LOCALE_MAJOR, LOCALE_MINOR, LintResponseV1, PluginMetaV1, WireApplicability,
+            WireDiagnostic, WireRuleMeta, WireSeverity, encode_meta_directory,
+            encode_response_directory, pack_ptr_len,
+        };
+        let expected_bytes = expected_locale.as_bytes();
+        assert_eq!(expected_bytes.len(), 2, "test locale tag must be two bytes");
+        let expected_word = u32::from_le_bytes([expected_bytes[0], expected_bytes[1], 0xFF, 0xFF]);
+        let meta = PluginMetaV1 {
+            plugin_version: "1.0.0".to_string(),
+            rules: vec![WireRuleMeta {
+                rule_id: rule_id.to_string(),
+                description: "Locale-asserting test plugin".to_string(),
+                default_severity: WireSeverity::Warning,
+                default_enabled: true,
+                requires_interfaces: vec![
+                    InterfaceRequirement {
+                        name: IFACE_AST_CORE.to_string(),
+                        major: AST_CORE_MAJOR,
+                        minor: 0,
+                    },
+                    InterfaceRequirement {
+                        name: IFACE_LOCALE.to_string(),
+                        major: LOCALE_MAJOR,
+                        minor: LOCALE_MINOR,
+                    },
+                ],
+                node_kinds: vec![tzlint_ast::NodeKind::TEXT],
+                applicability: WireApplicability::Universal,
+            }],
+        };
+        let response = LintResponseV1 {
+            diagnostics: vec![WireDiagnostic {
+                rule_id: rule_id.to_string(),
+                severity: WireSeverity::Warning,
+                span: tzlint_ast::Span::new(0, 3),
+                message: message.to_string(),
+                fixes: Vec::new(),
+            }],
+            error: None,
+        };
+        let meta_bytes = encode_meta_directory(&meta).expect("encode meta directory");
+        let response_bytes =
+            encode_response_directory(&response).expect("encode response directory");
+        let meta_packed = pack_ptr_len(
+            1024,
+            u32::try_from(meta_bytes.len()).expect("meta directory length fits u32"),
+        );
+        let response_packed = pack_ptr_len(
+            8192,
+            u32::try_from(response_bytes.len()).expect("response directory length fits u32"),
+        );
+        let wat = format!(
+            r#"(module
+  (memory (export "memory") 1)
+  (global $heap (mut i32) (i32.const 16384))
+  (data (i32.const 1024) "{meta}")
+  (data (i32.const 8192) "{response}")
+  (func (export "tzlint_abi_version") (result i32)
+    i32.const {abi})
+  (func (export "tzlint_meta") (result i64)
+    i64.const 0x{meta_packed:016x})
+  (func (export "tzlint_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (if (result i32)
+      (i32.eqz (local.get $len))
+      (then (i32.const 0))
+      (else
+        (local.set $ptr (global.get $heap))
+        (global.set $heap
+          (i32.add (local.get $ptr)
+            (i32.and (i32.add (local.get $len) (i32.const 15)) (i32.const -16))))
+        (local.get $ptr))))
+  (func (export "tzlint_free") (param i32 i32))
+  (func (export "tzlint_lint") (param $dir_ptr i32) (param $dir_len i32) (result i64)
+    (local $entry2 i32)
+    (local $off i32)
+    ;; Directory must carry ast-core, run-config, and locale (entry count 3).
+    (if (i32.ne (i32.load offset=8 (local.get $dir_ptr)) (i32.const 3))
+      (then unreachable))
+    (local.set $entry2 (i32.add (local.get $dir_ptr) (i32.const 80)))
+    ;; Entry 2 name is "locale".
+    (if (i32.ne (i32.load (local.get $entry2)) (i32.const 0x61636f6c))
+      (then unreachable))
+    (if (i32.ne (i32.load offset=4 (local.get $entry2)) (i32.const 0x0000656c))
+      (then unreachable))
+    ;; Version 1.0 is packed into one i32 load as 1.
+    (if (i32.ne (i32.load offset=16 (local.get $entry2)) (i32.const 1))
+      (then unreachable))
+    ;; Archived LocaleV1 is 8 bytes; match the inline message_language word.
+    (if (i32.ne (i32.load offset=24 (local.get $entry2)) (i32.const 8))
+      (then unreachable))
+    (local.set $off (i32.load offset=20 (local.get $entry2)))
+    (if (i32.ne
+          (i32.load (i32.add (local.get $dir_ptr) (local.get $off)))
+          (i32.const 0x{expected_word:08x}))
+      (then unreachable))
+    i64.const 0x{response_packed:016x}))
+"#,
+            meta = wat_data(meta_bytes.as_slice()),
+            response = wat_data(response_bytes.as_slice()),
+            abi = ABI_VERSION,
+        );
+        wat::parse_str(&wat).expect("compile WAT fixture")
+    }
+
     fn all_builtins_off_rules() -> String {
         tzlint_rules::RULE_IDS
             .iter()
@@ -4127,6 +4243,58 @@ mod tests {
             .as_array()
             .expect("edits array");
         assert_eq!(apply_code_action_edits(source, edits), "bar\n");
+    }
+
+    #[test]
+    fn plugin_receives_resolved_message_language_for_base_and_csv_column() {
+        for (extra, expected) in [
+            (r#""message-language": "en","#, "en"),
+            (r#""language": "ko","#, "en"),
+            (r#""language": "ja","#, "ja"),
+            (r#""language": "en","#, "en"),
+            ("", "ja"),
+        ] {
+            let wasm = make_locale_asserting_plugin_wasm("acme/locale", "locale ok", expected);
+            let base_off = all_builtins_off_rules();
+            let config_json = format!(
+                r#"{{
+                    "plugins": ["rule.wasm"],
+                    {extra}
+                    "rules": {{ {base_off}, "acme/locale": true }},
+                    "formats": {{
+                        "csv": {{
+                            "header": true,
+                            "columns": {{
+                                "body": {{
+                                    "parse-mode": "plain",
+                                    "rules": {{ "acme/locale": true }}
+                                }}
+                            }}
+                        }}
+                    }}
+                }}"#
+            );
+            let host = MockHost::new();
+            host.put("a.md", "foo\n");
+            host.put("data.csv", "id,body\n1,foo\n");
+            host.put("c.json", &config_json);
+            host.put_bytes("/work/rule.wasm", &wasm);
+
+            for path in ["a.md", "data.csv"] {
+                let mut lint = lint_cli(path, OutputFormat::Json);
+                lint.config = Some(PathBuf::from("c.json"));
+                let (status, out, err) = run_capture(&lint, &host);
+                assert_eq!(
+                    status,
+                    ExitStatus::Findings,
+                    "extra={extra} path={path} err={err} out={out}"
+                );
+                assert!(
+                    out.contains("acme/locale"),
+                    "extra={extra} path={path} out={out}"
+                );
+            }
+        }
     }
 
     #[test]

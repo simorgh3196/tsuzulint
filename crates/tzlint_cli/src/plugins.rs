@@ -52,7 +52,19 @@ pub struct WasmPluginPack {
     plugin: Arc<CompiledPlugin>,
     metas: Vec<RuleMeta>,
     active_configs: Vec<ActiveRuleConfig>,
+    message_language: Option<String>,
     blake3_hash: [u8; 32],
+}
+
+fn wire_active_configs(active: &[PluginRuleConfig]) -> Vec<ActiveRuleConfig> {
+    active
+        .iter()
+        .map(|config| ActiveRuleConfig {
+            rule_id: config.rule_id.as_str().to_owned(),
+            severity: to_wire_severity(config.severity),
+            options_json: config.options_json.clone(),
+        })
+        .collect()
 }
 
 impl PluginRule for WasmPluginPack {
@@ -66,7 +78,12 @@ impl PluginRule for WasmPluginPack {
         morphology_archive: Option<&[u8]>,
     ) -> Result<Vec<Diagnostic>, String> {
         self.plugin
-            .lint(ast_archive, morphology_archive, &self.active_configs)
+            .lint_with_locale(
+                ast_archive,
+                morphology_archive,
+                &self.active_configs,
+                self.message_language.as_deref(),
+            )
             .map_err(|error| error.to_string())
     }
 
@@ -76,16 +93,28 @@ impl PluginRule for WasmPluginPack {
         morphology_archive: Option<&[u8]>,
         active: &[PluginRuleConfig],
     ) -> Result<Vec<Diagnostic>, String> {
-        let wire_active: Vec<ActiveRuleConfig> = active
-            .iter()
-            .map(|config| ActiveRuleConfig {
-                rule_id: config.rule_id.as_str().to_owned(),
-                severity: to_wire_severity(config.severity),
-                options_json: config.options_json.clone(),
-            })
-            .collect();
+        let wire_active = wire_active_configs(active);
         self.plugin
-            .lint(ast_archive, morphology_archive, &wire_active)
+            .lint_with_locale(
+                ast_archive,
+                morphology_archive,
+                &wire_active,
+                self.message_language.as_deref(),
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn lint_archive_with_options(
+        &self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+        active: &[PluginRuleConfig],
+        message_language: Option<&str>,
+    ) -> Result<Vec<Diagnostic>, String> {
+        let wire_active = wire_active_configs(active);
+        let effective = message_language.or(self.message_language.as_deref());
+        self.plugin
+            .lint_with_locale(ast_archive, morphology_archive, &wire_active, effective)
             .map_err(|error| error.to_string())
     }
 
@@ -122,6 +151,7 @@ impl PluginSource {
         &self,
         rules: &BTreeMap<RuleId, RuleSetting>,
         lang: Option<Lang>,
+        message_language: Option<&str>,
     ) -> Result<Option<WasmPluginPack>, String> {
         let mut metas = Vec::new();
         let mut active_configs = Vec::new();
@@ -159,6 +189,7 @@ impl PluginSource {
             plugin: Arc::clone(&self.compiled),
             metas,
             active_configs,
+            message_language: message_language.map(str::to_owned),
             blake3_hash: self.blake3_hash,
         }))
     }
@@ -213,9 +244,20 @@ impl LoadedPlugins {
         rules: &BTreeMap<RuleId, RuleSetting>,
         lang: Option<Lang>,
     ) -> Result<Vec<Arc<dyn PluginRule>>, String> {
+        self.rules_for_settings_with_locale(rules, lang, None)
+    }
+
+    /// Resolve active plugin adapters while attaching the resolved diagnostic
+    /// `message_language` so each pack forwards it across the plugin boundary.
+    pub(crate) fn rules_for_settings_with_locale(
+        &self,
+        rules: &BTreeMap<RuleId, RuleSetting>,
+        lang: Option<Lang>,
+        message_language: Option<&str>,
+    ) -> Result<Vec<Arc<dyn PluginRule>>, String> {
         let mut out = Vec::new();
         for source in &self.sources {
-            if let Some(pack) = source.resolve_pack(rules, lang)? {
+            if let Some(pack) = source.resolve_pack(rules, lang, message_language)? {
                 out.push(Arc::new(pack) as Arc<dyn PluginRule>);
             }
         }

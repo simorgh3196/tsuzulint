@@ -32,6 +32,8 @@ pub const IFACE_RUN_CONFIG: &str = "run-config";
 pub const IFACE_PLUGIN_META: &str = "plugin-meta";
 /// Well-known interface name for the lint response payload.
 pub const IFACE_LINT_RESPONSE: &str = "lint-response";
+/// Well-known interface name for the diagnostic locale payload.
+pub const IFACE_LOCALE: &str = "locale";
 
 // Compile-time guards for the fixed on-disk layout constants.
 const _: () = {

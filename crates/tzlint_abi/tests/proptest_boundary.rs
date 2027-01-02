@@ -15,11 +15,12 @@
 use proptest::prelude::*;
 
 use tzlint_abi::{
-    ActiveRuleConfig, ArchivedLintResponseV1, ArchivedPluginMetaV1, ArchivedRunConfigV1,
-    InterfaceDirView, InterfaceDirectoryBuilder, LintResponseV1, PluginMetaV1, RunConfigV1,
-    WireApplicability, WireDiagnostic, WireFix, WireRuleMeta, WireSeverity, encode_meta_directory,
-    encode_response_directory, read_untrusted_ast, read_untrusted_meta, read_untrusted_morphology,
-    read_untrusted_response, read_untrusted_run_config, to_archive_meta, to_archive_response,
+    ActiveRuleConfig, ArchivedLintResponseV1, ArchivedLocaleV1, ArchivedPluginMetaV1,
+    ArchivedRunConfigV1, InterfaceDirView, InterfaceDirectoryBuilder, LintResponseV1, LocaleV1,
+    PluginMetaV1, RunConfigV1, WireApplicability, WireDiagnostic, WireFix, WireRuleMeta,
+    WireSeverity, encode_meta_directory, encode_response_directory, read_untrusted_ast,
+    read_untrusted_locale, read_untrusted_meta, read_untrusted_morphology, read_untrusted_response,
+    read_untrusted_run_config, to_archive_locale, to_archive_meta, to_archive_response,
     to_archive_run_config,
 };
 use tzlint_ast::morphology::{Lang, MorphologyBuilder, Tagset, to_archive_morphology};
@@ -113,6 +114,10 @@ fn arb_active_rule() -> impl Strategy<Value = ActiveRuleConfig> {
 fn arb_run_config() -> impl Strategy<Value = RunConfigV1> {
     prop::collection::vec(arb_active_rule(), 0..=3)
         .prop_map(|active_rules| RunConfigV1 { active_rules })
+}
+
+fn arb_locale() -> impl Strategy<Value = LocaleV1> {
+    arb_string().prop_map(|message_language| LocaleV1 { message_language })
 }
 
 fn arb_fix() -> impl Strategy<Value = WireFix> {
@@ -237,6 +242,13 @@ fn check_run_config(expected: &RunConfigV1, actual: &ArchivedRunConfigV1) {
             _ => panic!("options_json presence mismatch"),
         }
     }
+}
+
+fn check_locale(expected: &LocaleV1, actual: &ArchivedLocaleV1) {
+    assert_eq!(
+        actual.message_language.as_ref(),
+        expected.message_language.as_str()
+    );
 }
 
 fn check_response(expected: &LintResponseV1, actual: &ArchivedLintResponseV1) {
@@ -400,6 +412,10 @@ fn valid_dir_bytes() -> Vec<u8> {
     let ast = tzlint_ast::to_archive(&canonical_ast()).unwrap();
     let meta = to_archive_meta(&canonical_meta()).unwrap();
     let config = to_archive_run_config(&canonical_run_config()).unwrap();
+    let locale = to_archive_locale(&LocaleV1 {
+        message_language: String::from("ja"),
+    })
+    .unwrap();
     let response = to_archive_response(&canonical_response()).unwrap();
     let mut builder = InterfaceDirectoryBuilder::new();
     builder
@@ -412,6 +428,13 @@ fn valid_dir_bytes() -> Vec<u8> {
             tzlint_abi::RUN_CONFIG_MAJOR,
             0,
             config.as_slice(),
+        )
+        .unwrap()
+        .add(
+            tzlint_abi::IFACE_LOCALE,
+            tzlint_abi::LOCALE_MAJOR,
+            0,
+            locale.as_slice(),
         )
         .unwrap()
         .add(
@@ -451,6 +474,7 @@ fn exercise_dir(bytes: &[u8]) {
         let _ = view.ast_core_checked();
         let _ = view.morphology_checked();
         let _ = view.run_config_checked();
+        let _ = view.locale_checked();
         let _ = view.plugin_meta_checked();
         let _ = view.lint_response_checked();
     }
@@ -464,6 +488,7 @@ proptest! {
         exercise_dir(&bytes);
         let _ = read_untrusted_meta(&bytes);
         let _ = read_untrusted_run_config(&bytes);
+        let _ = read_untrusted_locale(&bytes);
         let _ = read_untrusted_response(&bytes);
         let _ = read_untrusted_ast(&bytes);
         let _ = read_untrusted_morphology(&bytes);
@@ -481,6 +506,13 @@ proptest! {
         let bytes = to_archive_run_config(&config).unwrap();
         let archived = read_untrusted_run_config(&bytes).unwrap();
         check_run_config(&config, archived);
+    }
+
+    #[test]
+    fn valid_locale_roundtrips(locale in arb_locale()) {
+        let bytes = to_archive_locale(&locale).unwrap();
+        let archived = read_untrusted_locale(&bytes).unwrap();
+        check_locale(&locale, archived);
     }
 
     #[test]
@@ -549,6 +581,10 @@ proptest! {
         let meta = to_archive_meta(&canonical_meta()).unwrap();
         let meta_dir = encode_meta_directory(&canonical_meta()).unwrap();
         let config = to_archive_run_config(&canonical_run_config()).unwrap();
+        let locale = to_archive_locale(&LocaleV1 {
+            message_language: String::from("ja"),
+        })
+        .unwrap();
         let response = to_archive_response(&canonical_response()).unwrap();
         let response_dir = encode_response_directory(&canonical_response()).unwrap();
         let ast = tzlint_ast::to_archive(&canonical_ast()).unwrap();
@@ -577,6 +613,12 @@ proptest! {
             truncate(config.as_slice(), cut_hint),
         ] {
             let _ = read_untrusted_run_config(&mutated);
+        }
+        for mutated in [
+            flip_byte(locale.as_slice(), position, mask),
+            truncate(locale.as_slice(), cut_hint),
+        ] {
+            let _ = read_untrusted_locale(&mutated);
         }
         for mutated in [
             flip_byte(response.as_slice(), position, mask),
