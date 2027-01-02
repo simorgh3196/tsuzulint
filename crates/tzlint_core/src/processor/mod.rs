@@ -634,12 +634,12 @@ fn lint_ast_into(
         if plugin_metas.is_empty() {
             continue;
         }
-        let any_needs_morphology = plugin_metas.iter().any(RuleMeta::needs_morphology);
+        let any_uses_morphology = plugin_metas.iter().any(RuleMeta::uses_morphology);
         let all_need_morphology = plugin_metas.iter().all(RuleMeta::needs_morphology);
         if all_need_morphology && morph_bytes.is_none() {
             continue;
         }
-        let plugin_morph = if any_needs_morphology {
+        let plugin_morph = if any_uses_morphology {
             morph_bytes.as_deref()
         } else {
             None
@@ -1943,6 +1943,61 @@ foo,foo
         assert!(!saw.load(Ordering::SeqCst));
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].message.as_str(), "plain-hit");
+
+        // Optional-morphology plugin: runs with None when no dictionary is available, and
+        // receives the morphology archive when a matching provider is registered.
+        let opt = |calls: Arc<AtomicUsize>, saw: Arc<AtomicBool>| MockPlugin {
+            metas: vec![
+                RuleMeta::new("acme/opt-morph", Severity::Warning, vec![NodeKind::TEXT])
+                    .with_optional_morphology(Lang::JA),
+            ],
+            calls,
+            saw_morphology: saw,
+            fingerprint: Vec::new(),
+            diagnostics: vec![Diagnostic::new(
+                "acme/opt-morph",
+                Severity::Warning,
+                tzlint_ast::Span::new(0, 2),
+                "opt-hit",
+            )],
+            error: None,
+        };
+        let opt_calls = Arc::new(AtomicUsize::new(0));
+        let opt_saw = Arc::new(AtomicBool::new(false));
+        let rr_opt = RegionRules::base_only(vec![]).with_plugins(vec![Arc::new(opt(
+            Arc::clone(&opt_calls),
+            Arc::clone(&opt_saw),
+        ))]);
+        let opt_diags = lint_document(
+            Some("md"),
+            "hi",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr_opt,
+            None,
+        )
+        .unwrap();
+        assert_eq!(opt_calls.load(Ordering::SeqCst), 1);
+        assert!(!opt_saw.load(Ordering::SeqCst));
+        assert_eq!(opt_diags.len(), 1);
+
+        let mut opt_registry = MorphologyRegistry::new();
+        opt_registry.insert(
+            Box::new(WhitespaceProvider::new(Lang::JA)),
+            DictId::from_pin([7; 32]),
+        );
+        let opt_diags_with_morph = lint_document(
+            Some("md"),
+            "hi",
+            &Registry::with_builtins(),
+            &ProcessorConfig::default(),
+            &rr_opt,
+            Some(&opt_registry),
+        )
+        .unwrap();
+        assert_eq!(opt_calls.load(Ordering::SeqCst), 2);
+        assert!(opt_saw.load(Ordering::SeqCst));
+        assert_eq!(opt_diags_with_morph.len(), 1);
 
         // With morphology available: mixed pack runs once and receives the archive.
         let calls = Arc::new(AtomicUsize::new(0));

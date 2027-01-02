@@ -178,6 +178,12 @@ impl RuleMeta {
     /// morphology is absent; the engine attaches a table when one is available so the rule can
     /// refine its diagnostics, and otherwise the rule degrades gracefully. The rule is scoped to
     /// `lang` through [`for_language`](Self::for_language), just like any other language rule.
+    ///
+    /// **ABI v1 note:** the native engine, in-process `PluginRule` dispatch, and guest runner
+    /// (`tzlint_pdk::guest`) all honor optional morphology via [`uses_morphology`](Self::uses_morphology).
+    /// Frozen `PluginMetaV1` wire metadata (`rule_meta_to_wire`) currently only encodes *required*
+    /// morphology in `requires_interfaces`, so out-of-process `.wasm` plugins that rely on
+    /// morphology over Plugin ABI v1 should declare [`with_morphology`](Self::with_morphology).
     #[must_use]
     pub fn with_optional_morphology(mut self, lang: Lang) -> Self {
         self.requires.optional_lang = Some(lang);
