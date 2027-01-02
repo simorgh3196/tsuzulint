@@ -100,6 +100,10 @@ const bytes = await (await fetch("/plugins/my-pack.wasm")).arrayBuffer();
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const exports = instance.exports;
 
+if (abiVersion() !== Number(exports.tzlint_abi_version())) {
+  throw new Error("plugin ABI mismatch");
+}
+
 // Unpack the (ptr, len) u64 returned by tzlint_meta / tzlint_lint: low 32 = ptr, high 32 = len.
 const unpack = (packed) => {
   const value = BigInt.asUintN(64, BigInt(packed));
@@ -109,22 +113,28 @@ const readMemory = ({ ptr, len }) =>
   new Uint8Array(exports.memory.buffer, ptr, len).slice(); // copy before any guest alloc
 
 const meta = unpack(exports.tzlint_meta());
-const metaDirBytes = readMemory(meta);
-exports.tzlint_free(meta.ptr, meta.len);
+let metaDirBytes;
+try {
+  metaDirBytes = readMemory(meta);
+} finally {
+  exports.tzlint_free(meta.ptr, meta.len);
+}
 
 const linter = new TsuzuLint(JSON.stringify({ language: "ja" }));
 linter.registerPlugin(metaDirBytes, (requestDirBytes) => {
   const ptr = exports.tzlint_alloc(requestDirBytes.length);
-  new Uint8Array(exports.memory.buffer, ptr, requestDirBytes.length).set(requestDirBytes);
-  const packed = exports.tzlint_lint(ptr, requestDirBytes.length);
-  const response = readMemory(unpack(packed));
-  exports.tzlint_free(ptr, requestDirBytes.length);
-  return response;
+  try {
+    new Uint8Array(exports.memory.buffer, ptr, requestDirBytes.length).set(requestDirBytes);
+    const res = unpack(exports.tzlint_lint(ptr, requestDirBytes.length));
+    try {
+      return readMemory(res);
+    } finally {
+      exports.tzlint_free(res.ptr, res.len);
+    }
+  } finally {
+    exports.tzlint_free(ptr, requestDirBytes.length);
+  }
 });
-
-if (abiVersion() !== Number(exports.tzlint_abi_version())) {
-  throw new Error("plugin ABI mismatch");
-}
 ```
 
 The response buffer is copied out of guest memory before returning (or freeing) so later guest

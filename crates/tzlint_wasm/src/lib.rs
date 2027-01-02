@@ -34,8 +34,9 @@ use tzlint_abi::{
     IFACE_AST_CORE, IFACE_LOCALE, IFACE_MORPHOLOGY, IFACE_RUN_CONFIG, InterfaceDirView,
     InterfaceDirectoryBuilder, LOCALE_MAJOR, LOCALE_MINOR, LocaleV1, MORPHOLOGY_MAJOR,
     MORPHOLOGY_MINOR, RUN_CONFIG_MAJOR, RUN_CONFIG_MINOR, RunConfigV1, WireSeverity,
-    to_archive_locale, to_archive_run_config,
+    read_untrusted_ast, to_archive_locale, to_archive_run_config,
 };
+use tzlint_ast::Span;
 use tzlint_core::{
     PluginRule, PluginRuleConfig, TermEntry, YamlDictionaryKind, detect_yaml_dictionary_kind,
     is_json_term_dictionary, parse_pattern_rules, parse_prh, parse_proofdict,
@@ -45,6 +46,8 @@ use tzlint_pdk::{Diagnostic, Fix, RuleId, RuleMeta, Severity};
 
 pub use tzlint::Linter;
 
+/// Maximum accepted plugin metadata directory size (1 MiB), mirroring the native host's guard.
+const MAX_PLUGIN_META_BYTES: usize = 1024 * 1024;
 /// Maximum accepted plugin response size (16 MiB), mirroring the native host's guard.
 const MAX_PLUGIN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -295,8 +298,8 @@ where
     /// Build a plugin from its archived metadata directory bytes and a JS/embedder callback.
     ///
     /// Validates the metadata directory with checked `tzlint_abi` readers, validates every rule's
-    /// required interfaces (accepting `ast-core`, `morphology`, `run-config`, and `locale` at
-    /// major version 1 for any minor), rejects empty rule lists and duplicate rule IDs, and
+    /// required interfaces (`major == supported_major && minor <= supported_minor`, matching the
+    /// native host), rejects oversized metadata, empty rule lists, and duplicate rule IDs, and
     /// computes a 32-byte BLAKE3 fingerprint over `meta_dir_bytes`.
     ///
     /// # Errors
@@ -304,6 +307,13 @@ where
     /// Returns a message describing malformed metadata, invalid interface requirements, or a
     /// structurally invalid rule pack.
     pub fn from_meta_bytes(meta_dir_bytes: &[u8], invoke: F) -> Result<Self, String> {
+        if meta_dir_bytes.len() > MAX_PLUGIN_META_BYTES {
+            return Err(format!(
+                "plugin metadata of {} bytes exceeds the {} byte limit",
+                meta_dir_bytes.len(),
+                MAX_PLUGIN_META_BYTES
+            ));
+        }
         let mut aligned: AlignedVec = AlignedVec::new();
         aligned.extend_from_slice(meta_dir_bytes);
         let view = InterfaceDirView::parse(aligned.as_slice())
@@ -447,43 +457,60 @@ where
             return Err(error.as_str().to_owned());
         }
         let mut diagnostics = Vec::with_capacity(response.diagnostics.len());
-        for diagnostic in response.diagnostics.iter() {
-            let rule_id = diagnostic.rule_id.as_str();
-            let Some(config) = active_by_id.get(rule_id).copied() else {
-                continue;
-            };
-            let span = diagnostic.span.get();
-            if span.start > span.end {
-                return Err(format!(
-                    "plugin rule '{rule_id}' returned an inverted diagnostic span {}..{}",
-                    span.start, span.end
-                ));
-            }
-            let mut fixes = Vec::with_capacity(diagnostic.fixes.len());
-            for fix in diagnostic.fixes.iter() {
-                let fix_span = fix.span.get();
-                if fix_span.start > fix_span.end {
-                    return Err(format!(
-                        "plugin rule '{rule_id}' returned an inverted fix span {}..{}",
-                        fix_span.start, fix_span.end
-                    ));
+        if !response.diagnostics.is_empty() {
+            let ast = read_untrusted_ast(ast_archive)
+                .map_err(|error| format!("invalid AST archive for plugin validation: {error}"))?;
+            let text = ast.text();
+            for diagnostic in response.diagnostics.iter() {
+                let rule_id = diagnostic.rule_id.as_str();
+                let config = active_by_id.get(rule_id).copied().ok_or_else(|| {
+                    format!("diagnostic rule_id '{rule_id}' is not active for this call")
+                })?;
+                let span = diagnostic.span.get();
+                validate_plugin_span(span, text, rule_id, "span")?;
+                let mut fixes = Vec::with_capacity(diagnostic.fixes.len());
+                for fix in diagnostic.fixes.iter() {
+                    let fix_span = fix.span.get();
+                    validate_plugin_span(fix_span, text, rule_id, "fix span")?;
+                    fixes.push(Fix {
+                        span: fix_span,
+                        replacement: fix.replacement.as_str().to_owned(),
+                    });
                 }
-                fixes.push(Fix {
-                    span: fix_span,
-                    replacement: fix.replacement.as_str().to_owned(),
+                diagnostics.push(Diagnostic {
+                    rule_id: config.rule_id.clone(),
+                    severity: config.severity,
+                    message: diagnostic.message.as_str().to_owned(),
+                    span,
+                    fixes,
                 });
             }
-            diagnostics.push(Diagnostic {
-                rule_id: config.rule_id.clone(),
-                severity: config.severity,
-                message: diagnostic.message.as_str().to_owned(),
-                span,
-                fixes,
-            });
         }
         diagnostics.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
         Ok(diagnostics)
     }
+}
+
+fn validate_plugin_span(span: Span, text: &str, rule_id: &str, kind: &str) -> Result<(), String> {
+    let start = span.start as usize;
+    let end = span.end as usize;
+    if start > end {
+        return Err(format!(
+            "plugin rule '{rule_id}' returned an inverted diagnostic {kind} {start}..{end}"
+        ));
+    }
+    if end > text.len() {
+        return Err(format!(
+            "plugin rule '{rule_id}' returned a diagnostic {kind} {start}..{end} exceeding text length {}",
+            text.len()
+        ));
+    }
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return Err(format!(
+            "plugin rule '{rule_id}' returned a diagnostic {kind} {start}..{end} not on UTF-8 boundaries"
+        ));
+    }
+    Ok(())
 }
 
 fn decode_rule_meta(rule: &ArchivedWireRuleMeta) -> Result<RuleMeta, String> {
@@ -493,24 +520,24 @@ fn decode_rule_meta(rule: &ArchivedWireRuleMeta) -> Result<RuleMeta, String> {
         let name = requirement.name.as_str();
         let major = requirement.major.to_native();
         let minor = requirement.minor.to_native();
-        let supported_major = match name {
-            IFACE_AST_CORE => AST_CORE_MAJOR,
+        let (supported_major, supported_minor) = match name {
+            IFACE_AST_CORE => (AST_CORE_MAJOR, AST_CORE_MINOR),
             IFACE_MORPHOLOGY => {
                 requires_morphology = true;
-                MORPHOLOGY_MAJOR
+                (MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR)
             }
-            IFACE_RUN_CONFIG => RUN_CONFIG_MAJOR,
-            IFACE_LOCALE => LOCALE_MAJOR,
+            IFACE_RUN_CONFIG => (RUN_CONFIG_MAJOR, RUN_CONFIG_MINOR),
+            IFACE_LOCALE => (LOCALE_MAJOR, LOCALE_MINOR),
             _ => {
                 return Err(format!(
                     "plugin rule '{rule_id}' requires unknown interface '{name}'"
                 ));
             }
         };
-        if major != supported_major {
+        if major != supported_major || minor > supported_minor {
             return Err(format!(
                 "plugin rule '{rule_id}' requires interface '{name}' version {major}.{minor}, \
-                 incompatible with supported major version {supported_major}.x"
+                 incompatible with supported version {supported_major}.{supported_minor}"
             ));
         }
     }
@@ -833,8 +860,8 @@ mod tests {
     use tzlint_pdk::Severity;
 
     use super::{
-        CallbackPlugin, Linter, abi_version, default_dictionary_pin, default_dictionary_url,
-        lint_detailed_json, parse_dictionary_json,
+        CallbackPlugin, Linter, MAX_PLUGIN_META_BYTES, abi_version, default_dictionary_pin,
+        default_dictionary_url, lint_detailed_json, parse_dictionary_json,
     };
 
     fn wire_rule(
@@ -1169,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn callback_plugin_forwards_run_config_options_severity_and_filters_inactive_rules() {
+    fn callback_plugin_forwards_run_config_options_and_severity() {
         let mut opt_in = wire_rule(
             "acme/opt-in",
             WireSeverity::Warning,
@@ -1228,25 +1255,16 @@ mod tests {
             let start = u32::try_from(start).map_err(|error| error.to_string())?;
             let end = start.saturating_add(3);
             let span = Span::new(start, end);
-            response_from_diagnostics(vec![
-                WireDiagnostic {
-                    rule_id: String::from("acme/on"),
-                    severity: WireSeverity::Info,
+            response_from_diagnostics(vec![WireDiagnostic {
+                rule_id: String::from("acme/on"),
+                severity: WireSeverity::Info,
+                span,
+                message: String::from("found foo"),
+                fixes: vec![WireFix {
                     span,
-                    message: String::from("found foo"),
-                    fixes: vec![WireFix {
-                        span,
-                        replacement: String::from("bar"),
-                    }],
-                },
-                WireDiagnostic {
-                    rule_id: String::from("acme/off-bombs"),
-                    severity: WireSeverity::Error,
-                    span,
-                    message: String::from("disabled rule output"),
-                    fixes: Vec::new(),
-                },
-            ])
+                    replacement: String::from("bar"),
+                }],
+            }])
         })
         .unwrap();
         let mut linter = Linter::from_config_json(
@@ -1482,15 +1500,19 @@ mod tests {
                 .is_err()
         );
 
-        // Incompatible major versions for every supported interface.
+        // Incompatible major or unsupported newer minor versions are rejected (matching native host).
         for (name, major, minor) in [
             (IFACE_AST_CORE, AST_CORE_MAJOR + 1, 0),
             (IFACE_MORPHOLOGY, MORPHOLOGY_MAJOR + 1, 0),
             (IFACE_RUN_CONFIG, RUN_CONFIG_MAJOR + 1, 0),
             (IFACE_LOCALE, LOCALE_MAJOR + 1, 0),
+            (IFACE_AST_CORE, AST_CORE_MAJOR, AST_CORE_MINOR + 1),
+            (IFACE_MORPHOLOGY, MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR + 1),
+            (IFACE_RUN_CONFIG, RUN_CONFIG_MAJOR, RUN_CONFIG_MINOR + 1),
+            (IFACE_LOCALE, LOCALE_MAJOR, LOCALE_MINOR + 1),
         ] {
             let mut bad = wire_rule(
-                "acme/bad-major",
+                "acme/bad-version",
                 WireSeverity::Warning,
                 WireApplicability::Languages(vec![Lang::JA]),
             );
@@ -1502,11 +1524,11 @@ mod tests {
             assert!(
                 CallbackPlugin::from_meta_bytes(&meta_bytes_for(vec![bad]), |_| empty_response())
                     .is_err(),
-                "interface {name} major {major} should be rejected"
+                "interface {name} {major}.{minor} should be rejected"
             );
         }
 
-        // Any 1.x minor is accepted for the four known interfaces.
+        // Exact supported versions for all four known interfaces are accepted.
         let mut supported = wire_rule(
             "acme/supported",
             WireSeverity::Warning,
@@ -1521,27 +1543,31 @@ mod tests {
             InterfaceRequirement {
                 name: IFACE_MORPHOLOGY.to_owned(),
                 major: MORPHOLOGY_MAJOR,
-                minor: MORPHOLOGY_MINOR + 7,
+                minor: MORPHOLOGY_MINOR,
             },
             InterfaceRequirement {
                 name: IFACE_RUN_CONFIG.to_owned(),
                 major: RUN_CONFIG_MAJOR,
-                minor: RUN_CONFIG_MINOR + 3,
+                minor: RUN_CONFIG_MINOR,
             },
             InterfaceRequirement {
                 name: IFACE_LOCALE.to_owned(),
                 major: LOCALE_MAJOR,
-                minor: LOCALE_MINOR + 9,
+                minor: LOCALE_MINOR,
             },
         ];
         assert!(
             CallbackPlugin::from_meta_bytes(&meta_bytes_for(vec![supported]), |_| empty_response())
                 .is_ok()
         );
+
+        // Oversized metadata is rejected before parsing.
+        let oversized = vec![0u8; MAX_PLUGIN_META_BYTES + 1];
+        assert!(CallbackPlugin::from_meta_bytes(&oversized, |_| empty_response()).is_err());
     }
 
     #[test]
-    fn callback_plugin_rejects_malformed_responses_and_inverted_spans() {
+    fn callback_plugin_rejects_malformed_responses_invalid_spans_and_inactive_rules() {
         let meta = meta_bytes_for(vec![wire_rule(
             "acme/fix",
             WireSeverity::Warning,
@@ -1610,6 +1636,59 @@ mod tests {
         .unwrap();
         assert!(
             inverted_fix
+                .lint_archive(ast_bytes.as_slice(), None)
+                .is_err()
+        );
+
+        // Out-of-bounds span is rejected.
+        let out_of_bounds = CallbackPlugin::from_meta_bytes(&meta, |_: &[u8]| {
+            response_from_diagnostics(vec![WireDiagnostic {
+                rule_id: String::from("acme/fix"),
+                severity: WireSeverity::Warning,
+                span: Span::new(0, 999),
+                message: String::from("oob"),
+                fixes: Vec::new(),
+            }])
+        })
+        .unwrap();
+        assert!(
+            out_of_bounds
+                .lint_archive(ast_bytes.as_slice(), None)
+                .is_err()
+        );
+
+        // Non-UTF-8 boundary span is rejected.
+        let ja_ast = parse("あ\n").unwrap();
+        let ja_ast_bytes = tzlint_ast::to_archive(&ja_ast).unwrap();
+        let mid_utf8 = CallbackPlugin::from_meta_bytes(&meta, |_: &[u8]| {
+            response_from_diagnostics(vec![WireDiagnostic {
+                rule_id: String::from("acme/fix"),
+                severity: WireSeverity::Warning,
+                span: Span::new(0, 1),
+                message: String::from("mid-utf8"),
+                fixes: Vec::new(),
+            }])
+        })
+        .unwrap();
+        assert!(
+            mid_utf8
+                .lint_archive(ja_ast_bytes.as_slice(), None)
+                .is_err()
+        );
+
+        // Diagnostic for an inactive or undeclared rule_id is rejected (matching native host).
+        let unexpected_rule = CallbackPlugin::from_meta_bytes(&meta, |_: &[u8]| {
+            response_from_diagnostics(vec![WireDiagnostic {
+                rule_id: String::from("acme/other"),
+                severity: WireSeverity::Warning,
+                span: Span::new(0, 3),
+                message: String::from("wrong rule"),
+                fixes: Vec::new(),
+            }])
+        })
+        .unwrap();
+        assert!(
+            unexpected_rule
                 .lint_archive(ast_bytes.as_slice(), None)
                 .is_err()
         );
