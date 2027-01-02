@@ -94,7 +94,7 @@ url = "2"
 # entries already present in `Cargo.lock` (regex 1.13.2, fancy-regex 0.21.0) to avoid duplicate
 # versions under `deny.toml`.
 regex = "1"
-fancy-regex = "0.21"
+fancy-regex = "0.22"
 
 # Multi-pattern literal substring matcher (Aho-Corasick automaton) used by the built-in Japanese
 # surface rules so each prose block is scanned in a single pass over its literal dictionaries
