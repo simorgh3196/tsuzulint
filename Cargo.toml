@@ -83,7 +83,7 @@ ruzstd = { version = "0.9.0", default-features = false, features = ["std", "hash
 # The guard itself does no I/O, so this never pulls networking into the wasm-clean core.
 url = "2"
 
-# Regular-expression engines for `ja-prh` patterns imported from `prh` `.prh.yml` dictionaries
+# Regular-expression engines for `prh` patterns imported from `prh` `.prh.yml` dictionaries
 # (the `/source/flags` form). The rule uses a hybrid engine: `regex` is the fast path for standard
 # patterns, with worst-case `O(m*n)` matching (no catastrophic backtracking → ReDoS is impossible)
 # and full Unicode support (including `\p{...}` properties); `fancy-regex` is the fallback for

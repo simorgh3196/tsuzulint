@@ -28,10 +28,10 @@ fn default_non_morphology_rules() -> Vec<Box<dyn Rule>> {
         .collect()
 }
 
-/// Default rules plus a configured `ja-prh` rule so autofix exercises PRH-style literal rewrites.
+/// Default rules plus a configured `prh` rule so autofix exercises PRH-style literal rewrites.
 fn autofix_rules() -> Vec<Box<dyn Rule>> {
     let mut rules = default_non_morphology_rules();
-    rules.retain(|rule| rule.meta().id.as_str() != tzlint_rules::rules::ja_prh::ID);
+    rules.retain(|rule| rule.meta().id.as_str() != tzlint_rules::rules::prh::ID);
     let options = serde_json::json!({
         "terms": [
             { "expected": "サーバー", "pattern": "サーバ" },
@@ -40,8 +40,8 @@ fn autofix_rules() -> Vec<Box<dyn Rule>> {
         ]
     });
     rules.push(
-        tzlint_rules::build_rule(tzlint_rules::rules::ja_prh::ID, &options, None)
-            .expect("ja-prh is a built-in rule"),
+        tzlint_rules::build_rule(tzlint_rules::rules::prh::ID, &options, None)
+            .expect("prh is a built-in rule"),
     );
     rules
 }

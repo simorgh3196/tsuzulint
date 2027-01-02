@@ -8,6 +8,7 @@
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::MessageLocale;
 use crate::util::is_fullwidth_alpha;
 
 /// The rule id.
@@ -16,13 +17,20 @@ pub const ID: &str = "no-mixed-zenkaku-hankaku-alphabet";
 /// Flags the minority-width Latin letters when both half- and full-width letters appear.
 pub struct NoMixedZenkakuHankakuAlphabet {
     meta: RuleMeta,
+    locale: MessageLocale,
 }
 
 impl NoMixedZenkakuHankakuAlphabet {
-    /// Construct the rule (no options).
+    /// Construct the rule (no options) with Japanese diagnostics.
     pub fn new() -> Self {
+        Self::with_locale(MessageLocale::Ja)
+    }
+
+    /// Construct the rule (no options) with diagnostics in `locale`.
+    pub fn with_locale(locale: MessageLocale) -> Self {
         NoMixedZenkakuHankakuAlphabet {
             meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::ROOT]),
+            locale,
         }
     }
 }
@@ -86,14 +94,33 @@ impl Rule for NoMixedZenkakuHankakuAlphabet {
             return;
         }
         // Report the minority width; ties favor full-width as the minority.
-        let (minority, majority_label) = if full_hits.len() <= half_hits.len() {
-            (&full_hits, "半角英字")
+        let (minority, majority_is_half_width) = if full_hits.len() <= half_hits.len() {
+            (&full_hits, true)
         } else {
-            (&half_hits, "全角英字")
+            (&half_hits, false)
         };
-        let message = format!(
-            "半角英字と全角英字が混在しています。文書全体で多く使われている{majority_label}に統一してください。"
-        );
+        let message = match self.locale {
+            MessageLocale::Ja => {
+                let majority_label = if majority_is_half_width {
+                    "半角英字"
+                } else {
+                    "全角英字"
+                };
+                format!(
+                    "半角英字と全角英字が混在しています。文書全体で多く使われている{majority_label}に統一してください。"
+                )
+            }
+            MessageLocale::En => {
+                let majority_label = if majority_is_half_width {
+                    "half-width"
+                } else {
+                    "full-width"
+                };
+                format!(
+                    "Mixed half-width and full-width Latin letters; standardize on {majority_label} Latin letters (the majority in this document)."
+                )
+            }
+        };
         for span in minority {
             cx.report(*span, message.as_str());
         }
@@ -131,6 +158,29 @@ mod tests {
     fn code_is_not_counted() {
         // The full-width 'Ａ' lives in inline code, so the prose has only half-width → no mix.
         assert!(diagnose(&NoMixedZenkakuHankakuAlphabet::new(), "`Ａ`ABC\n").is_empty());
+    }
+
+    #[test]
+    fn messages_are_localized() {
+        let ja = diagnose(&NoMixedZenkakuHankakuAlphabet::new(), "AＢC\n");
+        assert_eq!(
+            ja[0].message,
+            "半角英字と全角英字が混在しています。文書全体で多く使われている半角英字に統一してください。"
+        );
+
+        let en = NoMixedZenkakuHankakuAlphabet::with_locale(MessageLocale::En);
+        let half_majority = diagnose(&en, "AＢC\n");
+        assert_eq!(half_majority.len(), 1, "{half_majority:?}");
+        assert_eq!(
+            half_majority[0].message,
+            "Mixed half-width and full-width Latin letters; standardize on half-width Latin letters (the majority in this document)."
+        );
+        let full_majority = diagnose(&en, "ＡＢＣd\n");
+        assert_eq!(full_majority.len(), 1, "{full_majority:?}");
+        assert_eq!(
+            full_majority[0].message,
+            "Mixed half-width and full-width Latin letters; standardize on full-width Latin letters (the majority in this document)."
+        );
     }
 
     #[test]

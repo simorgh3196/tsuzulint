@@ -14,6 +14,8 @@
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
+use crate::MessageLocale;
+
 /// The rule id.
 pub const ID: &str = "no-invalid-control-character";
 
@@ -39,13 +41,20 @@ fn is_invalid_control(c: char) -> bool {
 /// Flags each invalid control character found in text nodes.
 pub struct NoInvalidControlCharacter {
     meta: RuleMeta,
+    locale: MessageLocale,
 }
 
 impl NoInvalidControlCharacter {
-    /// Construct the rule (no options).
+    /// Construct the rule (no options) with Japanese diagnostics.
     pub fn new() -> Self {
+        Self::with_locale(MessageLocale::Ja)
+    }
+
+    /// Construct the rule (no options) with diagnostics in `locale`.
+    pub fn with_locale(locale: MessageLocale) -> Self {
         NoInvalidControlCharacter {
             meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT]),
+            locale,
         }
     }
 }
@@ -65,15 +74,21 @@ impl Rule for NoInvalidControlCharacter {
         let base = node.span().start;
         for (i, c) in node.text().char_indices() {
             if is_invalid_control(c) {
+                let message = match self.locale {
+                    MessageLocale::Ja => format!(
+                        "不正なコントロール文字 U+{:04X} が含まれています。",
+                        c as u32
+                    ),
+                    MessageLocale::En => {
+                        format!("Invalid control character U+{:04X} found.", c as u32)
+                    }
+                };
                 cx.report(
                     Span::new(
                         base.saturating_add(i as u32),
                         base.saturating_add((i + c.len_utf8()) as u32),
                     ),
-                    format!(
-                        "不正なコントロール文字 U+{:04X} が含まれています。",
-                        c as u32
-                    ),
+                    message,
                 );
             }
         }
@@ -181,5 +196,19 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn messages_are_localized() {
+        let ja = diagnose(&NoInvalidControlCharacter::new(), "a\u{0000}b\n");
+        assert_eq!(
+            ja[0].message,
+            "不正なコントロール文字 U+0000 が含まれています。"
+        );
+
+        let en = NoInvalidControlCharacter::with_locale(MessageLocale::En);
+        let diags = diagnose(&en, "a\u{0000}b\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].message, "Invalid control character U+0000 found.");
     }
 }

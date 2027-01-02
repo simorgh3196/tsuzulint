@@ -81,6 +81,11 @@ pub enum Command {
         /// Overwrite an existing config file.
         #[arg(long)]
         force: bool,
+
+        /// Document language for the starter config (e.g. `ja`, `ko`, `zh`, `en`), or `none`
+        /// to omit the `language` field.
+        #[arg(long, value_name = "LANG")]
+        lang: Option<String>,
     },
 
     /// Inspect the built-in rule set: which rules run, and at what severity, under the

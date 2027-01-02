@@ -236,6 +236,28 @@ impl Config {
             _ => None,
         }
     }
+
+    /// Whether diagnostics should be emitted in English rather than Japanese.
+    ///
+    /// An explicit [`message_language`](Config::message_language) wins: only a primary subtag of
+    /// `ja` (case-insensitively) selects Japanese, every other tag selects English. When no
+    /// message language is set, a document [`language`](Config::language) whose primary subtag is
+    /// not `ja` (for example `en`, `ko`, or `zh-Hans`) selects English; `ja` or an unset document
+    /// language keeps Japanese for backwards compatibility.
+    #[must_use]
+    pub fn prefers_english_messages(&self) -> bool {
+        if let Some(tag) = self.message_language.as_deref() {
+            let primary = tag.split(['-', '_']).next().unwrap_or(tag);
+            return !primary.eq_ignore_ascii_case("ja");
+        }
+        match self.language.as_deref() {
+            Some(tag) => {
+                let primary = tag.split(['-', '_']).next().unwrap_or(tag);
+                !primary.eq_ignore_ascii_case("ja")
+            }
+            None => false,
+        }
+    }
 }
 
 /// A configuration failure: an I/O error, a parse/validation error, or an unknown preset id.
@@ -465,6 +487,43 @@ mod tests {
         // An unrecognized tag is treated as unset, not an error.
         assert_eq!(lang(Some("en")), None);
         assert_eq!(lang(Some("")), None);
+    }
+
+    #[test]
+    fn prefers_english_messages_honors_message_language_first() {
+        let config = |language: Option<&str>, message_language: Option<&str>| Config {
+            language: language.map(str::to_string),
+            message_language: message_language.map(str::to_string),
+            ..Default::default()
+        };
+        // Explicit message language: `ja` (case/region-insensitive) selects Japanese, anything
+        // else selects English, regardless of the document language.
+        assert!(!config(Some("en"), Some("ja")).prefers_english_messages());
+        assert!(!config(Some("ja"), Some("JA")).prefers_english_messages());
+        assert!(!config(Some("ja"), Some("ja-JP")).prefers_english_messages());
+        assert!(config(Some("ja"), Some("en")).prefers_english_messages());
+        assert!(config(Some("ja"), Some("en-US")).prefers_english_messages());
+        assert!(config(Some("ja"), Some("ko")).prefers_english_messages());
+    }
+
+    #[test]
+    fn prefers_english_messages_falls_back_to_document_language() {
+        let config = |language: Option<&str>| Config {
+            language: language.map(str::to_string),
+            ..Default::default()
+        };
+        // Unset document language keeps the historical Japanese messages.
+        assert!(!config(None).prefers_english_messages());
+        assert!(!config(Some("ja")).prefers_english_messages());
+        assert!(!config(Some("JA")).prefers_english_messages());
+        assert!(!config(Some("ja-JP")).prefers_english_messages());
+        assert!(!config(Some("ja_JP")).prefers_english_messages());
+        // Non-Japanese document languages default to English messages.
+        assert!(config(Some("en")).prefers_english_messages());
+        assert!(config(Some("ko")).prefers_english_messages());
+        assert!(config(Some("ko-KR")).prefers_english_messages());
+        assert!(config(Some("zh")).prefers_english_messages());
+        assert!(config(Some("zh-Hans")).prefers_english_messages());
     }
 }
 

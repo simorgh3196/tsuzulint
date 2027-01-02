@@ -1,6 +1,7 @@
 //! `max-kanji-continuous-len` — flag runs of consecutive kanji longer than a limit.
 
 use serde_json::Value;
+use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Context, NodeRef, Rule, RuleMeta, Severity};
 
@@ -21,7 +22,7 @@ impl MaxKanjiContinuousLen {
     /// Construct with the default options (`max` 5).
     pub fn new() -> Self {
         MaxKanjiContinuousLen {
-            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT]),
+            meta: RuleMeta::new(ID, Severity::Warning, vec![NodeKind::TEXT]).for_language(Lang::JA),
             max: DEFAULT_MAX,
         }
     }

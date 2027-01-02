@@ -1,5 +1,5 @@
 //! Parsing of [`prh`](https://github.com/prh/prh) dictionary files (`.prh.yml`) and the
-//! TsuzuLint extended terminology dictionary into neutral models the `ja-prh` rule consumes.
+//! TsuzuLint extended terminology dictionary into neutral models the `prh` rule (alias `ja-prh`) consumes.
 //!
 //! This module is the **pure parser** half of prh-dictionary support: it turns dictionary text
 //! into a [`PrhDictionary`] (the dictionary's `version`, its `imports`, and its `rules`) or a
@@ -966,7 +966,7 @@ impl RawRuleDetail {
 /// Classify a raw pattern string as a regex (`/source/flags`) or a literal, returning `None` for
 /// an empty pattern.
 ///
-/// This is the single classifier shared by dictionary loading and `ja-prh` so both recognize the
+/// This is the single classifier shared by dictionary loading and `prh` (alias `ja-prh`) so both recognize the
 /// same `/source/flags` syntax.
 #[must_use]
 pub fn parse_prh_pattern_str(raw: &str) -> Option<PrhPattern> {

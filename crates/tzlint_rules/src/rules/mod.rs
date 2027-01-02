@@ -24,7 +24,9 @@ pub mod ja_no_space_around_parentheses;
 pub mod ja_no_space_between_full_width;
 pub mod ja_no_successive_word;
 pub mod ja_no_weak_phrase;
-pub mod ja_prh;
+pub mod prh;
+/// Backwards-compatible module alias for the renamed `prh` rule module.
+pub use prh as ja_prh;
 pub mod ja_space_after_exclamation;
 pub mod ja_space_after_question;
 pub mod ja_space_around_code;

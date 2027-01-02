@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map_with_default};
+use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map_with_locale};
 use tzlint_ast::Span;
 use tzlint_core::{
     ColumnSelector, Config, MorphologyRegistry, PluginRule, ProcessorConfig, RegionRules, Registry,
@@ -79,7 +79,11 @@ fn region_rules_for(
         for col in &fmt.columns {
             let merged = merge_rule_settings(&config.rules, &col.rules);
             let rules = scope_to_language(
-                resolve_rules_from_map_with_default(&merged, config.default_rules),
+                resolve_rules_from_map_with_locale(
+                    &merged,
+                    config.default_rules,
+                    tzlint::message_locale_for(config),
+                ),
                 lang,
             );
             let column_plugins = resolve_plugins(&merged, lang, plugins);
@@ -1953,6 +1957,150 @@ mod tests {
         assert_eq!(opt_in.len(), 1);
         assert_eq!(opt_in[0].severity, Severity::Error);
         assert_eq!(opt_in[0].message, r#"{"word":"BAR"}"#);
+    }
+
+    #[test]
+    fn prh_and_ja_prh_alias_work_for_non_japanese_languages_with_english_messages() {
+        for rule_key in ["prh", "ja-prh"] {
+            for lang in ["ko", "zh", "en"] {
+                let config_json = format!(
+                    r#"{{
+                        "language": "{lang}",
+                        "default-rules": false,
+                        "rules": {{
+                            "{rule_key}": {{
+                                "options": {{
+                                    "terms": [{{ "expected": "JavaScript", "patterns": ["Javascript"] }}]
+                                }}
+                            }}
+                        }}
+                    }}"#
+                );
+                let server = server_from_json(&config_json);
+                let diags = server.lint_for_uri("file:///tmp/a.md", "# Title\n\nUse Javascript.\n");
+                assert_eq!(diags.len(), 1, "rule_key={rule_key} lang={lang}: {diags:?}");
+                assert_eq!(
+                    diags[0].rule_id.as_str(),
+                    "prh",
+                    "rule_key={rule_key} lang={lang}"
+                );
+                assert_eq!(
+                    diags[0].message, "Terminology: use \"JavaScript\" instead of \"Javascript\".",
+                    "rule_key={rule_key} lang={lang}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chinese_document_does_not_run_max_kanji_continuous_len() {
+        let server = server_from_json(
+            r#"{
+                "language": "zh",
+                "default-rules": false,
+                "rules": { "max-kanji-continuous-len": true }
+            }"#,
+        );
+        let diags = server.lint_for_uri("file:///tmp/a.md", "这是一个很长的连续汉字测试句子。\n");
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn message_language_en_localizes_neutral_rules_for_ja_documents() {
+        let server = server_from_json(
+            r#"{
+                "language": "ja",
+                "message-language": "en",
+                "default-rules": false,
+                "rules": {
+                    "prh": {
+                        "options": {
+                            "terms": [
+                                { "expected": "JavaScript", "patterns": ["Javascript"] },
+                                { "patterns": ["TODO"], "autofix": false }
+                            ]
+                        }
+                    },
+                    "no-exclamation-question-mark": true,
+                    "no-invalid-control-character": true,
+                    "no-mixed-zenkaku-hankaku-alphabet": true
+                }
+            }"#,
+        );
+        let diags = server.lint_for_uri(
+            "file:///tmp/a.md",
+            "# 見出し\n\nJavascript TODO! a\u{0000}b AＢC\n",
+        );
+        let messages: Vec<(&str, &str)> = diags
+            .iter()
+            .map(|d| (d.rule_id.as_str(), d.message.as_str()))
+            .collect();
+        assert!(
+            messages.contains(&(
+                "prh",
+                "Terminology: use \"JavaScript\" instead of \"Javascript\"."
+            )),
+            "{messages:?}"
+        );
+        assert!(
+            messages.contains(&("prh", "Prohibited expression: avoid using \"TODO\".")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.contains(&(
+                "no-exclamation-question-mark",
+                "Avoid using \"!\" in technical writing."
+            )),
+            "{messages:?}"
+        );
+        assert!(
+            messages.contains(&(
+                "no-invalid-control-character",
+                "Invalid control character U+0000 found."
+            )),
+            "{messages:?}"
+        );
+        assert!(
+            messages.contains(&(
+                "no-mixed-zenkaku-hankaku-alphabet",
+                "Mixed half-width and full-width Latin letters; standardize on half-width Latin letters (the majority in this document)."
+            )),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn csv_column_overlay_prh_alias_uses_message_locale() {
+        let server = server_from_json(
+            r#"{
+                "default-rules": false,
+                "language": "en",
+                "formats": {
+                    "csv": {
+                        "header": true,
+                        "columns": {
+                            "body": {
+                                "parse-mode": "plain",
+                                "rules": {
+                                    "prh": {
+                                        "options": {
+                                            "terms": [{ "expected": "JavaScript", "patterns": ["Javascript"] }]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        );
+        let diags = server.lint_for_uri("file:///tmp/data.csv", "id,body\n1,Use Javascript\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].rule_id.as_str(), "prh");
+        assert_eq!(
+            diags[0].message,
+            "Terminology: use \"JavaScript\" instead of \"Javascript\"."
+        );
     }
 
     #[test]
