@@ -169,7 +169,7 @@ See [`docs/README.md`](docs/README.md) for the full documentation hub. Key guide
 
 ```
 crates/
-  tzlint_ast                  frozen ABI types (index-based AST, Span)
+  tzlint_ast                 frozen ABI types (index-based AST, Span)
   tzlint_abi                 shared-memory plugin ABI
   tzlint_pdk                 rule-author SDK (Rule / Context / Fix)
   tzlint_core                parser + lint engine + config + cache + io + filters
