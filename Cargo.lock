@@ -2417,8 +2417,16 @@ dependencies = [
 name = "tzlint_wasm"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "console_error_panic_hook",
+ "js-sys",
+ "serde",
+ "serde_json",
  "tzlint",
+ "tzlint_abi",
+ "tzlint_ast",
+ "tzlint_core",
+ "tzlint_pdk",
  "wasm-bindgen",
  "wasm-bindgen-test",
 ]
