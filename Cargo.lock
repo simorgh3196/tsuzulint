@@ -1254,9 +1254,9 @@ checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
 
 [[package]]
 name = "lindera"
-version = "7.4.3"
+version = "7.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cf7b487723b38ca49338c54ef49bec2a9d55ed830cd3e45ca725b86d681ab82"
+checksum = "261cb1770c0f88492b876dc1b41592e7bea8efa6200fdda44a8763d1e33d73af"
 dependencies = [
  "lindera-analysis",
  "lindera-segmenter",
