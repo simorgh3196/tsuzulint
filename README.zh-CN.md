@@ -20,7 +20,8 @@
 ```sh
 # 在当前目录写入初始 .tzlintrc.json（--lang ja|en|ko|zh|none，默认为 ja）。
 tzlint init
-tzlint init --lang ja
+# 或显式指定语言（例如中文项目）：
+# tzlint init --lang zh
 
 # 检查文件、目录（Markdown 会递归查找）或 glob；`-` 表示读取标准输入。
 tzlint lint README.md docs/ 'src/**/*.md'

@@ -32,12 +32,48 @@ constraint from day one (the core compiles to `wasm32`, CI builds it); the first
   run via native `WebAssembly.instantiate` and the checked `TZLD` `registerPlugin` bridge (no
   WASM-in-WASM or COOP/COEP required), with dedicated Worker timeout/`terminate()` isolation
   recommended for untrusted plugins (see [`embedding.md`](embedding.md)).
-- **M5 — LSP** — **DONE**: full LSP over the shared engine with CLI parity; editing-latency
-  strategy (synchronous full reparse with no server-side debounce; block-level incremental
-  cache, correctness-gated).
+- **M5 — LSP** — **DONE (core LSP)**: full LSP over the shared engine with CLI parity;
+  editing-latency baseline is synchronous full reparse with no server-side debounce (a
+  correctness-gated block-level incremental cache remains **deferred**; see
+  [`embedding.md`](embedding.md#editing-latency-and-incremental-strategy)).
   Shipped: `tzlint_lsp` / `tzlint lsp`, morphology wiring (cached-only startup, non-blocking),
   CLI parity tests, VS Code LSP client (`editors/vscode/`), and plugin diagnostics through the
   shared `lint_document` / `fix` dispatch (completed in M3g). See
   [`embedding.md`](embedding.md#language-server-protocol-lsp).
 - **M6 — Registry** — **PLANNED**: migrate the SSRF/security module intact with its tests;
   two-layer trust model (IPv4+IPv6) + authenticated private-repo access.
+
+## Remaining work (0.1.0 & beyond)
+
+### Phase 1 — 0.1.0 release & distribution
+- **Prebuilt binaries & release automation:** publish platform archives (Linux/macOS/Windows)
+  with `SHA256SUMS` on GitHub Releases and publish `tzlint_cli` / core crates to crates.io.
+- **CLI npm wrapper (`tzlint`):** thin Node wrapper downloading the matching release binary for
+  `npx tzlint` / `npm install --save-dev tzlint`.
+- **VS Code Marketplace publishing:** package and publish `editors/vscode/` with `vsce`.
+
+### Phase 2 — Browser / JS ecosystem (M4 completion)
+- **Official `@tsuzulint/wasm` npm package:** TypeScript wrapper over `tzlint_wasm` (`lint`,
+  `lintDetailed`, `fix`, `parseDictionary`, `registerPlugin`, automatic IPADIC dictionary fetch
+  + IndexedDB/Cache API or Node shared-cache helper, and a `createWorkerLinter()` helper for
+  `@textlint/editor`-style workflows).
+- **Web playground:** interactive browser demo running `tzlint_wasm` in a Web Worker.
+
+### Phase 3 — Official WASM plugin packs & CJK expansion
+- **Japanese rule packs (WASM plugins):** standalone packs for high-demand textlint rules not
+  bundled in core (`preset-jtf-style`, `ja-keishikimeishi`, `ja-hiragana-hojodoushi` /
+  `ja-hiragana-fukushi`, `prefer-tari-tari`).
+- **Chinese & Korean support:** surface typography rule packs (e.g. CJK–Latin spacing, full/half
+  punctuation, Korean particle/style rules) plus optional `zh`/`ko` morphological backends and
+  hash-pinned dictionary distributions (keeping binaries dictionary-free).
+- **Additional input-format processors:** optional in-tree processors beyond Markdown/CSV/TSV
+  (e.g. Re:VIEW, AsciiDoc, HTML, plain text) and per-file `overrides` config support.
+
+### Phase 4 — Plugin registry & advanced optimizations (M6+)
+- **Plugin registry & remote distribution (M6):** two-layer SSRF trust-list (`allow_private_targets`)
+  and origin-scoped tokens for authenticated private plugin/dictionary repositories, plus plugin
+  CLI management commands.
+- **Optional additive ABI extensions:** optional-morphology metadata in a future additive `TZLD`
+  response interface (without modifying frozen `PluginMetaV1`).
+- **LSP incremental cache (deferred, correctness-gated):** block-level incremental re-linting
+  guaranteed to match full-document diagnostics byte-for-byte.

@@ -20,7 +20,8 @@ TsuzuLint は Rust 製の高速な自然言語リンターです。日本語版 
 ```sh
 # 作業ディレクトリに雛形 .tzlintrc.json を書き出す（--lang ja|en|ko|zh|none、既定は ja）。
 tzlint init
-tzlint init --lang ja
+# 言語を明示する場合（例）:
+# tzlint init --lang en
 
 # ファイル・ディレクトリ（Markdown は再帰探索）・glob をリント。`-` は標準入力を読む。
 tzlint lint README.md docs/ 'src/**/*.md'

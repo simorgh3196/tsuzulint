@@ -10,10 +10,12 @@ inputs. The controls below are shipped; see [`design/abi-spec.md`](design/abi-sp
   the CI `io-guard` job.
 - **Atomic writes:** temp file (`O_CREAT | O_EXCL`, mode `0600`) + fsync + rename + parent-dir
   fsync; used by the persistent cache and `tzlint fix`.
-- **Dictionary and plugin integrity:** configured/downloaded `.dict.zst` dictionaries and local
-  `.wasm` plugins are verified against a BLAKE3 pin before use (a wrong pin is an error, never a
-  panic), and the pin is part of the cache key. Dictionary URL downloads are HTTPS-only and
-  SSRF-guarded:
+- **Dictionary and plugin integrity:** configured/downloaded `.dict.zst` dictionaries are always
+  verified against a BLAKE3 pin before use (a wrong pin is an error, never a panic), and the pin
+  is part of the cache key. Local `.wasm` plugins are verified against their BLAKE3 `pin` when
+  configured; shorthand path-only plugin entries without a `pin` are loaded without a hash check,
+  so specify a `pin` whenever tamper detection is required. Dictionary URL downloads are
+  HTTPS-only and SSRF-guarded:
   - always-on dangerous-target blocking over **IPv4 and IPv6** (loopback, unspecified, link-local
     including cloud metadata, private ranges) with transition-form unwrapping (e.g. IPv4-mapped
     IPv6) and validation of the dialed IP;

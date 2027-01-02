@@ -63,13 +63,13 @@ release cut; until then, load `editors/vscode/` from source after `npm run build
 
 ## Verify
 
-`tzlint init` writes a starter `.tzlintrc.json` with `"language": "ja"`, which activates the
-Japanese rules so the `no-hankaku-kana` diagnostic fires:
+Run the smoke test in a temporary directory so `tzlint init` does not write a `.tzlintrc.json`
+into an existing project (where `.tzlintrc.json` takes precedence over `.tzlintrc.yaml`).
+`tzlint init` sets `"language": "ja"`, activating the Japanese rules so `no-hankaku-kana` fires:
 
 ```sh
 tzlint --version
-tzlint init
-printf '# 見出し\n\nこれはﾊﾛｰという文です。\n' | tzlint lint -
+(cd "$(mktemp -d)" && tzlint init && printf '# 見出し\n\nこれはﾊﾛｰという文です。\n' | tzlint lint -)
 ```
 
 Expected output includes:

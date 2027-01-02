@@ -6,18 +6,28 @@ ecosystems, dictionary formats, style guides, crates, and standards that TsuzuLi
 builds upon, together with license notes where applicable. It is a reference list, not a claim of
 affiliation or endorsement by the projects named here.
 
-## Clean-room boundary and third-party dictionaries
+## Clean-room boundary and third-party data
 
-- **Clean-room implementation.** TsuzuLint's engine and built-in rules are clean-room Rust
-  implementations inspired by the public specifications, documentation, rule names, options, and
-  observable rule semantics of the projects below. They are not direct source translations or
-  ports of upstream code. Rule identifiers intentionally follow upstream naming where practical so
-  existing configs, dictionaries, and suppression comments can migrate, while the AST, dispatch,
-  rule engine, and plugin ABI are TsuzuLint's own.
-- **Third-party dictionaries are separate.** Dictionaries such as IPADIC retain their own upstream
-  licenses and terms. They are distributed separately at runtime, not embedded in TsuzuLint
-  binaries, and are validated against a pinned hash before use. See
-  [`morphology.md`](morphology.md) for the provisioning, caching, and pinning model.
+- **Clean-room engine and rule implementations.** TsuzuLint's AST, dispatch, rule engine, plugin
+  ABI, and built-in rule logic are written from scratch in Rust, guided by the public
+  specifications, documentation, rule names, options, and observable semantics of the projects
+  below. Rule identifiers intentionally follow upstream naming where practical so existing
+  configs, dictionaries, and suppression comments can migrate.
+- **Upstream-derived rule pattern tables.** A few Japanese built-in rules embed compact static
+  pattern tables adapted from upstream MIT-licensed `textlint-ja` data rather than fetching them
+  at runtime:
+  - `ja-no-abusage` (`crates/tzlint_rules/src/rules/ja_no_abusage.rs`) includes 46 static entries
+    adapted from [`textlint-ja/textlint-rule-ja-no-abusage`](https://github.com/textlint-ja/textlint-rule-ja-no-abusage)
+    (`dict/prh.yml` and `dictionary.ts`, MIT License).
+  - `ja-no-weak-phrase` (`crates/tzlint_rules/src/rules/ja_no_weak_phrase.rs`),
+    `ja-no-redundant-expression` (`crates/tzlint_rules/src/rules/ja_no_redundant_expression.rs`),
+    and `arabic-kanji-numbers` (`crates/tzlint_rules/src/rules/arabic_kanji_numbers.rs`) encode
+    the public pattern sets documented by [`textlint-ja`](https://github.com/textlint-ja) (MIT
+    License) and JTF Style Guide 2.2.2.
+- **Morphological dictionaries are separate.** Large morphological dictionaries such as IPADIC
+  retain their own upstream licenses and terms. They are never embedded in TsuzuLint binaries:
+  they are distributed separately at runtime and verified against a pinned BLAKE3 hash before
+  use. See [`morphology.md`](morphology.md) for the provisioning, caching, and pinning model.
 - **Trademarks and names** belong to their respective owners. References to upstream rule names
   exist for compatibility, migration, and attribution.
 

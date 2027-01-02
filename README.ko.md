@@ -20,7 +20,8 @@
 ```sh
 # 현재 디렉터리에 초기 .tzlintrc.json을 작성합니다(--lang ja|en|ko|zh|none, 기본값 ja).
 tzlint init
-tzlint init --lang ja
+# 또는 언어를 명시적으로 지정할 수 있습니다(예: 한국어 프로젝트):
+# tzlint init --lang ko
 
 # 파일, 디렉터리(Markdown은 재귀 탐색), glob을 린트합니다. `-`는 표준 입력을 읽습니다.
 tzlint lint README.md docs/ 'src/**/*.md'

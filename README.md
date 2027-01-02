@@ -47,7 +47,8 @@ Marketplace publishing ship with 0.1.0; the VS Code extension is already impleme
 ```sh
 # Write a starter .tzlintrc.json in the working directory (--lang ja|en|ko|zh|none; default ja).
 tzlint init
-tzlint init --lang ja
+# Or specify a language explicitly (e.g. for a fresh project):
+# tzlint init --lang en
 
 # Lint files, directories (recursed for Markdown), or globs; `-` reads stdin.
 tzlint lint README.md docs/ 'src/**/*.md'
