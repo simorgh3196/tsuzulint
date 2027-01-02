@@ -2,8 +2,9 @@
 
 > Status: the Rust embedding surface (`tzlint::Linter`), the synchronous LSP server
 > (`tzlint lsp` / `tzlint_lsp`), and the VS Code LSP client (`editors/vscode/`) are shipped,
-> along with the Japanese morphology-enabled wasm build (`tzlint_wasm` + `registerDictionary`).
-> The full npm browser package and plugin ABI notes below describe the remaining surfaces.
+> along with the Japanese morphology-enabled wasm build (`tzlint_wasm`). The wasm build exposes
+> the browser/Node lint, detailed diagnostics, autofix, dictionary parsing, and plugin bridge
+> documented below. The full npm browser package remains packaging work around this surface.
 > "Compiles to wasm" ≠ embeddable for free.
 
 Three deliberate, semver'd surfaces:
@@ -24,6 +25,133 @@ Three deliberate, semver'd surfaces:
 - **Dynamic plugins degrade gracefully** without COOP/COEP → fall back to the bundled
   canonical ruleset; the API exposes whether dynamic plugins are available.
 
+## Browser and Node (`tzlint_wasm`)
+
+The `tzlint_wasm` package is the JS/TS embedding surface for both browsers and Node. It wraps the
+same `tzlint` lint/fix dispatch as the CLI and LSP, so rule selection, severity, message locale,
+and fixes agree with the native binary. The default build includes the morphology backend; a
+`--no-default-features` build omits it (and `registerDictionary`).
+
+### Linter and document APIs
+
+- **`new TsuzuLint(configJson)`** — constructs a linter from a JSON config string (an empty
+  string uses the default config). Invalid config throws a JS error. Config rules, aliases,
+  options, `language`, and `message-language` follow [`config-reference.md`](config-reference.md).
+- **`lint(text)`** — lints Markdown and returns the diagnostics JSON array with `ruleId`,
+  `severity`, `message`, and byte offsets `start`/`end` (the same wire shape as the CLI/Rust
+  facade).
+- **`lintDetailed(text)`** — returns richer diagnostics that additionally carry 1-based UTF-16
+  positions `line`, `column`, `endLine`, and `endColumn` (matching editor and LSP addressing,
+  with astral characters counting as two code units) plus `fixes` (the diagnostic's replacement
+  edits). Use this for editors and `@textlint/editor`-style integrations that render ranges and
+  apply quick fixes directly.
+- **`fix(text)`** — applies autofixes to a fixpoint (≤10 passes, deterministic overlap
+  resolution) and returns the fixed text, matching `tzlint fix` / `tzlint_core::fix`.
+- **`registerDictionary(lang, compressed, pinHex)`** — registers a hash-pinned, compressed
+  dictionary (default morphology build only). `compressed` is the `.dict.zst` container bytes and
+  `pinHex` is the 64-character lowercase BLAKE3 pin over those compressed bytes. wasm verifies
+  the pin before decompressing; wrong pin, malformed container, or unsupported language throws.
+  The host owns fetching and caching (see [Dictionary distribution (web)](#dictionary-distribution-web)).
+
+### In-memory dictionary parsing
+
+**`parseDictionary(text, filename)`** parses dictionary text already loaded by the caller, without
+any filesystem or network I/O. `filename` supplies the extension/kind hint and mirrors the CLI's
+format detection: legacy prh `.prh.yml`/`.prh.yaml`, Proofdict (JSON/JSONC or YAML),
+`pattern-rules.yml`, and the extended TsuzuLint JSONC/YAML dictionary format. It returns
+`{ terms, imports }`, where `terms` is the normalized extended terminology entries array and
+`imports` is the list of relative dictionary paths declared by the source (the caller resolves,
+fetches, and parses those recursively if desired). Malformed or unsupported input throws.
+
+### Dictionary default metadata
+
+- **`defaultDictionaryUrl(lang)`** — returns the built-in default dictionary download URL for
+  `lang` (currently `ja`, matched by primary subtag so `ja-JP` also resolves), or `undefined` when
+  no default exists.
+- **`defaultDictionaryPin(lang)`** — returns the matching 64-hex BLAKE3 pin, or `undefined`.
+
+These are module exports, not `TsuzuLint` methods. Fetch the URL, verify/cache the compressed
+bytes on the JS side, then pass them to `linter.registerDictionary(lang, compressed, pinHex)`.
+
+### Plugin ABI bridge
+
+- **`abiVersion()`** — module export returning the plugin ABI version implemented by the wasm
+  host (`1` today). It matches the native host's `ABI_VERSION` and the guest export
+  `tzlint_abi_version()`.
+- **`linter.registerPlugin(metaDirBytes, invokeFn)`** — registers a standard TsuzuLint `.wasm`
+  plugin built against the Rust PDK. `metaDirBytes` is the `TZLD` interface directory returned
+  by the guest's `tzlint_meta()` export; `invokeFn` bridges one lint pass at a time:
+  `invokeFn(requestDirBytes) -> responseDirBytes`. `tzlint_wasm` builds the `TZLD` request
+  (`ast-core`, `run-config`, optional `morphology`, and optional `locale`) and validates the
+  returned `TZLD` response (`lint-response`), enforcing the same checked boundary rules as the
+  native host.
+
+A standard `wasm32-unknown-unknown` plugin works unchanged in both hosts. The browser/Node
+embedder instantiates the guest module directly with native `WebAssembly.instantiate` (there is
+no WASM-in-WASM engine) and implements `invokeFn` with the guest's exported `memory`,
+`tzlint_alloc`, `tzlint_free`, and `tzlint_lint`:
+
+```js
+import init, { TsuzuLint, abiVersion } from "@tsuzulint/wasm";
+
+await init();
+
+const bytes = await (await fetch("/plugins/my-pack.wasm")).arrayBuffer();
+const { instance } = await WebAssembly.instantiate(bytes, {});
+const exports = instance.exports;
+
+// Unpack the (ptr, len) u64 returned by tzlint_meta / tzlint_lint: low 32 = ptr, high 32 = len.
+const unpack = (packed) => {
+  const value = BigInt.asUintN(64, BigInt(packed));
+  return { ptr: Number(value & 0xffff_ffffn), len: Number(value >> 32n) };
+};
+const readMemory = ({ ptr, len }) =>
+  new Uint8Array(exports.memory.buffer, ptr, len).slice(); // copy before any guest alloc
+
+const meta = unpack(exports.tzlint_meta());
+const metaDirBytes = readMemory(meta);
+exports.tzlint_free(meta.ptr, meta.len);
+
+const linter = new TsuzuLint(JSON.stringify({ language: "ja" }));
+linter.registerPlugin(metaDirBytes, (requestDirBytes) => {
+  const ptr = exports.tzlint_alloc(requestDirBytes.length);
+  new Uint8Array(exports.memory.buffer, ptr, requestDirBytes.length).set(requestDirBytes);
+  const packed = exports.tzlint_lint(ptr, requestDirBytes.length);
+  const response = readMemory(unpack(packed));
+  exports.tzlint_free(ptr, requestDirBytes.length);
+  return response;
+});
+
+if (abiVersion() !== Number(exports.tzlint_abi_version())) {
+  throw new Error("plugin ABI mismatch");
+}
+```
+
+The response buffer is copied out of guest memory before returning (or freeing) so later guest
+allocations cannot invalidate it. Register metadata for each plugin before linting; plugin rules
+participate in the same `rules`/severity/options resolution as built-in rules.
+
+### Worker and extension architecture
+
+Browser/Node embedders should keep `TsuzuLint`, guest plugin instances, and dictionary state off
+the UI thread and isolate untrusted plugins:
+
+- **Web Worker:** run the linter and plugin bridge in a dedicated Worker and communicate over
+  `postMessage` (`lintDetailed`/`fix` requests in, diagnostics or fixed text out). This matches
+  the `@textlint/editor`-style split: the editor owns the document/UI, and the worker owns the
+  engine and plugins.
+- **Chrome extension Offscreen Document:** Manifest V3 service workers cannot rely on long-lived
+  in-memory WASM/plugin state across suspension, so extension embedders can host `tzlint_wasm`
+  and plugin instances in an Offscreen Document and route editor requests to it (or to a Worker
+  created from the extension).
+- **Timeout and terminate protection for untrusted plugins:** browser `WebAssembly` has no fuel
+  or epoch interruption like the native `wasmtime` host, and a synchronous guest call cannot be
+  interrupted from inside the same thread. Run untrusted plugins in their own Worker (or isolate
+  per plugin/group), enforce a host-side watchdog timer, and on timeout `terminate()` the Worker,
+  discard the poisoned linter/instances, and recreate a fresh Worker. Termination also reclaims a
+  runaway plugin's memory. Keep the bundled canonical ruleset available as the graceful fallback
+  if dynamic plugin execution is unavailable or terminated.
+
 ## Dictionary distribution (web)
 
 > Status: the runtime-fetch model below is **shipped** for Japanese (the default wasm build
@@ -36,8 +164,8 @@ Three deliberate, semver'd surfaces:
   IndexedDB-cached, per-enabled-language. The npm/wasm artifact ships code only, so a code
   update never re-downloads the dictionary and a dictionary update never re-downloads the
   code. Rule sets that need no morphology fetch no dictionary at all.
-- **The JS host owns the fetch, via `registerDictionary(lang, compressedBytes, pinHex)`.** wasm
-  verifies the pin and decompresses the bytes it is handed; the host fetches and caches them.
+- **The JS host owns the fetch, via `linter.registerDictionary(lang, compressedBytes, pinHex)`.**
+  wasm verifies the pin and decompresses the bytes it is handed; the host fetches and caches them.
   Because the host owns the fetch, warming up is just loading + registering during idle/splash
   time rather than on the first lint. Pairs with `<link rel="prefetch">` and a Service Worker
   precache (recommended patterns, not requirements).

@@ -51,12 +51,22 @@
   | Request (`tzlint_lint` input) | `ast-core` | 1.0 | `AstCoreV1` |
   | Request (`tzlint_lint` input) | `morphology` | 1.0 | `MorphologyV1`; sent only when at least one active rule in the pack requires it |
   | Request (`tzlint_lint` input) | `run-config` | 1.0 | `RunConfigV1` carrying the active `rule_id`s, each rule's effective `severity`, and optional UTF-8 `options_json` per rule |
+  | Request (`tzlint_lint` input) | `locale` | 1.0 | `LocaleV1 { message_language: String }`; optional, sent only when the host resolved a non-blank `message-language` tag for the run |
   | Response (`tzlint_meta` output) | `plugin-meta` | 1.0 | `PluginMetaV1` |
   | Response (`tzlint_lint` output) | `lint-response` | 1.0 | `LintResponseV1` |
 
+  **Additive optional `locale` interface:** the host forwards the resolved diagnostic
+  `message-language` tag through the request directory as `IFACE_LOCALE = "locale"` (major `1`,
+  minor `0`) carrying `LocaleV1 { message_language: String }`. It is additive under
+  `ABI_VERSION = 1`: when no explicit `message-language` was resolved the host omits the entry,
+  and existing plugins continue to work unchanged because older guests ignore unknown `TZLD`
+  entries automatically. All existing v1 wire structs (`AstCoreV1`, `MorphologyV1`,
+  `PluginMetaV1`, `RunConfigV1`, and `LintResponseV1`) remain permanently frozen; `LocaleV1` is a
+  new additive payload rather than a field added to `RunConfigV1`.
+
   **Forward compatibility works in both directions under `ABI_VERSION = 1`:** older guests
-  ignore newer additive request entries (for example a future `lint-context`), and older
-  hosts ignore newer additive response entries (for example a future `meta-ext` or
+  ignore newer additive request entries (for example `locale`, or a future `lint-context`), and
+  older hosts ignore newer additive response entries (for example a future `meta-ext` or
   `diag-ext`).
 
   **Interface compatibility checks** are deliberately asymmetric by layer:
@@ -81,12 +91,12 @@
   requested for that call, and validates all diagnostic and fix spans against `Ast.text`
   UTF-8 boundaries.
 - **Wire envelopes & golden-byte locks:** `PluginMetaV1` (returned by `tzlint_meta`),
-  `RunConfigV1` (sent in the `run-config` request entry), and `LintResponseV1` (returned by
-  `tzlint_lint`) are rkyv records pinned with `little_endian` + `aligned` +
-  `pointer_width_32`, deriving `Archive`/`Serialize` only (**no `Deserialize`**).
-  `tzlint_abi` pins the archived record sizes and alignments with compile-time assertions
-  and golden-byte tests (`PluginMetaV1`, `RunConfigV1`, `LintResponseV1`, and the interface
-  directory), and the real `wasm32` conformance plugin lives in
+  `RunConfigV1` (sent in the `run-config` request entry), `LocaleV1` (sent in the `locale`
+  request entry), and `LintResponseV1` (returned by `tzlint_lint`) are rkyv records pinned with
+  `little_endian` + `aligned` + `pointer_width_32`, deriving `Archive`/`Serialize` only (**no
+  `Deserialize`**). `tzlint_abi` pins the archived record sizes and alignments with compile-time
+  assertions and golden-byte tests (`PluginMetaV1`, `RunConfigV1`, `LocaleV1`,
+  `LintResponseV1`, and the interface directory), and the real `wasm32` conformance plugin lives in
   `crates/tzlint_plugin_host/fixtures/conformance-plugin/` (`conformance/no-forbidden-word`
   and `conformance/no-triple-bang`) with golden vectors in
   `crates/tzlint_plugin_host/tests/conformance.rs`.
@@ -115,8 +125,9 @@
   - **Who may call it:** only a plugin (guest) reading the **host-written `ast-core`
     archive** (the frozen `AstCoreV1` core) that the host handed it for the current file.
     The unchecked carve-out currently covers `ast-core` only; additive tables such as
-    `morphology` and `run-config` (`RunConfigV1`) stay on checked `rkyv::access` via
-    `morphology_checked()` and `run_config_checked()` (`read_untrusted_run_config()`).
+    `morphology`, `run-config` (`RunConfigV1`), and `locale` (`LocaleV1`) stay on checked
+    `rkyv::access` via `morphology_checked()`, `run_config_checked()`
+    (`read_untrusted_run_config()`), and `locale_checked()` (`read_untrusted_locale()`).
   - **What validation stands in for the check:** none is re-run on the guest — the host
     produced those exact bytes in-process with `rkyv::to_bytes` from a valid `Ast`, so the
     layout is correct **by construction**. A corruption there would be a host bug, not
