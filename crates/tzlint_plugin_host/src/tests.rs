@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use tzlint_abi::{
     AST_CORE_MAJOR, AST_CORE_MINOR, ActiveRuleConfig, IFACE_AST_CORE, IFACE_LINT_RESPONSE,
-    IFACE_MORPHOLOGY, IFACE_PLUGIN_META, IFACE_RUN_CONFIG, InterfaceDirectoryBuilder,
-    InterfaceRequirement, LINT_RESPONSE_MAJOR, LintResponseV1, MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR,
-    PLUGIN_META_MAJOR, PluginMetaV1, RUN_CONFIG_MAJOR, WireApplicability, WireDiagnostic, WireFix,
-    WireRuleMeta, WireSeverity, encode_meta_directory, encode_response_directory, pack_ptr_len,
+    IFACE_LOCALE, IFACE_MORPHOLOGY, IFACE_PLUGIN_META, IFACE_RUN_CONFIG, InterfaceDirView,
+    InterfaceDirectoryBuilder, InterfaceRequirement, LINT_RESPONSE_MAJOR, LOCALE_MAJOR,
+    LOCALE_MINOR, LintResponseV1, MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR, PLUGIN_META_MAJOR,
+    PluginMetaV1, RUN_CONFIG_MAJOR, WireApplicability, WireDiagnostic, WireFix, WireRuleMeta,
+    WireSeverity, encode_meta_directory, encode_response_directory, pack_ptr_len,
 };
 use tzlint_ast::morphology::{Lang, MorphologyBuilder, to_archive_morphology};
 use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span};
@@ -492,6 +493,64 @@ fn request_directory_omits_absent_optional_interfaces() {
 }
 
 #[test]
+fn request_directory_attaches_locale_only_when_present() {
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+    let active = active_rules_foo();
+
+    let without =
+        crate::build_request_directory(ast_archive.as_slice(), None, &active, false, None).unwrap();
+    let view = InterfaceDirView::parse(without.as_slice()).unwrap();
+    assert_eq!(view.header().entry_count, 2);
+    assert!(view.locale_checked().unwrap().is_none());
+
+    let blank =
+        crate::build_request_directory(ast_archive.as_slice(), None, &active, false, Some("   "))
+            .unwrap();
+    let view = InterfaceDirView::parse(blank.as_slice()).unwrap();
+    assert_eq!(view.header().entry_count, 2);
+    assert!(view.locale_checked().unwrap().is_none());
+
+    for tag in ["ja", "en", "ko"] {
+        let with =
+            crate::build_request_directory(ast_archive.as_slice(), None, &active, false, Some(tag))
+                .unwrap();
+        let view = InterfaceDirView::parse(with.as_slice()).unwrap();
+        assert_eq!(view.header().entry_count, 3);
+        let locale = view.locale_checked().unwrap().unwrap();
+        assert_eq!(locale.message_language.as_ref(), tag);
+    }
+}
+
+#[test]
+fn lint_with_locale_attaches_locale_interface_on_plugin_and_worker() {
+    let mut spec = GuestSpec::new(&canonical_meta(), &canonical_response());
+    spec.expected_entries = Some(3);
+    let plugin = compiled(&spec).unwrap();
+    let ast_archive = tzlint_ast::to_archive(&sample_ast()).unwrap();
+
+    let diagnostics = plugin
+        .lint_with_locale(
+            ast_archive.as_slice(),
+            None,
+            &active_rules_foo(),
+            Some("en"),
+        )
+        .unwrap();
+    assert_eq!(diagnostics, expected_diagnostics());
+
+    let mut worker = plugin.new_worker();
+    let diagnostics = worker
+        .lint_with_locale(
+            ast_archive.as_slice(),
+            None,
+            &active_rules_foo(),
+            Some("ja"),
+        )
+        .unwrap();
+    assert_eq!(diagnostics, expected_diagnostics());
+}
+
+#[test]
 fn to_rule_meta_replays_language_scoping_and_morphology() {
     let base = canonical_meta();
     let rule_metadata = crate::PluginRuleMetadata {
@@ -756,6 +815,68 @@ fn unknown_or_incompatible_interface_requirements_are_rejected() {
         },
     ];
     assert!(compiled(&GuestSpec::new(&at_minor, &canonical_response())).is_ok());
+}
+
+#[test]
+fn locale_interface_requirement_accepts_1_0_and_rejects_incompatible_versions() {
+    let mut accepted = canonical_meta();
+    accepted
+        .rules
+        .get_mut(0)
+        .unwrap()
+        .requires_interfaces
+        .push(InterfaceRequirement {
+            name: String::from(IFACE_LOCALE),
+            major: LOCALE_MAJOR,
+            minor: LOCALE_MINOR,
+        });
+    assert!(compiled(&GuestSpec::new(&accepted, &canonical_response())).is_ok());
+
+    let mut wrong_major = canonical_meta();
+    wrong_major.rules.get_mut(0).unwrap().requires_interfaces = vec![InterfaceRequirement {
+        name: String::from(IFACE_LOCALE),
+        major: 2,
+        minor: 0,
+    }];
+    let error = compiled(&GuestSpec::new(&wrong_major, &canonical_response()))
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::IncompatibleInterface {
+            name,
+            major,
+            minor,
+            reason,
+        } => {
+            assert_eq!(name, IFACE_LOCALE);
+            assert_eq!((major, minor), (2, 0));
+            assert_eq!(reason, "unsupported major version");
+        }
+        other => panic!("expected IncompatibleInterface, got {other:?}"),
+    }
+
+    let mut wrong_minor = canonical_meta();
+    wrong_minor.rules.get_mut(0).unwrap().requires_interfaces = vec![InterfaceRequirement {
+        name: String::from(IFACE_LOCALE),
+        major: LOCALE_MAJOR,
+        minor: LOCALE_MINOR + 1,
+    }];
+    let error = compiled(&GuestSpec::new(&wrong_minor, &canonical_response()))
+        .err()
+        .unwrap();
+    match error {
+        PluginHostError::IncompatibleInterface {
+            name,
+            major,
+            minor,
+            reason,
+        } => {
+            assert_eq!(name, IFACE_LOCALE);
+            assert_eq!((major, minor), (LOCALE_MAJOR, LOCALE_MINOR + 1));
+            assert_eq!(reason, "unsupported minor version");
+        }
+        other => panic!("expected IncompatibleInterface, got {other:?}"),
+    }
 }
 
 #[test]

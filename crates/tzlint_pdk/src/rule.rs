@@ -97,6 +97,7 @@ pub struct Context<'ast> {
     morphology: Option<&'ast ArchivedMorphologyV1>,
     doc_index: Option<&'ast DocIndex>,
     rule_options_json: Option<&'ast str>,
+    message_language: Option<&'ast str>,
     rule_id: RuleId,
     severity: Severity,
     diagnostics: Vec<Diagnostic>,
@@ -112,6 +113,7 @@ impl<'ast> Context<'ast> {
             morphology: None,
             doc_index: None,
             rule_options_json: None,
+            message_language: None,
             rule_id,
             severity,
             diagnostics: Vec::new(),
@@ -150,6 +152,38 @@ impl<'ast> Context<'ast> {
     /// The configured rule-options JSON text for this rule, when the host supplied options.
     pub fn rule_options_json(&self) -> Option<&'ast str> {
         self.rule_options_json
+    }
+
+    /// Attach the resolved diagnostic message-language tag for this lint pass (consumed
+    /// builder-style by the guest runner). Rules that did not receive a tag see
+    /// [`message_language`](Self::message_language) as `None`.
+    #[must_use]
+    pub fn with_message_language(mut self, message_language: Option<&'ast str>) -> Self {
+        self.message_language = message_language;
+        self
+    }
+
+    /// The resolved BCP-47 diagnostic message-language tag (e.g. `"ja"`, `"en"`), when the
+    /// host supplied a `locale` interface in the request directory.
+    pub fn message_language(&self) -> Option<&'ast str> {
+        self.message_language
+    }
+
+    /// Whether diagnostics should be written in English rather than Japanese.
+    ///
+    /// Returns `true` when a message-language tag is present and its primary subtag (the part
+    /// before `-` or `_`, matched ASCII case-insensitively) is not `"ja"`. Returns `false`
+    /// when no tag was supplied (backwards-compatible Japanese default) or when the primary
+    /// subtag is `"ja"`.
+    #[must_use]
+    pub fn prefers_english_messages(&self) -> bool {
+        match self.message_language {
+            Some(tag) => {
+                let primary = tag.split(['-', '_']).next().unwrap_or(tag);
+                !primary.eq_ignore_ascii_case("ja")
+            }
+            None => false,
+        }
     }
 
     /// The shared document index for this file, when the engine attached one.
@@ -287,6 +321,33 @@ mod tests {
             cx.doc_index().map(DocIndex::line_starts),
             Some(&[0usize][..])
         );
+    }
+
+    #[test]
+    fn context_message_language_defaults_to_japanese_and_selects_english_otherwise() {
+        let bytes = tzlint_ast::to_archive(&sample_ast()).unwrap();
+        let ast = tzlint_ast::access(&bytes).unwrap();
+
+        let default = Context::new(ast, "r".into(), Severity::Warning);
+        assert_eq!(default.message_language(), None);
+        assert!(!default.prefers_english_messages());
+
+        for (tag, english) in [
+            ("ja", false),
+            ("JA", false),
+            ("ja-JP", false),
+            ("ja_JP", false),
+            ("en", true),
+            ("en-US", true),
+            ("ko", true),
+            ("ko-KR", true),
+            ("zh-Hans", true),
+        ] {
+            let cx =
+                Context::new(ast, "r".into(), Severity::Warning).with_message_language(Some(tag));
+            assert_eq!(cx.message_language(), Some(tag));
+            assert_eq!(cx.prefers_english_messages(), english, "tag={tag}");
+        }
     }
 
     #[test]

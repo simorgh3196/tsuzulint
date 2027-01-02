@@ -16,7 +16,7 @@ use tzlint::{merge_rule_settings, resolve_rules, resolve_rules_from_map_with_loc
 use tzlint_ast::Span;
 use tzlint_core::{
     ColumnSelector, Config, MorphologyRegistry, PluginRule, ProcessorConfig, RegionRules, Registry,
-    lint_document, resolve_plugins,
+    lint_document, resolve_plugins_with_locale,
 };
 use tzlint_pdk::{Diagnostic, Rule, Severity};
 
@@ -70,7 +70,9 @@ fn region_rules_for(
     plugins: &[Arc<dyn PluginRule>],
 ) -> RegionRules {
     let lang = config.document_lang();
-    let base_plugins = resolve_plugins(&config.rules, lang, plugins);
+    let message_language = config.resolved_message_language();
+    let base_plugins =
+        resolve_plugins_with_locale(&config.rules, lang, plugins, Some(message_language));
     let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang))
         .with_plugins(base_plugins)
         .with_filters(config.filters.clone())
@@ -86,7 +88,8 @@ fn region_rules_for(
                 ),
                 lang,
             );
-            let column_plugins = resolve_plugins(&merged, lang, plugins);
+            let column_plugins =
+                resolve_plugins_with_locale(&merged, lang, plugins, Some(message_language));
             match &col.selector {
                 ColumnSelector::Index(one_based) => {
                     rr.push_column_with_plugins(
@@ -1553,11 +1556,11 @@ mod tests {
         )));
         let plugins = vec![plugin];
 
-        let active = resolve_plugins(&BTreeMap::new(), None, &plugins);
+        let active = tzlint_core::resolve_plugins(&BTreeMap::new(), None, &plugins);
         assert_eq!(active.len(), 1, "listed plugin is active by default");
         let mut disabled = BTreeMap::new();
         disabled.insert(tzlint_pdk::RuleId::from("acme/plugin"), RuleSetting::Off);
-        assert!(resolve_plugins(&disabled, None, &plugins).is_empty());
+        assert!(tzlint_core::resolve_plugins(&disabled, None, &plugins).is_empty());
         let mut enabled = BTreeMap::new();
         enabled.insert(
             tzlint_pdk::RuleId::from("acme/plugin"),
@@ -1566,12 +1569,15 @@ mod tests {
                 options: Value::Null,
             },
         );
-        assert_eq!(resolve_plugins(&enabled, None, &plugins).len(), 1);
+        assert_eq!(
+            tzlint_core::resolve_plugins(&enabled, None, &plugins).len(),
+            1
+        );
 
         // Opt-in built-in mode does not turn off configured plugins.
         let opt_in = Config::parse(r#"{"default-rules":false}"#, ConfigFormat::Json).unwrap();
         assert_eq!(
-            resolve_plugins(&opt_in.rules, opt_in.document_lang(), &plugins).len(),
+            tzlint_core::resolve_plugins(&opt_in.rules, opt_in.document_lang(), &plugins).len(),
             1
         );
     }
@@ -1771,6 +1777,118 @@ mod tests {
             published["params"]["diagnostics"][0]["range"],
             json!({"start":{"line":0,"character":5},"end":{"line":0,"character":5}})
         );
+    }
+
+    #[test]
+    fn plugin_resolution_forwards_resolved_message_language_base_and_column() {
+        use std::sync::Mutex;
+
+        struct LocaleRecordingPlugin {
+            meta: RuleMeta,
+            seen: Mutex<Vec<Option<String>>>,
+        }
+        impl PluginRule for LocaleRecordingPlugin {
+            fn metas(&self) -> &[RuleMeta] {
+                std::slice::from_ref(&self.meta)
+            }
+            fn lint_archive(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+            ) -> Result<Vec<Diagnostic>, String> {
+                Err(String::from(
+                    "lint_archive fallback must not be called when lint_archive_with_options is overridden",
+                ))
+            }
+            fn lint_archive_with_options(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+                active: &[PluginRuleConfig],
+                message_language: Option<&str>,
+            ) -> Result<Vec<Diagnostic>, String> {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(message_language.map(str::to_owned));
+                Ok(active
+                    .iter()
+                    .map(|cfg| {
+                        Diagnostic::new(
+                            cfg.rule_id.clone(),
+                            cfg.severity,
+                            Span::new(0, 1),
+                            "locale",
+                        )
+                    })
+                    .collect())
+            }
+        }
+
+        let new_plugin = || {
+            Arc::new(LocaleRecordingPlugin {
+                meta: RuleMeta::new("acme/locale", Severity::Warning, Vec::new()),
+                seen: Mutex::new(Vec::new()),
+            })
+        };
+
+        for (config_json, expected) in [
+            (r#"{"message-language":"en"}"#, "en"),
+            (r#"{"language":"ko"}"#, "en"),
+            (r#"{"language":"ja"}"#, "ja"),
+            (r#"{}"#, "ja"),
+        ] {
+            let plugin = new_plugin();
+            let config = Config::parse(config_json, ConfigFormat::Json).unwrap();
+            let server = LspServer::new_with_plugins(
+                config,
+                None,
+                vec![Arc::clone(&plugin) as Arc<dyn PluginRule>],
+            );
+            let diags = server.lint_for_uri("file:///tmp/a.md", "x\n");
+            assert!(
+                diags.iter().any(|d| d.rule_id.as_str() == "acme/locale"),
+                "config={config_json}: {diags:?}"
+            );
+            let seen = plugin.seen.lock().unwrap().clone();
+            assert_eq!(
+                seen,
+                vec![Some(String::from(expected))],
+                "config={config_json}"
+            );
+        }
+
+        // A CSV column overlay overrides the base rule set and must still carry the resolved
+        // message language into its plugins.
+        let plugin = new_plugin();
+        let config = Config::parse(
+            r#"{
+                "language": "ko",
+                "rules": { "acme/locale": false },
+                "formats": {
+                    "csv": {
+                        "header": true,
+                        "columns": {
+                            "body": { "parse-mode": "plain", "rules": { "acme/locale": true } }
+                        }
+                    }
+                }
+            }"#,
+            ConfigFormat::Json,
+        )
+        .unwrap();
+        let server = LspServer::new_with_plugins(
+            config,
+            None,
+            vec![Arc::clone(&plugin) as Arc<dyn PluginRule>],
+        );
+        let diags = server.lint_for_uri("file:///tmp/data.csv", "id,body\n1,x\n");
+        assert!(
+            diags.iter().any(|d| d.rule_id.as_str() == "acme/locale"),
+            "{diags:?}"
+        );
+        let seen = plugin.seen.lock().unwrap().clone();
+        assert_eq!(seen, vec![Some(String::from("en"))]);
     }
 
     #[test]

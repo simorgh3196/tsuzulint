@@ -61,6 +61,7 @@ pub use net::{UrlPolicyError, is_blocked_ip, validate_dictionary_url};
 pub use parse::{ParseError, parse};
 pub use plugin::{
     MAX_PLUGIN_BYTES, PluginRule, PluginRuleConfig, is_plugin_rule_active, resolve_plugins,
+    resolve_plugins_with_locale,
 };
 pub use position::LineIndex;
 pub use prh::{

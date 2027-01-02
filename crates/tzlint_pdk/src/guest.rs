@@ -328,6 +328,17 @@ pub fn run_rules_on_ast<'ast>(
     ast: &'ast ArchivedAst,
     morphology: Option<&'ast ArchivedMorphologyV1>,
 ) -> Vec<Diagnostic> {
+    run_rules_on_ast_with_message_language(rules, ast, morphology, None)
+}
+
+/// Shared traversal implementation that also threads the resolved message-language tag into
+/// every rule's [`Context`].
+fn run_rules_on_ast_with_message_language<'ast>(
+    rules: &[(&dyn Rule, Severity, Option<&'ast str>)],
+    ast: &'ast ArchivedAst,
+    morphology: Option<&'ast ArchivedMorphologyV1>,
+    message_language: Option<&'ast str>,
+) -> Vec<Diagnostic> {
     let mut runnable: Vec<(&dyn Rule, Severity, Option<&'ast str>, &RuleMeta)> =
         Vec::with_capacity(rules.len());
     for &(rule, severity, options_json) in rules {
@@ -346,7 +357,9 @@ pub fn run_rules_on_ast<'ast>(
 
     let mut contexts = Vec::with_capacity(runnable.len());
     for &(_, severity, options_json, meta) in &runnable {
-        let mut cx = Context::new(ast, meta.id.clone(), severity).with_doc_index(&doc_index);
+        let mut cx = Context::new(ast, meta.id.clone(), severity)
+            .with_doc_index(&doc_index)
+            .with_message_language(message_language);
         if let Some(options) = options_json {
             cx = cx.with_rule_options_json(options);
         }
@@ -436,6 +449,10 @@ unsafe fn lint_pack(
     let run_config = view
         .run_config_checked()
         .map_err(|error| format!("run-config interface error: {error}"))?;
+    let locale = view
+        .locale_checked()
+        .map_err(|error| format!("locale interface error: {error}"))?;
+    let message_language = locale.map(|locale| locale.message_language.as_str());
 
     let mut selected: Vec<(RuleSlot<'_>, Severity, Option<&str>)> = Vec::new();
     match run_config {
@@ -648,7 +665,8 @@ unsafe fn lint_pack(
     for (slot, severity, options_json) in &selected {
         rules_for_run.push((slot.as_rule(), *severity, *options_json));
     }
-    let diagnostics = run_rules_on_ast(&rules_for_run, ast, morphology);
+    let diagnostics =
+        run_rules_on_ast_with_message_language(&rules_for_run, ast, morphology, message_language);
     Ok(diagnostics_to_wire(diagnostics))
 }
 
@@ -1046,8 +1064,9 @@ mod tests {
 
     use tzlint_abi::wire::ArchivedWireSeverity;
     use tzlint_abi::{
-        ActiveRuleConfig, ArchivedWireRuleMeta, IFACE_RUN_CONFIG, InterfaceDirectoryBuilder,
-        RUN_CONFIG_MAJOR, RunConfigV1, WireSeverity, to_archive_run_config,
+        ActiveRuleConfig, ArchivedWireRuleMeta, IFACE_LOCALE, IFACE_RUN_CONFIG,
+        InterfaceDirectoryBuilder, LOCALE_MAJOR, LOCALE_MINOR, LocaleV1, RUN_CONFIG_MAJOR,
+        RunConfigV1, WireSeverity, to_archive_locale, to_archive_run_config,
     };
     use tzlint_ast::morphology::{Lang, access_morphology, to_archive_morphology};
     use tzlint_ast::{Ast, Node, NodeId, NodeKind, OptionNodeId, Span, to_archive};
@@ -1798,6 +1817,101 @@ mod tests {
         assert!(response.error.is_none());
         assert_eq!(response.diagnostics.len(), 1);
         assert_eq!(response.diagnostics[0].rule_id, "disabled-rule");
+    }
+
+    #[test]
+    fn guest_rules_receive_message_language_and_english_preference() {
+        struct LocaleRule {
+            meta: RuleMeta,
+        }
+
+        impl LocaleRule {
+            fn new() -> Self {
+                Self {
+                    meta: RuleMeta::new("locale-rule", Severity::Warning, vec![NodeKind::ROOT]),
+                }
+            }
+        }
+
+        impl Rule for LocaleRule {
+            fn meta(&self) -> &RuleMeta {
+                &self.meta
+            }
+
+            fn check<'ast>(&self, _node: NodeRef<'ast>, _cx: &mut Context<'ast>) {}
+
+            fn finish<'ast>(&self, cx: &mut Context<'ast>) {
+                let language = cx.message_language().unwrap_or("<none>");
+                cx.report(
+                    Span::new(0, 0),
+                    format!("{language}:{}", cx.prefers_english_messages()),
+                );
+            }
+        }
+
+        let ast_bytes = to_archive(&sample_ast()).unwrap();
+        let rule = LocaleRule::new();
+        let descriptors = [RuleDescriptor::from_ref(&rule, true)];
+
+        fn request(ast_bytes: &[u8], message_language: Option<&str>) -> AlignedVec {
+            let mut builder = InterfaceDirectoryBuilder::new();
+            builder
+                .add(IFACE_AST_CORE, AST_CORE_MAJOR, AST_CORE_MINOR, ast_bytes)
+                .unwrap();
+            if let Some(tag) = message_language {
+                let locale = LocaleV1 {
+                    message_language: String::from(tag),
+                };
+                let locale_bytes = to_archive_locale(&locale).unwrap();
+                builder
+                    .add(
+                        IFACE_LOCALE,
+                        LOCALE_MAJOR,
+                        LOCALE_MINOR,
+                        locale_bytes.as_slice(),
+                    )
+                    .unwrap();
+            }
+            builder.finish_aligned().unwrap()
+        }
+
+        for (tag, expected) in [
+            (Some("en"), "en:true"),
+            (Some("ja"), "ja:false"),
+            (Some("ko"), "ko:true"),
+            (Some("ja-JP"), "ja-JP:false"),
+            (None, "<none>:false"),
+        ] {
+            let dir = request(ast_bytes.as_slice(), tag);
+            let encoded = unsafe { handle_lint_dir_pack(&descriptors, dir.as_slice()) };
+            let decoded = decode_diagnostics(encoded.as_slice());
+            assert_eq!(decoded.error, None, "tag={tag:?}");
+            assert_eq!(decoded.diagnostics.len(), 1, "tag={tag:?}");
+            assert_eq!(decoded.diagnostics[0].message, expected, "tag={tag:?}");
+        }
+
+        // A corrupt locale entry is reported as a structured error response, not a panic.
+        let mut builder = InterfaceDirectoryBuilder::new();
+        builder
+            .add(
+                IFACE_AST_CORE,
+                AST_CORE_MAJOR,
+                AST_CORE_MINOR,
+                ast_bytes.as_slice(),
+            )
+            .unwrap()
+            .add(
+                IFACE_LOCALE,
+                LOCALE_MAJOR,
+                LOCALE_MINOR,
+                &[0xC3, 0x28, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            )
+            .unwrap();
+        let dir = builder.finish_aligned().unwrap();
+        let encoded = unsafe { handle_lint_dir_pack(&descriptors, dir.as_slice()) };
+        let decoded = decode_diagnostics(encoded.as_slice());
+        assert!(decoded.error.is_some());
+        assert!(decoded.diagnostics.is_empty());
     }
 
     #[test]

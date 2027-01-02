@@ -258,6 +258,28 @@ impl Config {
             None => false,
         }
     }
+
+    /// The resolved diagnostic message-language tag, trimmed of surrounding whitespace.
+    ///
+    /// An explicit non-empty [`message_language`](Config::message_language) is returned as-is.
+    /// Otherwise this resolves to `"en"` when [`prefers_english_messages`](Self::prefers_english_messages)
+    /// selects English and `"ja"` for the backwards-compatible Japanese default.
+    #[must_use]
+    pub fn resolved_message_language(&self) -> &str {
+        if let Some(tag) = self
+            .message_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+        {
+            return tag;
+        }
+        if self.prefers_english_messages() {
+            "en"
+        } else {
+            "ja"
+        }
+    }
 }
 
 /// A configuration failure: an I/O error, a parse/validation error, or an unknown preset id.
@@ -504,6 +526,50 @@ mod tests {
         assert!(config(Some("ja"), Some("en")).prefers_english_messages());
         assert!(config(Some("ja"), Some("en-US")).prefers_english_messages());
         assert!(config(Some("ja"), Some("ko")).prefers_english_messages());
+    }
+
+    #[test]
+    fn resolved_message_language_uses_explicit_tag_or_english_ja_fallback() {
+        let config = |language: Option<&str>, message_language: Option<&str>| Config {
+            language: language.map(str::to_string),
+            message_language: message_language.map(str::to_string),
+            ..Default::default()
+        };
+
+        // Explicit non-empty message language wins, trimmed of surrounding whitespace.
+        assert_eq!(
+            config(Some("ja"), Some("en")).resolved_message_language(),
+            "en"
+        );
+        assert_eq!(
+            config(Some("en"), Some("ja")).resolved_message_language(),
+            "ja"
+        );
+        assert_eq!(
+            config(Some("ja"), Some(" ja-JP ")).resolved_message_language(),
+            "ja-JP"
+        );
+
+        // Blank message language falls through to the same fallback the rules use.
+        assert_eq!(config(None, Some("   ")).resolved_message_language(), "en");
+        assert_eq!(
+            config(Some("en"), Some("")).resolved_message_language(),
+            "en"
+        );
+
+        // No explicit message language: default Japanese, or English for non-JA documents.
+        assert_eq!(config(None, None).resolved_message_language(), "ja");
+        assert_eq!(config(Some("ja"), None).resolved_message_language(), "ja");
+        assert_eq!(
+            config(Some("ja-JP"), None).resolved_message_language(),
+            "ja"
+        );
+        assert_eq!(config(Some("en"), None).resolved_message_language(), "en");
+        assert_eq!(config(Some("ko"), None).resolved_message_language(), "en");
+        assert_eq!(
+            config(Some("zh-Hans"), None).resolved_message_language(),
+            "en"
+        );
     }
 
     #[test]

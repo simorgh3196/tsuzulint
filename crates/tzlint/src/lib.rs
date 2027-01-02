@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use tzlint_core::{
     ConfigError, ConfigFormat, MorphologyRegistry, ParseError, ProcessorConfig, RegionRules,
-    Registry, RuleSetting, lint_document, resolve_plugins,
+    Registry, RuleSetting, lint_document, resolve_plugins_with_locale,
 };
 #[cfg(feature = "morphology")]
 use tzlint_pdk::MorphologyError;
@@ -355,7 +355,12 @@ impl Linter {
             .into_iter()
             .filter(|rule| rule.meta().applies_to(lang))
             .collect();
-        let plugins = resolve_plugins(&self.config.rules, lang, &self.plugins);
+        let plugins = resolve_plugins_with_locale(
+            &self.config.rules,
+            lang,
+            &self.plugins,
+            Some(self.config.resolved_message_language()),
+        );
         RegionRules::base_only(rules)
             .with_plugins(plugins)
             .with_filters(self.config.filters.clone())
@@ -755,6 +760,75 @@ mod tests {
             _morphology_archive: Option<&[u8]>,
         ) -> Result<Vec<Diagnostic>, String> {
             Ok(self.diagnostics.clone())
+        }
+    }
+
+    #[test]
+    fn linter_forwards_resolved_message_language_to_plugins() {
+        struct LocaleRecordingPlugin {
+            meta: RuleMeta,
+            seen: std::sync::Mutex<Vec<Option<String>>>,
+        }
+        impl PluginRule for LocaleRecordingPlugin {
+            fn metas(&self) -> &[RuleMeta] {
+                std::slice::from_ref(&self.meta)
+            }
+            fn lint_archive(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+            ) -> Result<Vec<Diagnostic>, String> {
+                Err(String::from(
+                    "lint_archive fallback must not be called when lint_archive_with_options is overridden",
+                ))
+            }
+            fn lint_archive_with_options(
+                &self,
+                _ast_archive: &[u8],
+                _morphology_archive: Option<&[u8]>,
+                active: &[PluginRuleConfig],
+                message_language: Option<&str>,
+            ) -> Result<Vec<Diagnostic>, String> {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(message_language.map(str::to_owned));
+                let span = tzlint_core::parse("x\n")
+                    .unwrap()
+                    .nodes
+                    .first()
+                    .unwrap()
+                    .span;
+                Ok(active
+                    .iter()
+                    .map(|cfg| Diagnostic::new(cfg.rule_id.clone(), cfg.severity, span, "locale"))
+                    .collect())
+            }
+        }
+
+        for (config_json, expected) in [
+            (r#"{ "message-language": "en" }"#, "en"),
+            (r#"{ "language": "ko" }"#, "en"),
+            (r#"{ "language": "ja" }"#, "ja"),
+            (r#"{}"#, "ja"),
+        ] {
+            let plugin = Arc::new(LocaleRecordingPlugin {
+                meta: RuleMeta::new("acme/locale", Severity::Warning, Vec::new()),
+                seen: std::sync::Mutex::new(Vec::new()),
+            });
+            let mut linter = Linter::from_config_json(config_json).unwrap();
+            linter.register_plugin(Arc::clone(&plugin) as Arc<dyn PluginRule>);
+            let diags = linter.lint_text("x\n").unwrap();
+            assert!(
+                diags.iter().any(|d| d.rule_id.as_str() == "acme/locale"),
+                "config={config_json}: {diags:?}"
+            );
+            let seen = plugin.seen.lock().unwrap().clone();
+            assert_eq!(
+                seen,
+                vec![Some(String::from(expected))],
+                "config={config_json}"
+            );
         }
     }
 

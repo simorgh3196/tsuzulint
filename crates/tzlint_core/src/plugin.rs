@@ -111,6 +111,28 @@ pub trait PluginRule: Send + Sync {
         Ok(diagnostics)
     }
 
+    /// Run one lint pass with an explicit active-rule configuration and resolved diagnostic
+    /// `message_language` (e.g. `"ja"`, `"en"`).
+    ///
+    /// Adapters that can forward a locale to the plugin runtime override this method. The
+    /// default implementation ignores `message_language` and delegates to
+    /// [`lint_archive_with_config`](Self::lint_archive_with_config), keeping existing adapters
+    /// source-compatible.
+    ///
+    /// # Errors
+    ///
+    /// Same error contract as [`lint_archive`](Self::lint_archive).
+    fn lint_archive_with_options(
+        &self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+        active: &[PluginRuleConfig],
+        message_language: Option<&str>,
+    ) -> Result<Vec<Diagnostic>, String> {
+        let _ = message_language;
+        self.lint_archive_with_config(ast_archive, morphology_archive, active)
+    }
+
     /// Content fingerprint of the compiled plugin, folded into the cache key.
     fn fingerprint(&self) -> &[u8] {
         &[]
@@ -146,6 +168,19 @@ pub fn resolve_plugins(
     rules: &BTreeMap<RuleId, RuleSetting>,
     lang: Option<Lang>,
     plugins: &[Arc<dyn PluginRule>],
+) -> Vec<Arc<dyn PluginRule>> {
+    resolve_plugins_with_locale(rules, lang, plugins, None)
+}
+
+/// Narrow `plugins` to the rules active under `(rules, lang)` like [`resolve_plugins`], while
+/// attaching the resolved diagnostic `message_language` so adapters can forward it to the
+/// plugin runtime via [`PluginRule::lint_archive_with_options`].
+#[must_use]
+pub fn resolve_plugins_with_locale(
+    rules: &BTreeMap<RuleId, RuleSetting>,
+    lang: Option<Lang>,
+    plugins: &[Arc<dyn PluginRule>],
+    message_language: Option<&str>,
 ) -> Vec<Arc<dyn PluginRule>> {
     let mut resolved: Vec<Arc<dyn PluginRule>> = Vec::new();
     for plugin in plugins {
@@ -186,6 +221,7 @@ pub fn resolve_plugins(
             active_metas,
             active_ids,
             active_configs,
+            message_language: message_language.map(str::to_owned),
         }));
     }
     resolved
@@ -196,6 +232,7 @@ struct ConfiguredPlugin {
     active_metas: Vec<RuleMeta>,
     active_ids: HashSet<RuleId>,
     active_configs: Vec<PluginRuleConfig>,
+    message_language: Option<String>,
 }
 
 impl PluginRule for ConfiguredPlugin {
@@ -208,8 +245,12 @@ impl PluginRule for ConfiguredPlugin {
         ast_archive: &[u8],
         morphology_archive: Option<&[u8]>,
     ) -> Result<Vec<Diagnostic>, String> {
-        self.inner
-            .lint_archive_with_config(ast_archive, morphology_archive, &self.active_configs)
+        self.inner.lint_archive_with_options(
+            ast_archive,
+            morphology_archive,
+            &self.active_configs,
+            self.message_language.as_deref(),
+        )
     }
 
     fn lint_archive_with_config(
@@ -226,8 +267,32 @@ impl PluginRule for ConfiguredPlugin {
         if narrowed.is_empty() {
             return Ok(Vec::new());
         }
+        self.inner.lint_archive_with_options(
+            ast_archive,
+            morphology_archive,
+            &narrowed,
+            self.message_language.as_deref(),
+        )
+    }
+
+    fn lint_archive_with_options(
+        &self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+        active: &[PluginRuleConfig],
+        message_language: Option<&str>,
+    ) -> Result<Vec<Diagnostic>, String> {
+        let narrowed: Vec<PluginRuleConfig> = active
+            .iter()
+            .filter(|cfg| self.active_ids.contains(&cfg.rule_id))
+            .cloned()
+            .collect();
+        if narrowed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let effective = message_language.or(self.message_language.as_deref());
         self.inner
-            .lint_archive_with_config(ast_archive, morphology_archive, &narrowed)
+            .lint_archive_with_options(ast_archive, morphology_archive, &narrowed, effective)
     }
 
     fn fingerprint(&self) -> &[u8] {

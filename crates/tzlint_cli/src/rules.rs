@@ -169,7 +169,9 @@ pub fn region_rules_for_with_plugins(
     plugins: &crate::plugins::LoadedPlugins,
 ) -> Result<RegionRules, String> {
     let lang = config.document_lang();
-    let base_plugins = plugins.rules_for_settings(&config.rules, lang)?;
+    let message_language = config.resolved_message_language();
+    let base_plugins =
+        plugins.rules_for_settings_with_locale(&config.rules, lang, Some(message_language))?;
     let mut rr = RegionRules::base_only(scope_to_language(resolve_rules(config), lang))
         .with_plugins(base_plugins)
         .with_filters(config.filters.clone())
@@ -185,7 +187,8 @@ pub fn region_rules_for_with_plugins(
                 ),
                 lang,
             );
-            let column_plugins = plugins.rules_for_settings(&merged, lang)?;
+            let column_plugins =
+                plugins.rules_for_settings_with_locale(&merged, lang, Some(message_language))?;
             match &col.selector {
                 tzlint_core::processor::ColumnSelector::Index(one_based) => {
                     rr.push_column_with_plugins(

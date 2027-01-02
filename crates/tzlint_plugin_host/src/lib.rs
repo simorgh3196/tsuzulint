@@ -44,11 +44,12 @@ use tzlint_abi::{
     AST_CORE_MAJOR, AST_CORE_MINOR, AlignedVec, BoundaryError, DIR_PAYLOAD_ALIGN, DirError,
     EXPORT_ABI_VERSION, EXPORT_ALLOC, EXPORT_FREE, EXPORT_LINT, EXPORT_META, IFACE_AST_CORE,
     IFACE_MORPHOLOGY, IFACE_RUN_CONFIG, InterfaceDirView, InterfaceDirectoryBuilder,
-    InterfaceRequirement, MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR, RUN_CONFIG_MAJOR, RUN_CONFIG_MINOR,
-    RunConfigV1, read_untrusted_ast, to_archive_run_config, unpack_ptr_len,
+    InterfaceRequirement, LOCALE_MAJOR, LOCALE_MINOR, MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR,
+    RUN_CONFIG_MAJOR, RUN_CONFIG_MINOR, RunConfigV1, read_untrusted_ast, to_archive_locale,
+    to_archive_run_config, unpack_ptr_len,
 };
 
-pub use tzlint_abi::{ActiveRuleConfig, WireSeverity};
+pub use tzlint_abi::{ActiveRuleConfig, IFACE_LOCALE, LocaleV1, WireSeverity};
 use tzlint_ast::morphology::Lang;
 use tzlint_ast::{NodeKind, Span};
 use tzlint_pdk::{Applicability, Diagnostic, Fix, RuleId, RuleMeta, Severity};
@@ -617,12 +618,33 @@ impl CompiledPlugin {
         morphology_archive: Option<&[u8]>,
         active_rules: &[ActiveRuleConfig],
     ) -> Result<Vec<Diagnostic>, PluginHostError> {
+        self.lint_with_locale(ast_archive, morphology_archive, active_rules, None)
+    }
+
+    /// Run one lint pass over `ast_archive` with an explicit resolved diagnostic
+    /// `message_language` (e.g. `"ja"`, `"en"`).
+    ///
+    /// When `message_language` is `Some` and non-blank, the request directory carries an
+    /// additive `locale` interface ([`LocaleV1`]) so guests can localize their messages.
+    /// Passing `None` omits the interface, matching [`lint`](Self::lint) and older plugins.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`lint`](Self::lint).
+    pub fn lint_with_locale(
+        &self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+        active_rules: &[ActiveRuleConfig],
+        message_language: Option<&str>,
+    ) -> Result<Vec<Diagnostic>, PluginHostError> {
         let mut response_buffer = AlignedVec::new();
         self.lint_with_scratch(
             &mut response_buffer,
             ast_archive,
             morphology_archive,
             active_rules,
+            message_language,
         )
     }
 
@@ -632,6 +654,7 @@ impl CompiledPlugin {
         ast_archive: &[u8],
         morphology_archive: Option<&[u8]>,
         active_rules: &[ActiveRuleConfig],
+        message_language: Option<&str>,
     ) -> Result<Vec<Diagnostic>, PluginHostError> {
         if active_rules.is_empty() {
             return Ok(Vec::new());
@@ -668,6 +691,7 @@ impl CompiledPlugin {
             morphology_archive,
             active_rules,
             include_morphology,
+            message_language,
         )?;
         let directory_len =
             u32::try_from(directory.len()).map_err(|_| PluginHostError::PayloadTooLarge {
@@ -826,11 +850,28 @@ impl PluginWorker {
         morphology_archive: Option<&[u8]>,
         active_rules: &[ActiveRuleConfig],
     ) -> Result<Vec<Diagnostic>, PluginHostError> {
+        self.lint_with_locale(ast_archive, morphology_archive, active_rules, None)
+    }
+
+    /// Run one lint pass using this worker's reusable host scratch buffer with an explicit
+    /// resolved diagnostic `message_language`.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`CompiledPlugin::lint_with_locale`].
+    pub fn lint_with_locale(
+        &mut self,
+        ast_archive: &[u8],
+        morphology_archive: Option<&[u8]>,
+        active_rules: &[ActiveRuleConfig],
+        message_language: Option<&str>,
+    ) -> Result<Vec<Diagnostic>, PluginHostError> {
         self.plugin.lint_with_scratch(
             &mut self.response_buffer,
             ast_archive,
             morphology_archive,
             active_rules,
+            message_language,
         )
     }
 }
@@ -889,6 +930,7 @@ fn build_request_directory(
     morphology_archive: Option<&[u8]>,
     active_rules: &[ActiveRuleConfig],
     include_morphology: bool,
+    message_language: Option<&str>,
 ) -> Result<AlignedVec, PluginHostError> {
     let mut builder = InterfaceDirectoryBuilder::new();
     builder.add(IFACE_AST_CORE, AST_CORE_MAJOR, AST_CORE_MINOR, ast_archive)?;
@@ -911,6 +953,22 @@ fn build_request_directory(
         RUN_CONFIG_MINOR,
         config_bytes.as_slice(),
     )?;
+    if let Some(tag) = message_language
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+    {
+        let locale = LocaleV1 {
+            message_language: String::from(tag),
+        };
+        let locale_bytes = to_archive_locale(&locale)
+            .map_err(|error| PluginHostError::Boundary(BoundaryError::Abi(error)))?;
+        builder.add(
+            IFACE_LOCALE,
+            LOCALE_MAJOR,
+            LOCALE_MINOR,
+            locale_bytes.as_slice(),
+        )?;
+    }
     Ok(builder.finish_aligned()?)
 }
 
@@ -1457,6 +1515,7 @@ fn decode_metadata(
                 IFACE_AST_CORE => (AST_CORE_MAJOR, AST_CORE_MINOR),
                 IFACE_MORPHOLOGY => (MORPHOLOGY_MAJOR, MORPHOLOGY_MINOR),
                 IFACE_RUN_CONFIG => (RUN_CONFIG_MAJOR, RUN_CONFIG_MINOR),
+                IFACE_LOCALE => (LOCALE_MAJOR, LOCALE_MINOR),
                 _ => {
                     return Err(PluginHostError::IncompatibleInterface {
                         name: requirement.name.clone(),
