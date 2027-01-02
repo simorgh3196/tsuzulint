@@ -208,7 +208,10 @@ the UI thread and isolate untrusted plugins:
 
 > Status: **shipped (M5)** — `crates/tzlint_lsp` exposed via `tzlint lsp`, consumed by the
 > VS Code extension in [`editors/vscode/`](../editors/vscode/README.md). Plugin diagnostics
-> will flow through the same path automatically once M3 (Plugin ABI) lands.
+> already flow through the same shared `lint_document` / `fix` dispatch (M3 shipped), so native
+> and plugin rules report identically in the CLI and LSP. `tzlint lsp` loads already-cached
+> default dictionaries without blocking `initialize` on the network; running `tzlint dict fetch`
+> once pre-warms morphology for LSP sessions.
 
 `tzlint lsp` (or `tzlint --config <PATH> lsp`) starts the language server over stdio. It
 routes every lint through `tzlint_core::lint_document` and every autofix through

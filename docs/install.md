@@ -68,9 +68,24 @@ tzlint --version
 printf 'これはﾊﾛｰという文です。\n' | tzlint lint -
 ```
 
-## Optional: morphology dictionary
+## Morphology dictionary
 
-The morphology-backed Japanese rules (e.g. `no-doubled-joshi`) stay inert until you point the
-config at a hash-pinned dictionary. This is never bundled in the binary — see
+The morphology-backed Japanese rules (e.g. `no-doubled-joshi`) work out of the box: when a
+Japanese morphology rule is active, the CLI automatically fetches and caches the hash-pinned
+default IPADIC dictionary into the user cache (`~/.cache/tzlint/dict` on Unix, or
+`%LOCALAPPDATA%\tzlint\dict` on Windows; override with `TZLINT_DICT_CACHE_DIR`). The dictionary is
+never embedded in the binary — it is verified against its BLAKE3 pin before decompression and
+reused offline on later runs.
+
+For CI, Docker images, or air-gapped environments, pre-warm the cache once with:
+
+```sh
+tzlint dict fetch
+```
+
+To opt out of automatic provisioning and stay fully offline, pass
+`--no-default-dictionary`, set `TZLINT_NO_DEFAULT_DICT=1`, or set `"morphology": false` in the
+config (morphology-dependent rules are then skipped silently). See
 [`docs/morphology.md`](morphology.md) and the
-[`morphology` config key](config-reference.md#morphology--dictionary-for-morphology-dependent-rules).
+[`morphology` config key](config-reference.md#morphology--dictionary-for-morphology-dependent-rules)
+for the full provisioning model, custom hash-pinned dictionaries, and cache locations.
