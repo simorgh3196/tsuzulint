@@ -309,9 +309,12 @@ impl Rule for MaxTen {
         let table = if self.strict { None } else { cx.morphology() };
 
         // Morphology tokens for this node, filtered to the prose runs in O(T log R) so tokens
-        // inside excluded subtrees cannot influence the `<名詞>、<名詞>` exception.
+        // inside excluded subtrees cannot influence the `<名詞>、<名詞>` exception. Also record
+        // every prose sentence-boundary byte offset (both `BREAK` nodes and prose sentence
+        // terminators including `\n`) so forward noun lookahead stops at the exact same
+        // sentence boundaries as the counting loop even when the tokenizer emits no `\n` token.
         let mut tokens: Vec<&'ast ArchivedToken> = Vec::new();
-        let mut break_offsets: Vec<u32> = Vec::new();
+        let mut boundary_offsets: Vec<u32> = Vec::new();
         if table.is_some() {
             let mut run_bounds: Vec<(u32, u32)> = Vec::new();
             for segment in &segments {
@@ -321,15 +324,20 @@ impl Rule for MaxTen {
                             base,
                             base.saturating_add(u32::try_from(text.len()).unwrap_or(u32::MAX)),
                         ));
+                        for (i, c) in text.char_indices() {
+                            if is_sentence_terminator_with(c, self.kuten) {
+                                boundary_offsets.push(base.saturating_add(i as u32));
+                            }
+                        }
                     }
-                    ProseSegment::Break(offset) => break_offsets.push(offset),
+                    ProseSegment::Break(offset) => boundary_offsets.push(offset),
                 }
             }
             if !run_bounds.is_sorted_by_key(|&(start, end)| (start, end)) {
                 run_bounds.sort_unstable_by_key(|&(start, end)| (start, end));
             }
-            if !break_offsets.is_sorted() {
-                break_offsets.sort_unstable();
+            if !boundary_offsets.is_sorted() {
+                boundary_offsets.sort_unstable();
             }
             tokens.extend(cx.tokens_of(node.id()));
             if !tokens.is_sorted_by_key(|token| (token.surface().start, token.surface().end)) {
@@ -371,14 +379,21 @@ impl Rule for MaxTen {
 
                         if c == self.touten {
                             let excepted = !self.strict
+                                && !is_sentence_terminator_with(c, self.kuten)
                                 && sent_start.is_some_and(|start| {
                                     table.is_some_and(|table| {
-                                        let next_break = break_offsets
-                                            .get(break_offsets.partition_point(|&b| b < abs_end))
+                                        let next_boundary = boundary_offsets
+                                            .get(boundary_offsets.partition_point(|&b| b < abs_end))
                                             .copied();
                                         is_excepted_noun_touten(
-                                            abs_start, abs_end, start, next_break, &tokens, table,
-                                            ast, self.kuten,
+                                            abs_start,
+                                            abs_end,
+                                            start,
+                                            next_boundary,
+                                            &tokens,
+                                            table,
+                                            ast,
+                                            self.kuten,
                                         )
                                     })
                                 });
@@ -505,6 +520,47 @@ mod tests {
             push_char_tokens(b, p, src, classify_noun_or_symbol);
         });
         assert_eq!(diags.len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn soft_newline_and_terminator_touten_stop_noun_lookahead_even_without_newline_token() {
+        // Simulate a tokenizer (like IPADIC) that omits `\n` tokens: a trailing `、` before `\n`
+        // must not look across `\n` into the next sentence's noun.
+        let src = "名詞、\n名詞。\n";
+        let rule = MaxTen::from_options(&json!({"max": 0}));
+        let diags = diagnose_with_morphology(&rule, src, |p, b| {
+            let body = src.trim_end_matches('\n');
+            for (i, c) in body.char_indices() {
+                if c == '\n' {
+                    continue;
+                }
+                let feats = classify_noun_or_symbol(c);
+                let refs: Vec<(FeatureKey, &str)> =
+                    feats.iter().map(|(key, value)| (*key, *value)).collect();
+                b.push_token(
+                    TokenAttrs {
+                        node: p,
+                        surface: Span::new(i as u32, (i + c.len_utf8()) as u32),
+                        lang: Lang::JA,
+                        tagset: Tagset::IPADIC,
+                        flags: 0,
+                    },
+                    None,
+                    None,
+                    &refs,
+                );
+            }
+        });
+        assert_eq!(diags.len(), 1, "{diags:?}");
+
+        // When `touten` is itself a sentence terminator (`touten == kuten == '。'`), it terminates
+        // its own sentence and must not be excepted using the next sentence's noun.
+        let same_delim = "猫。犬。\n";
+        let rule = MaxTen::from_options(&json!({"max": 0, "touten": "。", "kuten": "。"}));
+        let diags = diagnose_with_morphology(&rule, same_delim, |p, b| {
+            push_char_tokens(b, p, same_delim, classify_noun_or_symbol);
+        });
+        assert_eq!(diags.len(), 2, "{diags:?}");
     }
 
     #[test]
